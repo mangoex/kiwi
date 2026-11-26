@@ -443,6 +443,7 @@ const PointOfSale = () => {
   const [branchOperatingHours, setBranchOperatingHours] = useState<Array<{ day_of_week: number; is_open: boolean; open_time: string | null; close_time: string | null }>>([]);
   const [lineEditor, setLineEditor] = useState<{ lineId: string; quantity: string; notes: string } | null>(null);
   const [heldOpen, setHeldOpen] = useState(false);
+  const [confirmDiscardDraftId, setConfirmDiscardDraftId] = useState<string | null>(null);
   const [draftActionError, setDraftActionError] = useState('');
   const [draftRestorationNotice, setDraftRestorationNotice] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
@@ -2484,16 +2485,32 @@ const PointOfSale = () => {
           }}>Aplicar cambios</Button>
         </div>}
       </Modal>
-      <Modal isOpen={heldOpen} onClose={() => setHeldOpen(false)} title="Capturas en espera">
+      <Modal isOpen={heldOpen} onClose={() => { setHeldOpen(false); setConfirmDiscardDraftId(null); }} title="Capturas en espera">
         <p>Guardadas sólo en este navegador y contexto de caja. Todavía no se han enviado a cocina.</p>
-        <div className="pos-cashier-held-list">{drafts.held.map((draft) => <button key={draft.id} type="button"
-          onClick={() => { try { drafts.restore(draft.id); setHeldOpen(false); setDraftActionError(''); }
-            catch (reason) { setDraftActionError(reason instanceof Error ? reason.message : 'No se pudo recuperar.'); } }}>
-          <strong>{draft.ownerName || draft.customer?.name || 'Cliente General'}</strong>
-          <span>{draft.orderType === 'delivery' ? 'Domicilio' : 'Recoger en caja'} · {draft.cart.length} línea(s)</span>
-          <small>{new Date(draft.createdAt).toLocaleString('es-MX')}</small>
-        </button>)}</div>
-        <p>Al recuperar, tu captura actual pasa a espera y Python vuelve a validar productos y precios.</p>
+        <div className="pos-cashier-held-list">{drafts.held.map((draft) => {
+          const ownerLabel = draft.ownerName || draft.customer?.name || 'Cliente General';
+          const confirming = confirmDiscardDraftId === draft.id;
+          return <div key={draft.id} className="pos-cashier-held-card">
+            <div className="pos-cashier-held-info">
+              <strong>{ownerLabel}</strong>
+              <span>{draft.orderType === 'delivery' ? 'Domicilio' : 'Recoger en caja'} · {draft.cart.length} línea(s)</span>
+              <small>{new Date(draft.createdAt).toLocaleString('es-MX')}</small>
+            </div>
+            <div className="pos-cashier-held-actions">
+              <button type="button" className="pos-cashier-held-restore"
+                onClick={() => { try { drafts.restore(draft.id); setHeldOpen(false); setConfirmDiscardDraftId(null); setDraftActionError(''); }
+                  catch (reason) { setDraftActionError(reason instanceof Error ? reason.message : 'No se pudo recuperar.'); } }}>Restablecer</button>
+              {confirming ? <>
+                <button type="button" className="pos-cashier-held-delete-confirm"
+                  onClick={() => { try { drafts.discardHeld(draft.id); setConfirmDiscardDraftId(null); setDraftActionError(''); if (drafts.held.length <= 1) setHeldOpen(false); }
+                    catch (reason) { setDraftActionError(reason instanceof Error ? reason.message : 'No se pudo eliminar.'); } }}>Confirmar eliminar</button>
+                <button type="button" onClick={() => setConfirmDiscardDraftId(null)}>Cancelar</button>
+              </> : <button type="button" className="pos-cashier-held-delete"
+                onClick={() => { setConfirmDiscardDraftId(draft.id); setDraftActionError(''); }}>Eliminar</button>}
+            </div>
+          </div>;
+        })}</div>
+        <p>Al restablecer, tu captura actual pasa a espera y Python vuelve a validar productos y precios.</p>
         {draftActionError && <p role="alert">{draftActionError}</p>}
       </Modal>
       <Modal isOpen={assistedCaptureOpen} onClose={closeAssistedCapture} title="Pedido asistido" size="lg">

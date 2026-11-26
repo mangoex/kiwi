@@ -67,6 +67,22 @@ try {
   const pos = readFileSync(join(root, 'apps/pos-web/src/features/pos/PointOfSale.tsx'), 'utf8');
   assert.doesNotMatch(pos, /onClick=\{\(\) => \{\s*setPaymentMethod\(null\);\s*setPaymentOpen\(true\)/,
     'Reviewing a restored draft must preserve its intended payment method');
+  assert.match(pos, /discardHeld\(/, 'Held drafts modal must support discarding a held draft');
+  assert.match(pos, />Restablecer</, 'Held drafts modal must offer Restablecer action');
+  assert.match(pos, />Eliminar</, 'Held drafts modal must offer Eliminar action');
+
+  const third = { ...draft, id: '018f6f73-2d0a-74f0-8f1c-000000000115', ownerName: 'Tercero QA' };
+  const freshStorage = new MemoryStorage();
+  drafts.saveActiveCashierDraft(freshStorage, scope, draft);
+  drafts.holdCashierDraft(freshStorage, scope);
+  drafts.saveActiveCashierDraft(freshStorage, scope, second);
+  drafts.holdCashierDraft(freshStorage, scope);
+  drafts.saveActiveCashierDraft(freshStorage, scope, third);
+  drafts.discardHeldCashierDraft(freshStorage, scope, draft.id);
+  const afterDiscard = drafts.readCashierDrafts(freshStorage, scope);
+  assert.deepEqual(afterDiscard.active, third, 'discarding a held draft must preserve active capture');
+  assert.deepEqual(afterDiscard.held, [second], 'discarding a held draft must remove only that held draft');
+  assert.throws(() => drafts.discardHeldCashierDraft(freshStorage, scope, draft.id), /cashier_draft_not_found/);
 } finally {
   assert.equal(dirname(temporaryDirectory), tmpdir());
   rmSync(temporaryDirectory, { recursive: true, force: true });

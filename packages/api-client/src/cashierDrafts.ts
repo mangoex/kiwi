@@ -165,6 +165,12 @@ export function restoreHeldCashierDraft<T extends DraftLine>(storage: DraftStora
   return draft;
 }
 
+export function discardHeldCashierDraft<T extends DraftLine>(storage: DraftStorage, scope: CashierDraftScope, draftId: string): void {
+  const book = readCashierDrafts<T>(storage, scope);
+  if (!book.held.some((entry) => entry.id === draftId)) throw new Error('cashier_draft_not_found');
+  write(storage, scope, { ...book, held: book.held.filter((entry) => entry.id !== draftId) });
+}
+
 export function clearCashierDraftStorage(storage: DraftStorage): void {
   const keys = Array.from({ length: storage.length }, (_, index) => storage.key(index));
   for (const storedKey of keys) if (storedKey?.startsWith(CASHIER_DRAFT_PREFIX)) storage.removeItem(storedKey);

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { registerWorkspaceNavigationGuard } from '@restaurantos/ui';
-import { cashierDraftStorageKey, holdCashierDraft, readCashierDrafts, restoreHeldCashierDraft,
+import { cashierDraftStorageKey, discardHeldCashierDraft, holdCashierDraft, readCashierDrafts, restoreHeldCashierDraft,
   saveActiveCashierDraft, subscribeToUnauthorized, subscribeToOperationalUnauthorized, type CashierDraft, type CashierDraftScope, type DraftLine } from '@restaurantos/api-client';
 
 /** Persistent browser capture with one writer per cashier/register/authority. */
@@ -124,11 +124,17 @@ export function useCashierDrafts<T extends DraftLine>(
     setHeld(readCashierDrafts<T>(localStorage, scopeRef.current!).held);
     restoreRef.current(draft);
   };
+  const discardHeld = (id: string) => {
+    if (!ready || !scopeRef.current || mountedScopeRef.current !== identity
+      || cashierDraftStorageKey(scopeRef.current) !== identity) throw new Error('El contexto cambió. No se retiró ninguna captura de otra caja.');
+    discardHeldCashierDraft(localStorage, scopeRef.current, id);
+    setHeld(readCashierDrafts<T>(localStorage, scopeRef.current).held);
+  };
   const clearActive = () => {
     if (!scopeRef.current || mountedScopeRef.current !== identity
       || cashierDraftStorageKey(scopeRef.current) !== identity) throw new Error('El contexto cambió. No se retiró ninguna captura de otra caja.');
     saveActiveCashierDraft(localStorage, scopeRef.current, null);
     draftIdentityRef.current = { id: crypto.randomUUID(), paymentKey: crypto.randomUUID(), createdAt: new Date().toISOString() };
   };
-  return { ready, held, error, captureBlocked, hold, restore, clearActive, identity: draftIdentityRef.current };
+  return { ready, held, error, captureBlocked, hold, restore, discardHeld, clearActive, identity: draftIdentityRef.current };
 }
