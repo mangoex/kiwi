@@ -25,6 +25,11 @@ assert.match(adminSession, /fetchApi<AdminSession>\('\/auth\/session'/);
 assert.doesNotMatch(adminSession, /\/auth\/session\$\{requested/);
 assert.doesNotMatch(adminSession, /localStorage\.getItem\('admin_branch_id'\)/);
 
+assert.match(adminSession, /selectActiveBranch/);
+assert.match(adminSession, /\/auth\/branch-selections/);
+assert.match(adminLayout, /aria-label="Sucursal activa"/);
+assert.match(adminLayout, /selectActiveBranch/);
+
 assert.match(adminLayout, /'Sucursal del panel' : 'Alcance de configuración'/);
 assert.match(adminLayout, /VITE_BRANCH_SCOPE_V2_ENABLED/);
 assert.match(adminLayout, /VITE_BRANCH_SCOPE_V2_ENABLED\s*===\s*'true'/);

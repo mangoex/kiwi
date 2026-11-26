@@ -82,6 +82,7 @@ const AdminLayout = () => {
     selectConfigurationScope,
     dashboardBranchId,
     selectDashboardBranch,
+    selectActiveBranch,
   } = useAdminSession();
   const branches = session.allowed_branches;
   let entry: PosAdminReturnContext | null = null;
@@ -89,6 +90,7 @@ const AdminLayout = () => {
   const returnDestination = posReturnDestination(session, entry);
   const branchId = session.active_branch.id;
   const [scopeError, setScopeError] = useState('');
+  const [switchingActiveBranch, setSwitchingActiveBranch] = useState(false);
   const [isAssistantOpen, setIsAssistantOpen] = useState(false);
   useEffect(() => {
     const handleOpen = () => setIsAssistantOpen(true);
@@ -480,6 +482,31 @@ const AdminLayout = () => {
                 <span className="admin-corporate-context" title="El alcance de cada operación se indica dentro de su módulo">Administración corporativa</span>
               ) : <span className="admin-active-branch-label">{session.active_branch.name}</span>}
             </div>}
+            {session.scope.can_select_branch && branches.length > 1 && !isDashboard && (
+              <div className="admin-configuration-scope-control" title="Sucursal activa para módulos operativos (Gastos, Compras locales, Integraciones y POS)">
+                <Store size={17} />
+                <select
+                  aria-label="Sucursal activa"
+                  value={branchId}
+                  disabled={switchingActiveBranch}
+                  onChange={async (event) => {
+                    const targetId = event.target.value;
+                    if (!targetId || targetId === branchId) return;
+                    setScopeError('');
+                    setSwitchingActiveBranch(true);
+                    try {
+                      await selectActiveBranch(targetId);
+                    } catch (error) {
+                      setScopeError(error instanceof Error ? error.message : 'No se pudo cambiar la sucursal activa.');
+                    } finally {
+                      setSwitchingActiveBranch(false);
+                    }
+                  }}
+                >
+                  {branches.map((branch) => <option key={branch.id} value={branch.id}>{branch.name}</option>)}
+                </select>
+              </div>
+            )}
             <button style={{ background: '#fff', border: 'none', borderRadius: '50%', width: 40, height: 40, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', color: 'var(--admin-text-muted)', boxShadow: 'var(--admin-card-shadow)' }}><Bell size={18} /></button>
             {adminAiAssistantEnabled && (
               <button

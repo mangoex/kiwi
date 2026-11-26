@@ -1,8 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useLocation, Navigate } from 'react-router-dom';
 import { ApiError, fetchApi, setApiReadAuthority, hasAdminCapability, canAccessAdminRoute, type AdministrativeSession } from '@restaurantos/api-client';
-import { beginBranchWorkspaceRequest, ensureBranchWorkspace, clearBranchWorkspace, type BranchWorkspaceProfile } from '@restaurantos/api-client';
-import { quarantineWorkspaceSnapshots } from '@restaurantos/ui';
+import { beginBranchWorkspaceRequest, ensureBranchWorkspace, clearBranchWorkspace, installBranchWorkspace, isCurrentBranchWorkspaceRequest, type BranchWorkspaceProfile } from '@restaurantos/api-client';
+import { confirmWorkspaceNavigation, quarantineWorkspaceSnapshots } from '@restaurantos/ui';
 import { useResetSessionQueries } from '../components/AdminQueryProvider';
 import { publishAdminSession, setCanonicalBranchId } from './branchContext';
 import { initialInventoryScope, inventoryScopeAllowed, type InventoryCapabilities, type InventoryQueryScope } from '../features/inventory/inventoryQueryState';
@@ -12,7 +12,7 @@ export interface AdminSession extends AdministrativeSession, Omit<BranchWorkspac
   user: { id: string; email: string; display_name: string; status: string };
   roles: { id: string; name: string; scope: string; branch_id: string | null }[];
   permissions: string[];
-  scope: { level: 'branch' | 'organization'; allowed_branch_ids: string[]; assigned_branch_id: string | null; authorization_version?:number };
+  scope: { level: 'branch' | 'organization'; allowed_branch_ids: string[]; assigned_branch_id: string | null; authorization_version?:number; can_select_branch?: boolean; branch_selection_block_reason?: string | null };
   active_branch: { id: string; name: string; code: string; timezone: string };
   admin_capabilities: Record<string, boolean>;
   allowed_branches: {id:string;name:string;code:string;status:string;timezone:string}[];
@@ -29,6 +29,7 @@ interface AdminSessionContext {
   selectConfigurationScope: (scope: ConfigurationScope) => void;
   dashboardBranchId: string | null;
   selectDashboardBranch: (branchId: string | null) => void;
+  selectActiveBranch: (branchId: string) => Promise<boolean>;
   inventoryQueryScope: InventoryQueryScope | null;
   selectInventoryQueryScope: (scope: InventoryQueryScope) => void;
 }
@@ -183,6 +184,79 @@ export function AdminSessionProvider({children}:{children:ReactNode}) {
     }
     setDashboardBranchId(branchId);
   };
+  const selectActiveBranch = async (branchId: string): Promise<boolean> => {
+    if (branchId === session.active_branch.id) return true;
+    if (!confirmWorkspaceNavigation()) return false;
+    assertCurrentAuthority();
+    const credential = token();
+    if (!credential || credential !== confirmedCredential.current) {
+      throw new ApiError(403, 'session_changed', 'La sesión cambió. Vuelve a validar antes de cambiar de sucursal.');
+    }
+    if (!session.scope.can_select_branch || !session.permissions.includes('pos.branch.select')) {
+      throw new ApiError(403, 'permission_denied', 'Tu sesión no tiene habilitado el cambio de sucursal.');
+    }
+    if (!session.scope.allowed_branch_ids.includes(branchId)) {
+      throw new ApiError(403, 'permission_denied', 'La sucursal no está autorizada.');
+    }
+    const controller = new AbortController();
+    request.current?.abort();
+    request.current = controller;
+    const ticket = beginBranchWorkspaceRequest(credential);
+    setState(current => ({ ...current, validating: true }));
+    try {
+      const nextSession = await fetchApi<AdminSession>('/auth/branch-selections', {
+        method: 'POST',
+        signal: controller.signal,
+        headers: { 'Idempotency-Key': crypto.randomUUID() },
+        body: JSON.stringify({
+          target_branch_id: branchId,
+          expected_authorization_version: session.scope.authorization_version ?? 1,
+        }),
+      });
+      if (controller.signal.aborted || !isCurrentBranchWorkspaceRequest(ticket, token())
+        || nextSession.user.id !== session.user.id
+        || nextSession.organization_id !== session.organization_id
+        || nextSession.active_branch?.id !== branchId) {
+        return false;
+      }
+      if (nextSession.branch_workspace_context) {
+        installBranchWorkspace(nextSession, ticket, token());
+      } else {
+        clearBranchWorkspace();
+      }
+      publishAdminSession(null);
+      setApiReadAuthority(null);
+      quarantineWorkspaceSnapshots();
+      resetQueries();
+      revision.current++;
+      confirmed.current = nextSession;
+      confirmedCredential.current = credential;
+      confirmedRoute.current = route.current;
+      setCanonicalBranchId(nextSession.active_branch.id);
+      publishAdminSession(nextSession);
+      setApiReadAuthority(nextSession);
+      setInventoryQueryScope(initialInventoryScope(nextSession.inventory_query_capabilities));
+      if (nextSession.scope.level !== 'organization') {
+        setConfigurationScope({ kind: 'branch', branch_id: nextSession.active_branch.id });
+        setDashboardBranchId(nextSession.active_branch.id);
+      }
+      setState({ session: nextSession, routeKey: route.current });
+      return true;
+    } catch (error) {
+      if (controller.signal.aborted || credential !== token()) return false;
+      setState({ session, routeKey: route.current });
+      const blockers: Record<string, string> = {
+        branch_switch_open_shift: 'No puedes cambiar de sucursal mientras tu turno de caja está abierto.',
+        branch_switch_uncertain_command: 'Resuelve las operaciones pendientes antes de cambiar de sucursal.',
+        branch_switch_offline_grant: 'La autorización offline de esta sucursal sigue vigente.',
+        branch_switch_pending_reconciliation: 'Sincroniza las operaciones locales pendientes antes de cambiar de sucursal.',
+      };
+      if (error instanceof ApiError && blockers[error.code]) {
+        throw new ApiError(error.status, error.code, blockers[error.code]);
+      }
+      throw error;
+    }
+  };
   const selectInventoryQueryScope = (scope:InventoryQueryScope) => {
     assertCurrentAuthority();
     if (!inventoryScopeAllowed(session.inventory_query_capabilities, scope)) {
@@ -190,7 +264,7 @@ export function AdminSessionProvider({children}:{children:ReactNode}) {
     }
     setInventoryQueryScope(scope);
   };
-  return <Context.Provider value={{session,assertCurrentAuthority,configurationScope,selectConfigurationScope,dashboardBranchId,selectDashboardBranch,inventoryQueryScope,selectInventoryQueryScope}}>
+  return <Context.Provider value={{session,assertCurrentAuthority,configurationScope,selectConfigurationScope,dashboardBranchId,selectDashboardBranch,selectActiveBranch,inventoryQueryScope,selectInventoryQueryScope}}>
     {state.validating && <p role="status">Validando sesión y sucursal…</p>}
     <div key={`${session.user.id}:${session.active_branch.id}:${revision.current}`} inert={Boolean(state.validating)} aria-busy={Boolean(state.validating)}>{children}</div>
   </Context.Provider>;
