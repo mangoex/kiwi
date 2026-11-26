@@ -287,6 +287,7 @@ from restaurant_os.operations import (
     repeat_order,
     replace_order_comment_products,
     require_permission,
+    restore_user,
     retry_print_job,
     reverse_waste_record,
     send_inventory_transfer,
@@ -4603,11 +4604,25 @@ def get_attendance_checks(
 def delete_user_endpoint(
     user_id: str,
     session: SessionDep,
+    permanent: bool = False,
     actor_user_id: ActorUserDep = None,
     authorization: AuthorizationDep = None,
 ) -> dict[str, Any]:
     actor_id = _actor_from_request(actor_user_id, authorization)
-    return _business_response(lambda: delete_user(session, user_id, actor_id))
+    return _business_response(
+        lambda: delete_user(session, user_id, actor_id, permanent=permanent)
+    )
+
+
+@router.post("/users/{user_id}/restore")
+def restore_user_endpoint(
+    user_id: str,
+    session: SessionDep,
+    actor_user_id: ActorUserDep = None,
+    authorization: AuthorizationDep = None,
+) -> dict[str, Any]:
+    actor_id = _actor_from_request(actor_user_id, authorization)
+    return _business_response(lambda: restore_user(session, user_id, actor_id))
 
 
 @router.put("/branches/{branch_id}")

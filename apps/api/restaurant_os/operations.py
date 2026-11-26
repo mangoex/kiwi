@@ -13680,6 +13680,8 @@ def delete_user(
     session: Session,
     user_id: str,
     actor_user_id: str | None = None,
+    *,
+    permanent: bool = False,
 ) -> dict[str, Any]:
     _authority_governance_lock(session)
     actor_id = _actor_user_id(actor_user_id)
@@ -13695,6 +13697,55 @@ def delete_user(
     )
     if not user:
         raise BusinessError("user_not_found", "User was not found")
+    if permanent:
+        if actor_id == user_id:
+            raise BusinessError(
+                "cannot_delete_self", "You cannot permanently delete your own account"
+            )
+        if user["status"] != "suspended":
+            raise BusinessError(
+                "user_must_be_suspended",
+                "Solo se pueden eliminar definitivamente cuentas suspendidas.",
+            )
+        try:
+            session.execute(
+                models.user_credentials.delete().where(models.user_credentials.c.user_id == user_id)
+            )
+            session.execute(
+                models.user_roles.delete().where(models.user_roles.c.user_id == user_id)
+            )
+            session.execute(
+                models.employee_code_registry.delete().where(
+                    models.employee_code_registry.c.organization_id == ORGANIZATION_ID,
+                    models.employee_code_registry.c.subject_type == "user",
+                    models.employee_code_registry.c.subject_id == user_id,
+                )
+            )
+            session.execute(
+                models.users.delete().where(
+                    models.users.c.id == user_id,
+                    models.users.c.organization_id == ORGANIZATION_ID,
+                )
+            )
+            session.flush()
+        except sa.exc.IntegrityError as exc:
+            session.rollback()
+            raise BusinessError(
+                "user_has_history",
+                "No se puede eliminar definitivamente porque esta cuenta tiene historial "
+                "operativo o de auditoría. Puedes restablecerla o mantenerla suspendida.",
+            ) from exc
+        _audit(
+            session,
+            action="user.permanently_deleted",
+            entity_type="user",
+            entity_id=user_id,
+            payload={"email": user["email"], "display_name": user["display_name"]},
+            actor_user_id=actor_id,
+        )
+        session.commit()
+        return {"id": user_id, "status": "deleted", "permanent": True}
+
     if user["status"] != "suspended":
         _bump_authority_versions(session, [user_id])
     session.execute(
@@ -13712,6 +13763,48 @@ def delete_user(
     )
     session.commit()
     return {"id": user_id, "status": "suspended"}
+
+
+def restore_user(
+    session: Session,
+    user_id: str,
+    actor_user_id: str | None = None,
+) -> dict[str, Any]:
+    _authority_governance_lock(session)
+    actor_id = _actor_user_id(actor_user_id)
+    require_permission(session, actor_id, "admin.manage")
+    user = (
+        session.execute(
+            sa.select(models.users)
+            .where(models.users.c.id == user_id, models.users.c.organization_id == ORGANIZATION_ID)
+            .with_for_update()
+        )
+        .mappings()
+        .first()
+    )
+    if not user:
+        raise BusinessError("user_not_found", "User was not found")
+    if user["status"] == "invited":
+        raise BusinessError(
+            "user_not_suspended", "Invited users must complete password setup"
+        )
+    if user["status"] == "suspended":
+        _bump_authority_versions(session, [user_id])
+        session.execute(
+            sa.update(models.users)
+            .where(models.users.c.id == user_id, models.users.c.organization_id == ORGANIZATION_ID)
+            .values(status="active", updated_at=_now())
+        )
+        _audit(
+            session,
+            action="user.restored",
+            entity_type="user",
+            entity_id=user_id,
+            payload={"status": "active"},
+            actor_user_id=actor_id,
+        )
+        session.commit()
+    return {"id": user_id, "status": "active"}
 
 
 def update_branch(

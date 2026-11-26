@@ -9,6 +9,7 @@ from restaurant_os.operations import (
     assign_user_role,
     delete_role,
     delete_user,
+    restore_user,
     select_pos_branch,
     update_role,
     update_role_permissions,
@@ -320,3 +321,38 @@ def test_legacy_authority_schema_preserves_reads_but_refuses_mutations():
             _bump_authority_versions(session, ["legacy-user"])
         assert rejected.value.code == "authorization_migration_required"
         assert session.scalar(sa.text("SELECT COUNT(*) FROM users")) == 1
+
+
+def test_restore_suspended_user_and_permanent_delete():
+    factory, fixture, client = _setup()
+    with factory() as session:
+        sup_id = fixture["supervisor_id"]
+        delete_user(session, sup_id, ADMIN_USER_ID)
+        assert (
+            session.scalar(sa.select(models.users.c.status).where(models.users.c.id == sup_id))
+            == "suspended"
+        )
+        restored = restore_user(session, sup_id, ADMIN_USER_ID)
+        assert restored == {"id": sup_id, "status": "active"}
+        assert (
+            session.scalar(sa.select(models.users.c.status).where(models.users.c.id == sup_id))
+            == "active"
+        )
+
+        # Cannot permanently delete an active user
+        with pytest.raises(BusinessError) as active_err:
+            delete_user(session, sup_id, ADMIN_USER_ID, permanent=True)
+        assert active_err.value.code == "user_must_be_suspended"
+
+        # Suspend again and permanently delete (unused user with no operational history)
+        delete_user(session, sup_id, ADMIN_USER_ID)
+        deleted = delete_user(session, sup_id, ADMIN_USER_ID, permanent=True)
+        assert deleted == {"id": sup_id, "status": "deleted", "permanent": True}
+        assert (
+            session.scalar(sa.select(models.users.c.id).where(models.users.c.id == sup_id)) is None
+        )
+
+        # Cannot permanently delete self
+        with pytest.raises(BusinessError) as self_err:
+            delete_user(session, ADMIN_USER_ID, ADMIN_USER_ID, permanent=True)
+        assert self_err.value.code == "cannot_delete_self"

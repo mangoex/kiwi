@@ -58,5 +58,8 @@ const usersPath = 'apps/admin-web/src/features/users/UsersList.tsx';
 const usersContent = readFileSync(usersPath, 'utf8');
 assert.doesNotMatch(usersContent, /branches\?\.\[0\]\?\.id/, 'UsersList no debe preseleccionar silenciosamente la primera sucursal');
 assert.match(usersContent, /branch_id:\s*nextRole\?\.scope\s*===\s*'branch'\s*\?\s*formData\.branch_id\s*:\s*''/, 'UsersList debe limpiar branch_id al elegir un rol corporativo');
+assert.match(usersContent, /editingUser\?\.status === 'suspended'/, 'UsersList debe mostrar acciones de recuperación/eliminación para cuentas suspendidas');
+assert.match(usersContent, /\/users\/\$\{.*\}\/restore/, 'UsersList debe invocar POST /users/{id}/restore al restablecer');
+assert.match(usersContent, /permanent=true/, 'UsersList debe invocar DELETE /users/{id}?permanent=true al eliminar definitivamente');
 
 console.log('✔ Todos los contratos del Sistema de Diseño UI/UX pasaron satisfactoriamente.');

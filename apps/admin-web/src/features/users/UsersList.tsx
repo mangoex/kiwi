@@ -43,6 +43,7 @@ const UsersList = () => {
   const [editingUser, setEditingUser] = useState<User | null>(null);
   const [formData, setFormData] = useState({ display_name: '', email: '', employee_code: '', password: '', role_id: '', branch_id: '' });
   const [formError, setFormError] = useState('');
+  const [confirmPermanentDelete, setConfirmPermanentDelete] = useState(false);
 
   const { data: users, isLoading, error } = useQuery<User[]>({
     queryKey: ['users'],
@@ -110,6 +111,32 @@ const UsersList = () => {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['users'] })
   });
 
+  const restoreMutation = useMutation({
+    mutationFn: (id: string) => fetchApi(`/users/${id}/restore`, { method: 'POST' }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['users'] });
+      setIsModalOpen(false);
+      setConfirmPermanentDelete(false);
+      setFormError('');
+    },
+    onError: (reason) => setFormError(
+      reason instanceof ApiError ? reason.message : 'No fue posible restablecer la cuenta.',
+    ),
+  });
+
+  const permanentDeleteMutation = useMutation({
+    mutationFn: (id: string) => fetchApi(`/users/${id}?permanent=true`, { method: 'DELETE' }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['users'] });
+      setIsModalOpen(false);
+      setConfirmPermanentDelete(false);
+      setFormError('');
+    },
+    onError: (reason) => setFormError(
+      reason instanceof ApiError ? reason.message : 'No fue posible eliminar definitivamente la cuenta.',
+    ),
+  });
+
   const openModal = (user?: User) => {
     const primaryRole = user?.roles && user.roles.length > 0 ? user.roles[0] : null;
     const userRoleId = primaryRole?.role_id || '';
@@ -121,6 +148,7 @@ const UsersList = () => {
       setEditingUser(null);
       setFormData({ display_name: '', email: '', employee_code: '', password: '', role_id: '', branch_id: '' });
     }
+    setConfirmPermanentDelete(false);
     setFormError('');
     setIsModalOpen(true);
   };
@@ -310,6 +338,57 @@ const UsersList = () => {
               onChange={(e: any) => setFormData({...formData, password: e.target.value})}
             />
           </div>
+          {editingUser?.status === 'suspended' && (
+            <div style={{ padding: 12, borderRadius: 8, background: '#fffbeb', border: '1px solid #fde68a', display: 'grid', gap: 10 }}>
+              <div style={{ fontSize: '0.875rem', fontWeight: 600, color: '#92400e' }}>
+                Esta cuenta está suspendida
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                <Button
+                  variant="secondary"
+                  disabled={restoreMutation.isPending || permanentDeleteMutation.isPending}
+                  onClick={() => {
+                    setFormError('');
+                    restoreMutation.mutate(editingUser.id);
+                  }}
+                >
+                  {restoreMutation.isPending ? 'Restableciendo...' : 'Restablecer cuenta'}
+                </Button>
+                {confirmPermanentDelete ? (
+                  <>
+                    <Button
+                      variant="danger"
+                      disabled={permanentDeleteMutation.isPending || restoreMutation.isPending}
+                      onClick={() => {
+                        setFormError('');
+                        permanentDeleteMutation.mutate(editingUser.id);
+                      }}
+                    >
+                      {permanentDeleteMutation.isPending ? 'Eliminando...' : 'Confirmar eliminar'}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      disabled={permanentDeleteMutation.isPending}
+                      onClick={() => setConfirmPermanentDelete(false)}
+                    >
+                      Cancelar eliminación
+                    </Button>
+                  </>
+                ) : (
+                  <Button
+                    variant="danger"
+                    disabled={restoreMutation.isPending || permanentDeleteMutation.isPending}
+                    onClick={() => {
+                      setFormError('');
+                      setConfirmPermanentDelete(true);
+                    }}
+                  >
+                    Eliminar definitivamente
+                  </Button>
+                )}
+              </div>
+            </div>
+          )}
           {formError && <p role="alert" style={{ margin: 0, color: 'var(--color-red)' }}>{formError}</p>}
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 12, marginTop: 16 }}>
             <Button variant="secondary" onClick={() => setIsModalOpen(false)}>Cancelar</Button>
