@@ -811,3 +811,251 @@ def test_tc406_asistto_agent_webhook_admin_queries(client, test_db, auth_headers
     )
     assert len(logs) >= 3
     assert any(log["payload_raw"]["sender_phone"] == "526672013019" for log in logs)
+
+
+def test_whatsapp_ai_context_includes_variations_and_asks_for_them(test_db):
+    from decimal import Decimal
+
+    now = datetime.now(timezone.utc)
+    cat_id = str(uuid.uuid4())
+    prod_id = str(uuid.uuid4())
+    unit_id = str(uuid.uuid4())
+    inv_item_id = str(uuid.uuid4())
+    direct_group_id = str(uuid.uuid4())
+    shared_set_id = str(uuid.uuid4())
+    shared_group_id = str(uuid.uuid4())
+    variation_id = str(uuid.uuid4())
+    comment_id = str(uuid.uuid4())
+
+    test_db.execute(
+        models.product_categories.insert().values(
+            id=cat_id,
+            organization_id=ORGANIZATION_ID,
+            name="Ensaladas",
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.products.insert().values(
+            id=prod_id,
+            organization_id=ORGANIZATION_ID,
+            category_id=cat_id,
+            name="Ensalada Kiwi",
+            sku="ENS-001",
+            description="Mix de lechugas y toppings",
+            station="kitchen",
+            catalog_scope="organization",
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.price_versions.insert().values(
+            id=str(uuid.uuid4()),
+            organization_id=ORGANIZATION_ID,
+            product_id=prod_id,
+            price_cents=14500,
+            valid_from=now,
+            valid_to=None,
+            created_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_groups.insert().values(
+            id=direct_group_id,
+            organization_id=ORGANIZATION_ID,
+            product_id=prod_id,
+            name="Aderezo",
+            is_required=True,
+            minimum_selections=1,
+            maximum_selections=1,
+            included_selections=1,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_options.insert().values(
+            id=str(uuid.uuid4()),
+            group_id=direct_group_id,
+            name="César",
+            kitchen_text="César",
+            effect_type="addon",
+            price_delta_cents=0,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_options.insert().values(
+            id=str(uuid.uuid4()),
+            group_id=direct_group_id,
+            name="Ranch",
+            kitchen_text="Ranch",
+            effect_type="addon",
+            price_delta_cents=1500,
+            display_order=2,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_sets.insert().values(
+            id=shared_set_id,
+            organization_id=ORGANIZATION_ID,
+            name="Set Proteínas",
+            station="kitchen",
+            updated_by=USER_ID,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_set_products.insert().values(
+            modifier_set_id=shared_set_id,
+            product_id=prod_id,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_groups.insert().values(
+            id=shared_group_id,
+            organization_id=ORGANIZATION_ID,
+            modifier_set_id=shared_set_id,
+            name="Proteína",
+            is_required=True,
+            minimum_selections=1,
+            maximum_selections=1,
+            included_selections=1,
+            display_order=2,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_options.insert().values(
+            id=str(uuid.uuid4()),
+            group_id=shared_group_id,
+            name="Pollo a la plancha",
+            kitchen_text="Pollo a la plancha",
+            effect_type="addon",
+            price_delta_cents=0,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.inventory_units.insert().values(
+            id=unit_id,
+            organization_id=ORGANIZATION_ID,
+            code="KG",
+            name="Kilogramo",
+            precision_scale=3,
+            created_at=now,
+        )
+    )
+    test_db.execute(
+        models.inventory_items.insert().values(
+            id=inv_item_id,
+            organization_id=ORGANIZATION_ID,
+            name="Aguacate",
+            sku="INS-AGU",
+            item_type="ingredient",
+            base_unit_id=unit_id,
+            catalog_scope="organization",
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.ingredient_variations.insert().values(
+            id=variation_id,
+            organization_id=ORGANIZATION_ID,
+            inventory_item_id=inv_item_id,
+            add_label="Aguacate extra",
+            remove_label="Sin aguacate",
+            portion_quantity=Decimal("0.050000"),
+            sale_price_cents=2500,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.ingredient_variation_products.insert().values(
+            id=str(uuid.uuid4()),
+            variation_id=variation_id,
+            product_id=prod_id,
+            allow_add=True,
+            allow_remove=True,
+            add_quantity=Decimal("0.050000"),
+            remove_quantity=Decimal("0.050000"),
+            charge_additional=True,
+            add_price_delta_cents=2500,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.order_comment_presets.insert().values(
+            id=comment_id,
+            organization_id=ORGANIZATION_ID,
+            text="Aderezo aparte",
+            text_normalized="aderezo aparte",
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.order_comment_products.insert().values(
+            id=str(uuid.uuid4()),
+            comment_preset_id=comment_id,
+            product_id=prod_id,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.commit()
+
+    adapter = WhatsAppAdapter()
+    ctx = adapter.build_runtime_context(test_db, ORGANIZATION_ID, "6671234567")
+    menu = ctx["menu_items"]
+    assert "Ensalada Kiwi" in menu
+    assert "Aderezo [OBLIGATORIO" in menu
+    assert "César" in menu
+    assert "Ranch (+$15.00)" in menu
+    assert "Proteína [OBLIGATORIO" in menu
+    assert "Pollo a la plancha" in menu
+    assert "+Aguacate extra (+$25.00)" in menu
+    assert "Sin aguacate" in menu
+    assert "Aderezo aparte" in menu
+
+    rendered = adapter.render_system_prompt(
+        system_prompt="",
+        customer_name=ctx["customer_name"],
+        menu_items=menu,
+        context=ctx,
+    )
+    assert "OBLIGATORIAS" in rendered
+    assert "preguntar" in rendered.lower()
