@@ -136,6 +136,14 @@ acciones finales visibles. Gates: prueba semántica, contrato, pytest/ruff focal
 `git diff --check`, CI aplicable y auditoría independiente R3; despliegue y migración productiva
 conservan autorización separada. La cobertura de autocompletado documental y multimodal del borrador
 de compra (`PUR-AI-CAPTURE-001`, `BDD-SC-804`) se registra en `TDD-TC-474` (`docs/04-TDD-procurement-assistance.md`).
+Descuento general en porcentaje (`0109_purchase_general_discount`): extender contrato JSON Schema,
+`tests/frontend/test_purchase_workspace.mjs` y `apps/api/tests/test_purchase_workspace.py` para
+cubrir cálculo sobre `(subtotal + tax_total)`, prorrateo exacto al costo de inventario y costo por
+unidad base, confirmación con recepción y retiro de caja por el total descontado, exclusión mutua
+con descuentos por partida (`purchase_discount_conflict`), rechazo fuera de `0..100`, preservación
+en edición de borrador y migración upgrade/downgrade bloqueada con historial. Preguntas operativas:
+¿el costo promedio y retiro de caja coinciden con el total descontado sin pérdida de centavos?,
+¿se rechaza de forma fail-closed combinar descuento general y por partida o porcentajes fuera de rango?
 
 ## TDD-TS-162 Borradores de compra inspeccionables y editables
 

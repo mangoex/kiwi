@@ -4269,7 +4269,20 @@ acredita métodos de §34.7 todavía no soportados por el recorrido actual.
 La migración aditiva incorpora `purchase_documents.delivered_by_name VARCHAR(160) NULL`; documentos
 anteriores conservan `NULL`. El downgrade se permite sólo cuando no existe un nombre persistido,
 para no borrar evidencia descriptiva. Creación, recibo idempotente, detalle y listado devuelven el
-campo sin incluirlo en logs ni auditoría. El editor integra un asistente opcional de autocompletado
+campo sin incluirlo en logs ni auditoría. La migración aditiva `0109_purchase_general_discount`
+incorpora `purchase_documents.general_discount_percent NUMERIC(9, 6) NOT NULL DEFAULT 0` con
+restricción `0 <= general_discount_percent <= 100` (downgrade bloqueado si existen compras con
+porcentaje mayor a cero). Cuando `general_discount_percent > 0`, el dominio exige que todas las
+partidas tengan `discount = 0` (`purchase_discount_conflict` si se combinan), calcula
+`discount_total = (subtotal + tax_total) * (general_discount_percent / 100)` con `Decimal`,
+prorratea `discount_total` proporcionalmente al importe bruto `(cantidad * precio + impuesto)` de
+cada partida absorbiendo el residuo en la última partida no nula para preservar la suma exacta,
+reduce `line_total` e `inventory_cost = max(0, line_subtotal - descuento_asignado)` junto con
+`cost_per_base_unit`, y mantiene `total = subtotal - discount_total + tax_total`. Al confirmar,
+recepción e inventario usan el `inventory_cost` prorrateado y el retiro de caja usa `total`. En el
+editor, capturar un porcentaje mayor a cero limpia y deshabilita el campo `Descuento ($)` por
+partida; `PurchaseSummary` muestra la etiqueta de descuento general con porcentaje formateado a dos
+decimales. El editor integra un asistente opcional de autocompletado
 documental y multimodal (`PUR-AI-CAPTURE-001`, §61.1) que consulta `POST /api/v1/purchases/ai-extract`
 y aplica el resultado como estado local editable (`applyExtraction`) sin persistir ni alterar el
 contrato de `POST /api/v1/purchases/preview` o `POST /api/v1/purchases`.

@@ -14,6 +14,19 @@ export function purchaseCaptureError(input: string | undefined): string {
   if (input === undefined) return '';
   return /^\d+(?:[.,]\d{1,2})?$/.test(input.trim()) ? '' : 'Usa máximo 2 decimales, sin signos ni exponentes.';
 }
+export function purchasePercentCaptureError(input: string | undefined): string {
+  if (input === undefined) return '';
+  const baseError = purchaseCaptureError(input);
+  if (baseError) return baseError;
+  const normalized = input.trim().replace(',', '.');
+  const [whole, fraction = ''] = normalized.split('.');
+  const basisPoints = BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0').slice(0, 2));
+  return basisPoints > 10000n ? 'El descuento general debe estar entre 0 y 100%.' : '';
+}
+export function hasPositivePurchaseDecimal(value: string | number | null | undefined): boolean {
+  const normalized = String(value ?? '').trim().replace(',', '.');
+  return /^(?:\d+(?:\.\d*)?|\.\d+)$/.test(normalized) && /[1-9]/.test(normalized);
+}
 
 export interface PurchaseDraftLine {
   id: string;
@@ -44,6 +57,8 @@ export interface PurchaseDraft {
   document_date: string;
   payment_method: string;
   paid_from_cash: boolean;
+  general_discount_percent: string;
+  general_discount_percent_input?: string;
   delivered_by_name: string;
   supplier_catalog_exception: boolean;
   supplier_catalog_exception_reason: string;
@@ -61,11 +76,13 @@ export interface PurchaseDraft {
 export interface PersistedPurchaseDraft {
   id: string; branch_id: string; supplier_id: string; folio: string; document_type: string;
   document_date: string; payment_method: string; paid_from_cash: boolean; version: number;
+  general_discount_percent?: string | number | null;
   delivered_by_name?: string | null; notes?: string | null; evidence_url?: string | null;
   lines: { id: string; presentation_id: string; presentation_quantity: string | number; unit_price: string | number; discount: string | number; tax: string | number; presentation_snapshot?: { supplier_catalog_exception?: boolean; supplier_catalog_exception_reason?: string | null } }[];
 }
 export type PurchaseDraftAction =
   | { type: 'header'; key: 'supplier_id' | 'folio' | 'document_type' | 'document_date' | 'delivered_by_name' | 'notes' | 'evidence_url' | 'payment_method' | 'supplier_catalog_exception_reason'; value: string }
+  | { type: 'generalDiscount'; value: string }
   | { type: 'defaultDate'; value: string }
   | { type: 'cash'; value: boolean }
   | { type: 'supplierException'; value: boolean }
@@ -90,7 +107,7 @@ export function branchLocalDate(timeZone: string, now = new Date()): string {
   }
 }
 export function initialPurchaseDraft(scope: string, branchId: string, date: string, key: string, lineId: string): PurchaseDraft {
-  return { scope, branch_id: branchId, supplier_id: '', folio: '', document_type: 'invoice', document_date: date, payment_method: 'cash', paid_from_cash: true, delivered_by_name: '', supplier_catalog_exception: false, supplier_catalog_exception_reason: '', notes: '', evidence_url: '', lines: [emptyLine(lineId)], creationKey: key, phase: 'editing', message: '', dirty: false };
+  return { scope, branch_id: branchId, supplier_id: '', folio: '', document_type: 'invoice', document_date: date, payment_method: 'cash', paid_from_cash: true, general_discount_percent: '0', delivered_by_name: '', supplier_catalog_exception: false, supplier_catalog_exception_reason: '', notes: '', evidence_url: '', lines: [emptyLine(lineId)], creationKey: key, phase: 'editing', message: '', dirty: false };
 }
 export function purchaseDraftFromDocument(scope: string, purchase: PersistedPurchaseDraft, key: string): PurchaseDraft {
   const exceptionLine = purchase.lines.find(line => line.presentation_snapshot?.supplier_catalog_exception === true);
@@ -103,6 +120,7 @@ export function purchaseDraftFromDocument(scope: string, purchase: PersistedPurc
     document_date: purchase.document_date.slice(0, 10),
     payment_method: purchase.payment_method,
     paid_from_cash: purchase.paid_from_cash,
+    general_discount_percent: purchase.general_discount_percent != null ? String(purchase.general_discount_percent) : '0',
     delivered_by_name: purchase.delivered_by_name || '',
     supplier_catalog_exception: Boolean(exceptionLine),
     supplier_catalog_exception_reason: exceptionLine?.presentation_snapshot?.supplier_catalog_exception_reason || '',
@@ -127,6 +145,7 @@ export function purchaseDraftFromDocument(scope: string, purchase: PersistedPurc
 export function restorePurchaseDraft(draft: PurchaseDraft): PurchaseDraft {
   const compatibleDraft = {
     ...draft,
+    general_discount_percent: draft.general_discount_percent ?? '0',
     delivered_by_name: draft.delivered_by_name || '',
     supplier_catalog_exception: Boolean(draft.supplier_catalog_exception),
     supplier_catalog_exception_reason: draft.supplier_catalog_exception_reason || '',
@@ -144,6 +163,23 @@ export function purchaseDraftReducer(state: PurchaseDraft, action: PurchaseDraft
     : state;
   state = { ...state, dirty: true };
   if (action.type === 'header') return { ...state, [action.key]: action.value, ...(action.key === 'payment_method' ? { paid_from_cash: action.value === 'cash' } : {}), message: '' };
+  if (action.type === 'generalDiscount') {
+    const normalized = action.value.trim().replace(',', '.');
+    const clearsLineDiscounts = hasPositivePurchaseDecimal(normalized);
+    return {
+      ...state,
+      general_discount_percent: normalized,
+      general_discount_percent_input: action.value,
+      lines: clearsLineDiscounts
+        ? state.lines.map(line => ({
+            ...line,
+            discount: '0',
+            manualInputs: { ...line.manualInputs, discount: undefined },
+          }))
+        : state.lines,
+      message: '',
+    };
+  }
   if (action.type === 'cash') return { ...state, paid_from_cash: action.value, payment_method: action.value ? 'cash' : 'other' };
   if (action.type === 'supplierException') return {
     ...state,
@@ -154,6 +190,8 @@ export function purchaseDraftReducer(state: PurchaseDraft, action: PurchaseDraft
   if (action.type === 'applyExtraction') {
     const ext = action.extraction;
     const method = ext.payment_method || state.payment_method || 'cash';
+    const hasGeneral = hasPositivePurchaseDecimal(state.general_discount_percent);
+    const extractedLines = ext.lines.length > 0 ? ext.lines.slice(0, 200) : state.lines;
     return {
       ...state,
       supplier_id: ext.supplier_id || state.supplier_id,
@@ -163,14 +201,20 @@ export function purchaseDraftReducer(state: PurchaseDraft, action: PurchaseDraft
       payment_method: method,
       paid_from_cash: method === 'cash',
       notes: ext.notes || state.notes,
-      lines: ext.lines.length > 0 ? ext.lines.slice(0, 200) : state.lines,
+      lines: hasGeneral ? extractedLines.map(line => ({ ...line, discount: '0' })) : extractedLines,
       message: '',
     };
   }
-  if (action.type === 'capture') return { ...state, lines: state.lines.map(line => line.id === action.id ? {
-    ...line, [action.key]: action.value.trim().replace(',', '.'), manualInputs: { ...line.manualInputs, [action.key]: action.value },
-  } : line) };
-  if (action.type === 'line') return { ...state, lines: state.lines.map(line => line.id === action.id ? { ...line, [action.key]: action.value, manualInputs: { ...line.manualInputs, [action.key]: undefined }, ...(action.key === 'presentation_id' && action.value ? { ai_match_status: 'matched' as const } : {}) } : line) };
+  if (action.type === 'capture') {
+    if (action.key === 'discount' && hasPositivePurchaseDecimal(state.general_discount_percent)) return state;
+    return { ...state, lines: state.lines.map(line => line.id === action.id ? {
+      ...line, [action.key]: action.value.trim().replace(',', '.'), manualInputs: { ...line.manualInputs, [action.key]: action.value },
+    } : line) };
+  }
+  if (action.type === 'line') {
+    if (action.key === 'discount' && hasPositivePurchaseDecimal(state.general_discount_percent)) return state;
+    return { ...state, lines: state.lines.map(line => line.id === action.id ? { ...line, [action.key]: action.value, manualInputs: { ...line.manualInputs, [action.key]: undefined }, ...(action.key === 'presentation_id' && action.value ? { ai_match_status: 'matched' as const } : {}) } : line) };
+  }
   if (action.type === 'add' && state.lines.length < 200) {
     const index = action.afterId ? state.lines.findIndex(line => line.id === action.afterId) : -1;
     const lines = [...state.lines];
@@ -185,6 +229,7 @@ export function purchasePayload(draft: PurchaseDraft): PurchaseCreateInputV1 {
     branch_id: draft.branch_id, supplier_id: draft.supplier_id, folio: draft.folio,
     document_type: draft.document_type as PurchaseDocumentType, document_date: draft.document_date,
     payment_method: draft.payment_method as PurchasePaymentMethod, paid_from_cash: draft.paid_from_cash,
+    general_discount_percent: draft.general_discount_percent || '0',
     delivered_by_name: draft.delivered_by_name,
     supplier_catalog_exception: Boolean(draft.supplier_catalog_exception),
     supplier_catalog_exception_reason: draft.supplier_catalog_exception_reason || '',
@@ -211,6 +256,8 @@ export function purchasePreviewReady(draft: PurchaseDraft): boolean {
   if (
     draft.phase !== 'editing'
     || requiredDocumentFields.some(value => !value.trim())
+    || Boolean(purchasePercentCaptureError(draft.general_discount_percent_input))
+    || !draft.general_discount_percent.trim()
     || draft.lines.length < 1
     || draft.lines.length > 200
     || (draft.supplier_catalog_exception && !draft.supplier_catalog_exception_reason.trim())

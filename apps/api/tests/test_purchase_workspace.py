@@ -1624,3 +1624,214 @@ def test_three_line_cash_receipt_has_exact_prior_weighted_cost_and_compensation(
             )
         )
         assert quantity == Decimal("10")
+
+
+def test_general_discount_percent_applies_to_gross_total_prorates_inventory_and_confirms():
+    from test_platform_api import _open_shift
+
+    client, headers, suppliers = _workspace()
+    assert _open_shift(client, opening_cash_cents=200000, headers=headers).status_code == 200
+    presentation = client.post(
+        "/api/v1/purchase-presentations",
+        headers=headers,
+        json={
+            **_presentation(suppliers[0]),
+            "code": "SR-GENDISC-1",
+            "base_unit_yield": "10",
+            "usable_content": "10",
+        },
+    ).json()
+    payload = {
+        "branch_id": BRANCH_ID,
+        "supplier_id": suppliers[0],
+        "document_type": "invoice",
+        "folio": "GENDISC-001",
+        "document_date": "2026-11-28",
+        "payment_method": "cash",
+        "paid_from_cash": True,
+        "general_discount_percent": "10",
+        "lines": [
+            {
+                "presentation_id": presentation["id"],
+                "quantity": "2",
+                "unit_price": "100",
+                "discount": "0",
+                "tax": "32",
+            },
+            {
+                "presentation_id": presentation["id"],
+                "quantity": "1",
+                "unit_price": "100",
+                "discount": "0",
+                "tax": "16",
+            },
+        ],
+    }
+    # Subtotal = 300, tax_total = 48, gross_total = 348.
+    # 10% of 348 = 34.80 -> total = 313.20.
+    # Line 1 gross = 232 (2/3 of 348) -> alloc 23.20 -> inv_cost 176.80, total 208.80.
+    # Line 2 gross = 116 (1/3 of 348) -> alloc 11.60 -> inv_cost 88.40, total 104.40.
+    preview = client.post("/api/v1/purchases/preview", headers=headers, json=payload)
+    assert preview.status_code == 200, preview.text
+    preview_data = preview.json()
+    assert Decimal(preview_data["general_discount_percent"]) == Decimal("10")
+    assert Decimal(preview_data["subtotal"]) == Decimal("300")
+    assert Decimal(preview_data["tax_total"]) == Decimal("48")
+    assert Decimal(preview_data["discount_total"]) == Decimal("34.80")
+    assert Decimal(preview_data["total"]) == Decimal("313.20")
+    assert preview_data["cash_total_cents"] == 31320
+    assert Decimal(preview_data["lines"][0]["inventory_cost"]) == Decimal("176.80")
+    assert Decimal(preview_data["lines"][0]["cost_per_base_unit"]) == Decimal("8.84")
+    assert Decimal(preview_data["lines"][0]["line_total"]) == Decimal("208.80")
+    assert Decimal(preview_data["lines"][1]["inventory_cost"]) == Decimal("88.40")
+    assert Decimal(preview_data["lines"][1]["cost_per_base_unit"]) == Decimal("8.84")
+    assert Decimal(preview_data["lines"][1]["line_total"]) == Decimal("104.40")
+
+    created = client.post(
+        "/api/v1/purchases",
+        headers={
+            **headers,
+            "Idempotency-Key": "sr-gendisc-create-1",
+            "If-Purchase-Preview": preview_data["context_fingerprint"],
+        },
+        json=payload,
+    )
+    assert created.status_code == 200, created.text
+    doc = created.json()
+    assert Decimal(doc["general_discount_percent"]) == Decimal("10")
+    assert Decimal(doc["discount_total"]) == Decimal("34.80")
+    assert Decimal(doc["total"]) == Decimal("313.20")
+
+    # Update draft to 15% general discount and verify versioned update preserves exact math
+    updated_payload = {**payload, "general_discount_percent": "15"}
+    updated_preview = client.post(
+        "/api/v1/purchases/preview", headers=headers, json=updated_payload
+    ).json()
+    assert Decimal(updated_preview["discount_total"]) == Decimal("52.20")
+    assert Decimal(updated_preview["total"]) == Decimal("295.80")
+    updated = client.put(
+        f"/api/v1/purchases/{doc['id']}",
+        headers={
+            **headers,
+            "Idempotency-Key": "sr-gendisc-update-1",
+            "If-Purchase-Preview": updated_preview["context_fingerprint"],
+        },
+        json={**updated_payload, "expected_version": 1},
+    )
+    assert updated.status_code == 200, updated.text
+    assert Decimal(updated.json()["general_discount_percent"]) == Decimal("15")
+    assert Decimal(updated.json()["total"]) == Decimal("295.80")
+
+    # Confirm receipt and verify cash withdrawal and inventory movements use discounted amounts
+    confirmed = client.post(
+        f"/api/v1/purchases/{doc['id']}/confirm",
+        headers={**headers, "Idempotency-Key": "sr-gendisc-confirm-1"},
+        json={"register_id": "CAJA-01", "expected_version": 2},
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    confirmed_doc = confirmed.json()
+    assert confirmed_doc["cash_movements"][0]["amount_cents"] == 29580
+    total_inv_cost = sum(
+        Decimal(str(m["total_cost"])) for m in confirmed_doc["inventory_movements"]
+    )
+    assert total_inv_cost == Decimal("247.80")
+
+
+def test_general_discount_percent_rejects_line_discount_conflict_and_out_of_range():
+    client, headers, suppliers = _workspace()
+    presentation = client.post(
+        "/api/v1/purchase-presentations", headers=headers, json=_presentation(suppliers[0])
+    ).json()
+    base_payload = {
+        "branch_id": BRANCH_ID,
+        "supplier_id": suppliers[0],
+        "document_type": "invoice",
+        "folio": "GENDISC-ERR-1",
+        "document_date": "2026-11-28",
+        "payment_method": "other",
+        "paid_from_cash": False,
+        "lines": [
+            {
+                "presentation_id": presentation["id"],
+                "quantity": "2",
+                "unit_price": "100",
+                "discount": "5",
+                "tax": "0",
+            }
+        ],
+    }
+    before = _effects(client)
+    conflict = client.post(
+        "/api/v1/purchases/preview",
+        headers=headers,
+        json={**base_payload, "general_discount_percent": "10"},
+    )
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json()["detail"]["code"] == "purchase_discount_conflict"
+
+    for invalid_pct in ("100.01", "-1", "abc"):
+        rejected = client.post(
+            "/api/v1/purchases/preview",
+            headers=headers,
+            json={
+                **base_payload,
+                "general_discount_percent": invalid_pct,
+                "lines": [{**base_payload["lines"][0], "discount": "0"}],
+            },
+        )
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()["detail"]["code"] == "invalid_purchase_discount"
+    assert _effects(client) == before
+
+
+def test_general_discount_percent_100_percent_and_proration_residual_reconcile():
+    client, headers, suppliers = _workspace()
+    presentation = client.post(
+        "/api/v1/purchase-presentations", headers=headers, json=_presentation(suppliers[0])
+    ).json()
+    # 3 equal lines with 33.33% general discount -> residual absorbed on last non-zero line
+    line_item = {
+        "presentation_id": presentation["id"],
+        "quantity": "1",
+        "unit_price": "10",
+        "discount": "0",
+        "tax": "0",
+    }
+    residual_payload = {
+        "branch_id": BRANCH_ID,
+        "supplier_id": suppliers[0],
+        "document_type": "invoice",
+        "folio": "GENDISC-RESIDUAL",
+        "document_date": "2026-11-28",
+        "payment_method": "other",
+        "paid_from_cash": False,
+        "general_discount_percent": "33.33",
+        "lines": [line_item, line_item, line_item],
+    }
+    res_preview = client.post("/api/v1/purchases/preview", headers=headers, json=residual_payload)
+    assert res_preview.status_code == 200, res_preview.text
+    res_data = res_preview.json()
+    sum_lines = sum(Decimal(line["line_total"]) for line in res_data["lines"])
+    assert sum_lines == Decimal(res_data["total"])
+
+    # 100% discount with tax > 0: total = 0, inventory_cost = 0 (never negative)
+    full_payload = {
+        **residual_payload,
+        "folio": "GENDISC-100",
+        "general_discount_percent": "100",
+        "lines": [
+            {
+                "presentation_id": presentation["id"],
+                "quantity": "1",
+                "unit_price": "100",
+                "discount": "0",
+                "tax": "16",
+            }
+        ],
+    }
+    full_preview = client.post("/api/v1/purchases/preview", headers=headers, json=full_payload)
+    assert full_preview.status_code == 200, full_preview.text
+    full_data = full_preview.json()
+    assert Decimal(full_data["total"]) == Decimal("0")
+    assert Decimal(full_data["lines"][0]["inventory_cost"]) == Decimal("0")
+    assert Decimal(full_data["lines"][0]["line_total"]) == Decimal("0")

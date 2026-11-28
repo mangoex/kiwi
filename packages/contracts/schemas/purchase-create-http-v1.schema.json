@@ -98,6 +98,9 @@
     "paid_from_cash": {
       "type": "boolean"
     },
+    "general_discount_percent": {
+      "$ref": "#/$defs/decimal"
+    },
     "delivered_by_name": {
       "type": "string",
       "maxLength": 160

@@ -48,6 +48,7 @@
     },
     "payment_method": { "enum": ["cash", "transfer", "card", "other"] },
     "paid_from_cash": { "type": "boolean" },
+    "general_discount_percent": { "$ref": "#/$defs/decimal" },
     "expected_version": { "type": "integer", "minimum": 1 },
     "delivered_by_name": { "type": "string", "maxLength": 160 },
     "supplier_catalog_exception": { "type": "boolean" },

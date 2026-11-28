@@ -1825,6 +1825,7 @@ purchase_documents = sa.Table(
     sa.Column("document_date", sa.DateTime(timezone=True), nullable=False),
     sa.Column("delivered_by_name", sa.String(160), nullable=True),
     sa.Column("subtotal", sa.Numeric(18, 6), nullable=False),
+    sa.Column("general_discount_percent", sa.Numeric(9, 6), nullable=False, server_default="0"),
     sa.Column("discount_total", sa.Numeric(18, 6), nullable=False),
     sa.Column("tax_total", sa.Numeric(18, 6), nullable=False),
     sa.Column("freight_total", sa.Numeric(18, 6), nullable=False, server_default="0"),
@@ -1861,6 +1862,10 @@ purchase_documents = sa.Table(
         name="ck_purchase_documents_creator_origin",
     ),
     sa.CheckConstraint("version >= 1", name="ck_purchase_documents_version"),
+    sa.CheckConstraint(
+        "general_discount_percent >= 0 AND general_discount_percent <= 100",
+        name="ck_purchase_documents_general_discount_percent",
+    ),
 )
 
 corporate_purchase_orders = sa.Table(

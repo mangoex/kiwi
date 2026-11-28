@@ -7,7 +7,7 @@ import './PurchaseDocumentEditor.css';
 export interface PurchaseDocumentView {
   id: string; folio: string; document_type: string; status: string; total: string | number;
   delivered_by_name?: string | null;
-  document_date?: string; subtotal?: string | number; discount_total?: string | number; tax_total?: string | number;
+  document_date?: string; subtotal?: string | number; general_discount_percent?: string | number; discount_total?: string | number; tax_total?: string | number;
   lines?: { id: string; presentation_snapshot?: { name?: string; base_unit_code?: string }; presentation_quantity?: string | number; base_quantity?: string | number; unit_price?: string | number; discount?: string | number; tax?: string | number; line_total?: string | number }[];
 }
 export interface PurchasePaymentReview { branchName: string; method: string; registerId: string; cashShiftId: string; message: string; recovering: boolean; canManage: boolean; canConfirm: boolean; }

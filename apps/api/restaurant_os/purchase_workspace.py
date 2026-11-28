@@ -51,6 +51,7 @@ PURCHASE_KEYS = {
     "delivered_by_name",
     "payment_method",
     "paid_from_cash",
+    "general_discount_percent",
     "supplier_catalog_exception",
     "supplier_catalog_exception_reason",
     "freight_total",
@@ -104,6 +105,15 @@ def require_explicit_purchase_prices(payload: dict[str, Any]) -> None:
             )
     if not isinstance(payload["paid_from_cash"], bool):
         raise BusinessError("workspace_payload_invalid", "paid_from_cash must be boolean")
+    if "general_discount_percent" in payload:
+        raw_gdp = payload["general_discount_percent"]
+        if not isinstance(raw_gdp, str) or not re.fullmatch(
+            r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", raw_gdp
+        ):
+            raise BusinessError(
+                "invalid_purchase_discount",
+                "general_discount_percent must be an exact decimal string",
+            )
     if not isinstance(payload["lines"], list) or not 1 <= len(payload["lines"]) <= MAX_LINES:
         raise BusinessError("purchase_lines_required", "Purchase requires 1 to 200 lines")
     for line in payload.get("lines", []) if isinstance(payload.get("lines"), list) else []:
@@ -197,6 +207,22 @@ def prepare_purchase(
     if freight != 0:
         raise BusinessError(
             "freight_cost_policy_required", "Freight allocation policy is not approved"
+        )
+    raw_general_discount = payload.get("general_discount_percent", "0")
+    if raw_general_discount is None or raw_general_discount == "":
+        raw_general_discount = "0"
+    try:
+        general_discount_percent = decimal_value(
+            raw_general_discount, "general_discount_percent", positive=False
+        )
+    except BusinessError as exc:
+        raise BusinessError(
+            "invalid_purchase_discount", "Invalid general_discount_percent"
+        ) from exc
+    if general_discount_percent < Decimal("0") or general_discount_percent > Decimal("100"):
+        raise BusinessError(
+            "invalid_purchase_discount",
+            "general_discount_percent must be between 0 and 100",
         )
     raw_lines = payload.get("lines")
     if not isinstance(raw_lines, list) or not 1 <= len(raw_lines) <= MAX_LINES:
@@ -310,6 +336,49 @@ def prepare_purchase(
         subtotal += line["inventory_cost"] + line["discount"]
         discount += line["discount"]
         tax += line["tax"]
+    if general_discount_percent > Decimal("0"):
+        if any(line["discount"] > Decimal("0") for line in lines):
+            raise BusinessError(
+                "purchase_discount_conflict",
+                "Cannot combine general_discount_percent with per-line discounts",
+            )
+        gross_total = subtotal + tax
+        general_discount_total = purchase_decimal(
+            (gross_total * general_discount_percent) / Decimal("100"), "discount_total"
+        )
+        line_grosses = [
+            purchase_decimal(line["presentation_quantity"] * line["unit_price"], "line_subtotal")
+            + line["tax"]
+            for line in lines
+        ]
+        last_nonzero_idx = max(
+            (idx for idx, gross in enumerate(line_grosses) if gross > Decimal("0")),
+            default=-1,
+        )
+        remaining_discount = general_discount_total
+        for idx, line in enumerate(lines):
+            line_subtotal = purchase_decimal(
+                line["presentation_quantity"] * line["unit_price"], "line_subtotal"
+            )
+            line_gross = line_grosses[idx]
+            if gross_total == Decimal("0") or line_gross == Decimal("0"):
+                allocated = Decimal("0")
+            elif idx == last_nonzero_idx:
+                allocated = purchase_decimal(remaining_discount, "discount")
+            else:
+                allocated = purchase_decimal(
+                    (general_discount_total * line_gross) / gross_total, "discount"
+                )
+                remaining_discount -= allocated
+            line_inventory_cost = purchase_decimal(
+                max(Decimal("0"), line_subtotal - allocated), "inventory_cost"
+            )
+            line["inventory_cost"] = line_inventory_cost
+            line["cost_per_base_unit"] = purchase_decimal(
+                line_inventory_cost / line["base_quantity"], "cost_per_base_unit"
+            )
+            line["line_total"] = purchase_decimal(line_gross - allocated, "line_total")
+        discount = general_discount_total
     try:
         document_date = _parse_document_date(payload.get("document_date"), _now())
     except (ValueError, TypeError, OverflowError) as exc:
@@ -322,6 +391,7 @@ def prepare_purchase(
         "document_date": document_date,
         "delivered_by_name": delivered_by_name,
         "subtotal": purchase_decimal(subtotal, "subtotal"),
+        "general_discount_percent": general_discount_percent,
         "discount_total": purchase_decimal(discount, "discount_total"),
         "tax_total": purchase_decimal(tax, "tax_total"),
         "freight_total": freight,
@@ -384,6 +454,7 @@ def create_agent_purchase_draft(
         "document_date": prepared["document_date"],
         "delivered_by_name": prepared["delivered_by_name"],
         "subtotal": prepared["subtotal"],
+        "general_discount_percent": prepared["general_discount_percent"],
         "discount_total": prepared["discount_total"],
         "tax_total": prepared["tax_total"],
         "freight_total": prepared["freight_total"],

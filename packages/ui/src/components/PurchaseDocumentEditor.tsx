@@ -2,7 +2,7 @@ import React, { useEffect, useReducer, useRef, useState } from 'react';
 import { Plus, Sparkles, Trash2 } from 'lucide-react';
 import { Button } from './Button';
 import { Modal } from './Modal';
-import { branchLocalDate, formatPurchaseDecimal, initialPurchaseDraft, purchaseCaptureError, purchaseDraftFromDocument, purchaseDraftReducer, purchasePayload, purchasePreviewReady, restorePurchaseDraft, type PersistedPurchaseDraft, type PurchaseDraft } from './purchaseDraft';
+import { branchLocalDate, formatPurchaseDecimal, hasPositivePurchaseDecimal, initialPurchaseDraft, purchaseCaptureError, purchaseDraftFromDocument, purchaseDraftReducer, purchasePayload, purchasePercentCaptureError, purchasePreviewReady, restorePurchaseDraft, type PersistedPurchaseDraft, type PurchaseDraft } from './purchaseDraft';
 import { PurchaseDecimalField } from './PurchaseDecimalField';
 import { PurchaseSummary } from './PurchaseSummary';
 import { usePythonPreview, type WorkspaceRequest } from './usePythonPreview';
@@ -38,7 +38,7 @@ export interface PurchaseAiExtractResponse {
 }
 export interface PurchasePreview {
   context_fingerprint: string;
-  source: 'python'; subtotal: string; discount_total: string; tax_total: string; total: string;
+  source: 'python'; subtotal: string; general_discount_percent?: string; discount_total: string; tax_total: string; total: string;
   lines: { presentation_snapshot: { name: string; base_unit_code?: string; base_unit_yield: string }; base_quantity: string; inventory_cost: string; cost_per_base_unit: string; line_total: string }[];
 }
 export interface PurchaseDocumentEditorProps {
@@ -89,7 +89,9 @@ export function PurchaseDocumentEditor(props: PurchaseDocumentEditorProps) {
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   useEffect(() => { if (initialSupplierId && !editingPurchase) dispatch({ type: 'header', key: 'supplier_id', value: initialSupplierId }); }, [initialSupplierId, editingPurchase]);
   const exceptionReasonValid = !draft.supplier_catalog_exception || Boolean(draft.supplier_catalog_exception_reason.trim());
-  const captureValid = draft.lines.every(line => Object.values(line.manualInputs || {}).every(input => !purchaseCaptureError(input)));
+  const generalDiscountError = purchasePercentCaptureError(draft.general_discount_percent_input);
+  const generalDiscountActive = hasPositivePurchaseDecimal(draft.general_discount_percent);
+  const captureValid = !generalDiscountError && Boolean(draft.general_discount_percent.trim()) && draft.lines.every(line => Object.values(line.manualInputs || {}).every(input => !purchaseCaptureError(input)));
   const compatible = captureValid && Boolean(draft.document_date) && exceptionReasonValid && draft.lines.every(line => presentations.some(pres => (
     pres.id === line.presentation_id
     && (pres.supplier_id === draft.supplier_id || draft.supplier_catalog_exception)
@@ -276,6 +278,13 @@ export function PurchaseDocumentEditor(props: PurchaseDocumentEditorProps) {
         <label>Forma de pago<select value={draft.payment_method} onChange={e => dispatch({ type: 'header', key: 'payment_method', value: e.target.value })}><option value="cash">Efectivo de caja</option><option value="transfer">Transferencia</option><option value="card">Tarjeta</option><option value="other">Otro</option></select></label>
         <label>Notas<input maxLength={600} value={draft.notes} onChange={e => dispatch({ type: 'header', key: 'notes', value: e.target.value })} /></label>
         <label>Referencia de evidencia<input maxLength={600} value={draft.evidence_url} onChange={e => dispatch({ type: 'header', key: 'evidence_url', value: e.target.value })} /></label>
+        <PurchaseDecimalField
+          label="Descuento general (%)"
+          value={draft.general_discount_percent}
+          input={draft.general_discount_percent_input}
+          error={generalDiscountError}
+          onChange={value => dispatch({ type: 'generalDiscount', value })}
+        />
         <label className="purchase-exception-toggle"><input type="checkbox" checked={Boolean(draft.supplier_catalog_exception)} onChange={e => dispatch({ type: 'supplierException', value: e.target.checked })} /> Compra excepcional con presentación de otro proveedor</label>
         {draft.supplier_catalog_exception && <label>Motivo de la excepción<input required maxLength={240} value={draft.supplier_catalog_exception_reason || ''} onChange={e => dispatch({ type: 'header', key: 'supplier_catalog_exception_reason', value: e.target.value })} placeholder="Ej. compra urgente por desabasto" /></label>}
       </fieldset>
@@ -306,7 +315,7 @@ export function PurchaseDocumentEditor(props: PurchaseDocumentEditorProps) {
                 dispatch({ type: 'line', id: line.id, key: 'unit_price', value: selected ? String(selected.last_net_price) : '' });
               }
             }}><option value="">Selecciona producto y presentación</option>{mismatch && !draft.supplier_catalog_exception && <option value={line.presentation_id}>Revisar: presentación de otro proveedor</option>}{Array.from(groupedChoices.entries()).map(([itemId, group]) => <optgroup key={itemId} label={group.label}>{group.presentations.map(item => <option key={item.id} value={item.id}>{item.name} · {formatPurchaseDecimal(item.base_unit_yield)} {item.base_unit_code}{draft.supplier_catalog_exception ? ` · ${item.supplier_name}` : ''}</option>)}</optgroup>)}</select></label>
-            {(['quantity', 'unit_price', 'discount', 'tax'] as const).map((key, i) => <PurchaseDecimalField key={key} label={['Cantidad', 'Precio por presentación antes de descuento ($)', 'Descuento ($)', 'Impuesto ($)'][i]} value={line[key]} input={line.manualInputs?.[key]} onChange={value => dispatch({ type: 'capture', id: line.id, key, value })} />)}
+            {(['quantity', 'unit_price', 'discount', 'tax'] as const).map((key, i) => <PurchaseDecimalField key={key} label={['Cantidad', 'Precio por presentación antes de descuento ($)', 'Descuento ($)', 'Impuesto ($)'][i]} value={line[key]} input={line.manualInputs?.[key]} disabled={key === 'discount' && generalDiscountActive} title={key === 'discount' && generalDiscountActive ? 'Deshabilitado mientras haya un descuento general (%) activo.' : undefined} onChange={value => dispatch({ type: 'capture', id: line.id, key, value })} />)}
             <div className="purchase-line-actions" role="group" aria-label={`Acciones del renglón ${index + 1}`}>
               <Button type="button" size="sm" variant="secondary" className="purchase-line-action" aria-label={`Agregar renglón después del ${index + 1}`} title="Agregar renglón" disabled={draft.lines.length >= 200} onClick={() => {
                 const id = crypto.randomUUID(); pendingLineFocus.current = id;

@@ -405,6 +405,7 @@ def execute_purchase_update(
             "document_date": prepared["document_date"],
             "delivered_by_name": prepared["delivered_by_name"],
             "subtotal": prepared["subtotal"],
+            "general_discount_percent": prepared["general_discount_percent"],
             "discount_total": prepared["discount_total"],
             "tax_total": prepared["tax_total"],
             "freight_total": prepared["freight_total"],

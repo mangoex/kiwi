@@ -23668,6 +23668,7 @@ def _create_purchase_document(
         "document_date": document_date,
         "delivered_by_name": prepared["delivered_by_name"],
         "subtotal": _money(subtotal),
+        "general_discount_percent": prepared["general_discount_percent"],
         "discount_total": _money(discount_total),
         "tax_total": _money(tax_total),
         "freight_total": freight,
@@ -23698,6 +23699,7 @@ def _create_purchase_document(
         {
             "folio": folio,
             "supplier_id": supplier_id,
+            "general_discount_percent": str(prepared["general_discount_percent"]),
             "total": str(total),
             "supplier_catalog_exception_lines": sum(
                 1

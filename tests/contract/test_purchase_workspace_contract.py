@@ -168,3 +168,34 @@ def test_purchase_cash_context_contract_is_minimal_and_validates_identity():
         assert not validator.is_valid(
             {**payload, "open_registers": [{**payload["open_registers"][0], **patch}]}
         )
+
+
+def test_general_discount_percent_is_optional_exact_decimal():
+    root = Path(__file__).resolve().parents[2] / "packages/contracts/schemas"
+    base_payload = {
+        "branch_id": "018f6f73-2d0a-74f0-8f1c-000000000003",
+        "supplier_id": "018f6f73-2d0a-74f0-8f1c-000000000003",
+        "document_type": "invoice",
+        "folio": "GEN-DISC-1",
+        "document_date": "2026-11-28",
+        "payment_method": "other",
+        "paid_from_cash": False,
+        "lines": [{
+            "presentation_id": "018f6f73-2d0a-74f0-8f1c-000000000003",
+            "quantity": "5", "unit_price": "45", "discount": "0", "tax": "0",
+        }],
+    }
+    for filename, extra in (
+        ("purchase-create-http-v1.schema.json", {}),
+        ("purchase-update-http-v1.schema.json", {"expected_version": 1}),
+    ):
+        schema = json.loads((root / filename).read_text())
+        assert "general_discount_percent" not in schema["required"]
+        validator = Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER)
+        payload = {**base_payload, **extra}
+        assert validator.is_valid(payload)
+        assert validator.is_valid({**payload, "general_discount_percent": "10"})
+        assert validator.is_valid({**payload, "general_discount_percent": "12.50"})
+        assert not validator.is_valid({**payload, "general_discount_percent": 10})
+        assert not validator.is_valid({**payload, "general_discount_percent": "-5"})
+        assert not validator.is_valid({**payload, "general_discount_percent": ""})

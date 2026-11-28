@@ -264,3 +264,35 @@ window.history.state.idx=2;window.location.href='http://qa/pos/';
 popHandler({stopImmediatePropagation(){throw new Error('Restoration must pass');}});
 cancelBack();delete globalThis.window;
 console.log('Recovery rejection, complete dirty state and navigation guards passed');
+
+let genDraft = initialPurchaseDraft('branch-1:user-1', 'branch-1', '2026-11-28', 'key-gen', 'line-1');
+assert.equal(genDraft.general_discount_percent, '0', 'New purchase defaults general discount to 0');
+genDraft = purchaseDraftReducer(genDraft, { type: 'header', key: 'supplier_id', value: 'supplier-1' });
+genDraft = purchaseDraftReducer(genDraft, { type: 'header', key: 'folio', value: 'GEN-1' });
+genDraft = purchaseDraftReducer(genDraft, { type: 'line', id: 'line-1', key: 'presentation_id', value: 'presentation-1' });
+genDraft = purchaseDraftReducer(genDraft, { type: 'capture', id: 'line-1', key: 'unit_price', value: '100' });
+genDraft = purchaseDraftReducer(genDraft, { type: 'capture', id: 'line-1', key: 'discount', value: '15' });
+assert.equal(genDraft.lines[0].discount, '15');
+genDraft = purchaseDraftReducer(genDraft, { type: 'generalDiscount', value: '10,50' });
+assert.equal(genDraft.general_discount_percent, '10.50');
+assert.equal(genDraft.lines[0].discount, '0', 'Setting general discount > 0 clears per-line discount');
+assert.equal(purchasePreviewReady(genDraft), true);
+assert.equal(purchasePayload(genDraft).general_discount_percent, '10.50');
+const lockedLineDiscount = purchaseDraftReducer(genDraft, { type: 'capture', id: 'line-1', key: 'discount', value: '25' });
+assert.equal(lockedLineDiscount.lines[0].discount, '0', 'Per-line discount is locked while general discount > 0');
+for (const invalidPct of ['100.01', '10.123', '-5', '']) {
+  const bad = purchaseDraftReducer(genDraft, { type: 'generalDiscount', value: invalidPct });
+  assert.equal(purchasePreviewReady(bad), false, `Invalid general discount ${invalidPct} must block preview`);
+}
+const cleared = purchaseDraftReducer(genDraft, { type: 'generalDiscount', value: '0' });
+const editableAgain = purchaseDraftReducer(cleared, { type: 'capture', id: 'line-1', key: 'discount', value: '5' });
+assert.equal(editableAgain.lines[0].discount, '5', 'Clearing general discount to 0 unlocks per-line discount');
+const hydratedGen = purchaseDraftFromDocument('branch-1:user-1', {
+  id: 'purchase-gen', branch_id: 'branch-1', supplier_id: 'supplier-1', folio: 'GEN-2',
+  document_type: 'invoice', document_date: '2026-11-28', payment_method: 'other',
+  paid_from_cash: false, general_discount_percent: '12.500000', version: 2,
+  lines: [{ id: 'l1', presentation_id: 'presentation-1', presentation_quantity: '2', unit_price: '50', discount: '0', tax: '0' }],
+}, 'edit-gen-key');
+assert.equal(hydratedGen.general_discount_percent, '12.500000');
+assert.equal(purchasePayload(hydratedGen).general_discount_percent, '12.500000');
+console.log('General percentage discount capture, mutual exclusion and hydration contracts passed');

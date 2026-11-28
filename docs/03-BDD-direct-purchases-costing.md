@@ -115,6 +115,9 @@ Feature: Comprar con efectivo de la sucursal activa
     And el contenido y las acciones del modal son alcanzables mediante desplazamiento
     And mientras falte proveedor folio o una partida completa no solicita el preview ni muestra un rechazo técnico
     And puede autocompletar cabecera y partidas desde archivo o lista mediante asistencia revisable conforme a BDD-SC-804
+    And si captura un descuento general en porcentaje mayor a cero se limpian y bloquean los descuentos individuales por partida
+    And el preview y guardado aplican el porcentaje sobre subtotal más impuestos y prorratean el descuento al costo de inventario de cada partida
+    But combinar descuento general con descuento por partida o usar un porcentaje fuera de 0 a 100 se rechaza sin escrituras
 
   @BDD-SC-805
   Scenario: Consultar todas las partidas de una compra pendiente

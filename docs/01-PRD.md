@@ -1242,7 +1242,11 @@ por permisos granulares persistidos y alcance, nunca por comparar nombres en la 
   documental, el actor autorizado puede subir una foto/imagen, PDF o XML CFDI de nota/factura o pegar
   una lista en papel/texto de las compras realizadas para prellenar cabecera y partidas editables
   conforme a `PRD-FR-275`, marcando conceptos conciliados y pendientes de revisión humana antes de
-  guardar o confirmar.
+  guardar o confirmar. La cabecera admite opcionalmente un **descuento general en porcentaje**
+  (`0..100`, máximo dos decimales en captura manual) excluyente respecto al descuento individual
+  por partida: al capturar un porcentaje mayor a cero se bloquean y limpian los descuentos manuales
+  por partida, el descuento se aplica sobre el total bruto de la cuenta (`subtotal + impuestos`) y
+  se prorratea proporcionalmente al costo de inventario y costo por unidad base de cada partida.
 
 - `PRD-FR-250`: Las vistas previas de cantidades, conversiones, merma, importes y costos de compras,
   presentaciones, insumos y recetas deben proceder de Python con `Decimal` y fórmulas canónicas.
