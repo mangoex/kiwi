@@ -19,14 +19,37 @@ const empty = { concept_id: '', document_date: '', amount: '', tax: '', payment_
 export default function ExpensesWorkspace({ catalog = false }: {
     catalog?: boolean;
 }) {
-    const { session } = useAdminSession();
+    const { session, selectActiveBranch } = useAdminSession();
+    const [targetBranch, setTargetBranch] = useState('');
+    const [selecting, setSelecting] = useState(false);
+    const [selectError, setSelectError] = useState('');
+    if (!session.active_branch) {
+        return <section style={{ padding: 24, maxWidth: 520 }}>
+            <h2>Selecciona una sucursal para operar gastos</h2>
+            <p>Tu sesión está en modo corporativo. Elige la sucursal donde consultarás o registrarás gastos.</p>
+            <div style={{ display: 'flex', gap: 10, marginTop: 12 }}>
+                <select aria-label="Sucursal para gastos" value={targetBranch} onChange={(e) => { setTargetBranch(e.target.value); setSelectError(''); }}>
+                    <option value="">Selecciona una sucursal…</option>
+                    {session.allowed_branches.filter((b) => b.status === 'active').map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+                </select>
+                <button type="button" disabled={!targetBranch || selecting || !session.scope.can_select_branch} onClick={async () => {
+                    setSelecting(true);
+                    setSelectError('');
+                    try { await selectActiveBranch(targetBranch); }
+                    catch (err) { setSelectError(err instanceof Error ? err.message : 'No se pudo seleccionar la sucursal.'); }
+                    finally { setSelecting(false); }
+                }}>{selecting ? 'Confirmando…' : 'Confirmar sucursal'}</button>
+            </div>
+            {selectError && <p role="alert" style={{ color: '#b91c1c', marginTop: 8 }}>{selectError}</p>}
+        </section>;
+    }
     return <Workspace key={`${session.user.id}:${session.active_branch.id}:${catalog}`} catalog={catalog}/>;
 }
 function Workspace({ catalog }: {
     catalog: boolean;
 }) {
     const { session } = useAdminSession();
-    const branch = session.active_branch.id;
+    const branch = session.active_branch!.id;
     const access=financialAccessForBranch(session,branch);
     const protectedExpenses=access?.state!=='legacy';
     const financial=access?.state==='legacy' || (access?.state==='active' && access?.datasets.includes('expenses'));
@@ -255,7 +278,7 @@ function Workspace({ catalog }: {
     return <main className="expense-shell">
     <header className="expense-header">
     <div>
-    <p className="expense-eyebrow">{session.active_branch.name}</p>
+    <p className="expense-eyebrow">{session.active_branch!.name}</p>
     <h1>{catalog ? 'Conceptos de gasto' : 'Gastos'}</h1>
     <p>{catalog ? 'Organiza los servicios y gastos operativos de tus sucursales.' : 'Registra pagos operativos. Sólo el efectivo genera un retiro de caja.'}</p>
     </div>
@@ -351,7 +374,7 @@ function Workspace({ catalog }: {
             <p className="expense-total">{money(selected.total_cents)}</p>
             <dl>
             <dt>Sucursal</dt>
-            <dd>{session.active_branch.name}</dd>
+            <dd>{session.active_branch!.name}</dd>
             <dt>Medio de pago</dt>
             <dd>{expenseMethods[selected.payment_method]}</dd>
             <dt>Fecha</dt>

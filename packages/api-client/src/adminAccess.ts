@@ -43,7 +43,14 @@ const hubRoutes: Record<string, string[]> = {
   '/reports-hub': ['/reports','/historical-reports','/analytics'], '/admin-access-hub': ['/users','/roles','/customers','/imports'],
 };
 export function canAccessAdminRoute(session: AdministrativeSession | null, path: string): boolean {
-  if (!session?.active_branch || !session.scope.allowed_branch_ids.includes(session.active_branch.id)) return false;
+  if (!session) return false;
+  const hasValidBranch = Boolean(
+    session.active_branch && session.scope.allowed_branch_ids.includes(session.active_branch.id),
+  );
+  const corporateWithoutActiveBranch = !session.active_branch
+    && session.scope.level === 'organization'
+    && session.scope.allowed_branch_ids.length > 0;
+  if (!hasValidBranch && !corporateWithoutActiveBranch) return false;
   if (path === '/inventory/stock' && session.inventory_query_capabilities?.branches.length) return true;
   if (path === '/modifiers' && session.scope.level !== 'organization') return false;
   if (hubRoutes[path]) return hubRoutes[path].some(route => canAccessAdminRoute(session, route));
@@ -62,8 +69,8 @@ export function canOpenPosAdministration(session: AdministrativeSession | null):
 }
 export function adminDestination(session: AdministrativeSession | null, module: string): string | null {
   const path = adminModules[module];
-  return path && canAccessAdminRoute(session, path)
-    ? `/admin${path}?branch_id=${encodeURIComponent(session!.active_branch!.id)}&from=pos` : null;
+  return path && session?.active_branch?.id && canAccessAdminRoute(session, path)
+    ? `/admin${path}?branch_id=${encodeURIComponent(session.active_branch.id)}&from=pos` : null;
 }
 export const POS_ADMIN_RETURN_CONTEXT = 'pos_admin_return_context_v1';
 export interface PosAdminReturnContext {userId:string;branchId:string}
@@ -73,6 +80,12 @@ export function posReturnDestination(session: AdministrativeSession | null, entr
   const original = entry?.userId === session.user?.id && session.scope.allowed_branch_ids.includes(entry!.branchId)
     ? entry!.branchId : null;
   const branch = original || (hasAdminCapability(session,'pos.operate') ? session.active_branch?.id : null);
-  return branch && session.scope.allowed_branch_ids.includes(branch)
-    ? `/pos/?branch_id=${encodeURIComponent(branch)}` : null;
+  if (branch && session.scope.allowed_branch_ids.includes(branch)) {
+    return `/pos/?branch_id=${encodeURIComponent(branch)}`;
+  }
+  if (!session.active_branch && hasAdminCapability(session, 'pos.operate')
+    && session.scope.level === 'organization' && session.scope.allowed_branch_ids.length > 0) {
+    return '/pos/';
+  }
+  return null;
 }

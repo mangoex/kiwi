@@ -143,7 +143,13 @@ const SessionGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
           void selectBranch(targetBranch).catch(error => setSelectionError(error instanceof Error
             ? error.message : 'No se pudo confirmar la sucursal.'));
         }}>Confirmar sucursal</button>
-        {selectionError && <p role="alert">{selectionError}</p>}
+        {!state.session.scope.can_select_branch && (
+          <p role="alert" style={{color:'#b91c1c',marginTop:12}}>
+            Tu cuenta no tiene habilitada la selección de sucursal en POS ({state.session.scope.branch_selection_block_reason || 'permission_denied'}).
+          </p>
+        )}
+        {state.notice && <p role="alert" style={{color:'#b91c1c',marginTop:12}}>{state.notice}</p>}
+        {selectionError && <p role="alert" style={{color:'#b91c1c',marginTop:12}}>{selectionError}</p>}
       </main>;
     }
     return <React.Fragment key={`${state.session.user.id}:${state.session.active_branch.id}:${state.session.scope.authorization_version}:${state.session.branch_workspace_context_id || 'legacy'}`}>

@@ -31,7 +31,7 @@ function testCorporateReconciliationDashboardComponent() {
 
   assert.ok(fileContent.includes('Consolidado Multi-Sucursal y Cortes'), 'Should include corporate title');
   assert.ok(fileContent.includes('selectedBranchId'), 'Should allow filtering by branch');
-  assert.ok(fileContent.includes('branches.filter((branch) => branch.id === session.active_branch.id)'), 'Should keep mixed accounts on their authorized dashboard branch');
+  assert.ok(fileContent.includes('branches.filter((branch) => branch.id === session.active_branch!.id)'), 'Should keep mixed accounts on their authorized dashboard branch');
   assert.ok(fileContent.includes('supplier_totals'), 'Should include supplier aggregated expenses');
   assert.ok(fileContent.includes('fixed_expense_totals'), 'Should include fixed expense aggregated totals');
   assert.ok(fileContent.includes('handleExportExcel'), 'Should allow exporting corporate consolidated workbook');

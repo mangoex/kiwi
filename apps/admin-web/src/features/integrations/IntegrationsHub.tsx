@@ -155,7 +155,7 @@ export default function IntegrationsHub() {
   const canReadFiscal = hasAdminCapability(session, 'invoicing.read');
   const canConfigureFiscal = hasAdminCapability(session, 'invoicing.config.manage');
   const fiscalQueryScope = [session.organization_id, session.user.id, session.scope.authorization_version,
-    session.active_branch.id, session.branch_workspace_context_id];
+    session.active_branch?.id || null, session.branch_workspace_context_id];
   const fiscalCorporateScope = [session.organization_id, session.user.id, session.scope.authorization_version];
   const [selectedEmitterId, setSelectedEmitterId] = useState('');
   const [newFiscalKey, setNewFiscalKey] = useState('');

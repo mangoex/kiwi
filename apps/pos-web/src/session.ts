@@ -335,7 +335,7 @@ export function PosSessionProvider({ children }: { children: React.ReactNode }) 
             branch_switch_pending_reconciliation: 'Sincroniza las operaciones locales pendientes antes de cambiar de sucursal.',
           };
           if (error instanceof ApiError && blockers[error.code]
-            && hydrateBranchWorkspace(state.session,ticket,currentCredential())) {
+            && (!state.session.active_branch || hydrateBranchWorkspace(state.session,ticket,currentCredential()))) {
             setState({...state,validating:false,notice:blockers[error.code]});
           } else {
             setState({status:'error',message:'No se confirmó el cambio de sucursal. Reintenta para recuperar el mismo comando.',statusCode:error instanceof ApiError ? error.status : 0});

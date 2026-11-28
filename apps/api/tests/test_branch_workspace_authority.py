@@ -697,3 +697,103 @@ def test_workspace_denial_missing_actor_keeps_nullable_audit_actor(workspace):
         assert audit["actor_user_id"] is None
         assert audit["branch_id"] == fixture["branch_id"]
         assert audit["payload"]["reason"] == "actor_not_authorized"
+
+
+def test_corporate_admin_workspace_grant_allows_selection_without_home_branch(workspace):
+    from test_platform_api import ADMIN_ROLE_ID
+
+    client, fixture, factory, _ = workspace
+    with factory() as session:
+        _grant_selection(session, ADMIN_ROLE_ID, workspace=True)
+    profile = client.get("/api/v1/auth/session", headers=_admin_headers()).json()
+    assert profile["scope"]["level"] == "organization"
+    assert profile["scope"]["can_select_branch"] is True
+    assert profile["active_branch"] is None
+    assert profile["branch_selection_required"] is True
+
+    selected = _select(client, _admin_headers(), fixture["branch_id"], key="corp-admin-select-01")
+    assert selected.status_code == 200, selected.text
+    assert selected.json()["active_branch"]["id"] == fixture["branch_id"]
+
+
+def test_initial_selection_allows_branch_with_open_shift_but_blocks_other_branches(workspace):
+    from test_platform_api import ADMIN_ROLE_ID
+
+    client, fixture, factory, _ = workspace
+    with factory() as session:
+        _grant_selection(session, ADMIN_ROLE_ID, workspace=True)
+        session.execute(
+            models.cash_shifts.insert().values(
+                id="018f6f73-2d0a-74f0-8f1c-000000009988",
+                organization_id=ORGANIZATION_ID,
+                branch_id=BRANCH_ID,
+                register_code="QA-RECOVER",
+                status="OPEN",
+                opening_cash_cents=0,
+                cashier_user_id=ADMIN_USER_ID,
+                opened_at=datetime(2026, 11, 28, tzinfo=timezone.utc),
+                closed_at=None,
+                created_at=datetime(2026, 11, 28, tzinfo=timezone.utc),
+            )
+        )
+        session.commit()
+
+    blocked = _select(
+        client, _admin_headers(), fixture["branch_id"], key="open-shift-other-branch-01"
+    )
+    assert blocked.status_code == 409, blocked.text
+    assert blocked.json()["detail"]["code"] == "branch_switch_open_shift"
+
+    recovered = _select(client, _admin_headers(), BRANCH_ID, key="open-shift-same-branch-01")
+    assert recovered.status_code == 200, recovered.text
+    assert recovered.json()["active_branch"]["id"] == BRANCH_ID
+
+
+def test_migration_0108_corporate_admin_workspace_grant_roundtrip(tmp_path, monkeypatch):
+    from alembic import command
+    from alembic.config import Config
+
+    db_path = tmp_path / "m0108.sqlite"
+    monkeypatch.setenv("RESTAURANTOS_DATABASE_URL", f"sqlite:///{db_path}")
+    get_settings.cache_clear()
+    alembic_cfg = Config("apps/api/alembic.ini")
+    alembic_cfg.set_main_option("script_location", "apps/api/alembic")
+    command.upgrade(alembic_cfg, "0108_corporate_admin_workspace_grant")
+
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    try:
+        with engine.connect() as conn:
+            grant = conn.execute(
+                sa.text(
+                    "SELECT authority_kind FROM role_authority_grants "
+                    "WHERE role_id = '018f6f73-2d0a-74f0-8f1c-000000000005' "
+                    "AND authority_kind = 'organization_branch_workspaces'"
+                )
+            ).scalar_one_or_none()
+            assert grant == "organization_branch_workspaces"
+            org_all = conn.execute(
+                sa.text(
+                    "SELECT authority_kind FROM role_authority_grants "
+                    "WHERE role_id = '018f6f73-2d0a-74f0-8f1c-000000000005' "
+                    "AND authority_kind = 'organization_all_permissions'"
+                )
+            ).scalar_one_or_none()
+            assert org_all is None
+    finally:
+        engine.dispose()
+
+    command.downgrade(alembic_cfg, "0107_scheduled_orders")
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    try:
+        with engine.connect() as conn:
+            grant = conn.execute(
+                sa.text(
+                    "SELECT authority_kind FROM role_authority_grants "
+                    "WHERE role_id = '018f6f73-2d0a-74f0-8f1c-000000000005' "
+                    "AND authority_kind = 'organization_branch_workspaces'"
+                )
+            ).scalar_one_or_none()
+            assert grant is None
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()

@@ -184,3 +184,23 @@ await new Promise(resolve=>setTimeout(resolve,30));
 auditHooks.cursor=0;assert.ok(AdminSessionProvider({children:null}).state.session);
 assert.deepEqual(catalogCalls,['/api/v1/auth/session']);
 console.log('PASS: catalog purchase compatibility alias does not force a workspace on corporate catalog.');
+
+// Corporate admin/owner with active_branch=null (BRANCH_SCOPE_V2_ENABLED) must load in corporate mode without blocking or reissuing.
+auditHooks.slots=[];auditHooks.cursor=0;auditHooks.effects=[];auditHooks.initial=true;
+api.clearBranchWorkspace();globalThis.adminPath='/';
+const corpNullCalls=[];
+const corpNullProfile={...adminProfile,active_branch:null,branch_selection_required:true,
+  branch_workspace_context_id:null,branch_workspace_secret_version:null,branch_workspace_state:null,
+  branch_context_reissue_required:false,
+  admin_capabilities:{'dashboard.read':true,'catalog.manage':true,'pos.operate':true},
+  scope:{...adminProfile.scope,level:'organization',can_select_branch:true}};
+globalThis.fetch=async url=>{corpNullCalls.push(url);return new Response(JSON.stringify(corpNullProfile),{status:200});};
+AdminSessionProvider({children:null});auditHooks.initial=false;
+for(const effect of auditHooks.effects)effect();
+await new Promise(resolve=>setTimeout(resolve,30));
+auditHooks.cursor=0;const corpNullReady=AdminSessionProvider({children:null});
+assert.equal(corpNullReady.state.error,undefined,'Corporate session with active_branch=null must not fail validation');
+assert.equal(corpNullReady.state.session.user.id,corpNullProfile.user.id);
+assert.equal(corpNullReady.state.session.active_branch,null);
+assert.deepEqual(corpNullCalls,['/api/v1/auth/session'],'Must not POST reissue when active_branch is null');
+console.log('PASS: Corporate Admin/Owner with active_branch=null enters Admin directly without reissue or error.');

@@ -55,10 +55,10 @@ export default function HistoricalReports() {
   const branches = session.allowed_branches.filter((branch) => branch.status === 'active');
   const permission = tab === 'reconciliation' ? 'dashboard.read' : tab === 'ingredient' ? 'reports.ingredient_sales.read' : 'reports.expenses.read';
   const canReadOrganization = session.admin_capabilities[`${permission}.organization`] === true;
-  const effectiveBranchId = canReadOrganization ? dashboardBranchId : session.active_branch.id;
+  const effectiveBranchId = canReadOrganization ? dashboardBranchId : (session.active_branch?.id ?? null);
   const selectableBranches = canReadOrganization
     ? branches
-    : branches.filter((branch) => branch.id === session.active_branch.id);
+    : session.active_branch ? branches.filter((branch) => branch.id === session.active_branch!.id) : [];
   const selectedBranch = branches.find((branch) => branch.id === effectiveBranchId);
   const timeZone = selectedBranch?.timezone || 'UTC';
   const [date, setDate] = useState(() => localDate(timeZone));

@@ -52,3 +52,17 @@ assert.equal(sameAdministrativeAuthority(
   {...session('purchases.read'),financial_access:{schema_version:2,authorization_version:1,branches:[{branch_id:'a',policy_version:1,state:'active',capabilities:{},datasets:['expenses']}]}},
   {...session('purchases.read'),financial_access:{schema_version:2,authorization_version:1,branches:[{branch_id:'a',policy_version:2,state:'suspended',capabilities:{},datasets:[]}]}}
 ),false,'Financial policy changes must discard mounted administrative data');
+
+const corporateNoBranch = {
+  ...session('dashboard.read', 'catalog.manage', 'admin.manage', 'pos.operate'),
+  active_branch: null,
+  scope: { level: 'organization', allowed_branch_ids: ['branch-A', 'branch-B'] },
+};
+assert.equal(canAccessAdminRoute(corporateNoBranch, '/'), true, 'Corporate admin without active_branch can access dashboard');
+assert.equal(canAccessAdminRoute(corporateNoBranch, '/catalog'), true, 'Corporate admin without active_branch can access catalog');
+assert.equal(canAccessAdminRoute(corporateNoBranch, '/users'), true, 'Corporate admin without active_branch can access users');
+assert.equal(canAccessAdminRoute({ ...session('dashboard.read'), active_branch: null }, '/'), false, 'Branch-scoped session without active_branch stays denied');
+assert.equal(adminDestination(corporateNoBranch, 'purchases'), null, 'POS-to-admin deep link still requires an active branch');
+assert.equal(posReturnDestination(corporateNoBranch), '/pos/', 'Corporate admin with pos.operate and no active_branch can open POS to pick a branch');
+assert.equal(sameAdministrativeAuthority(corporateNoBranch, { ...corporateNoBranch }), true, 'sameAdministrativeAuthority handles null active_branch');
+assert.equal(sameAdministrativeAuthority(corporateNoBranch, { ...corporateNoBranch, active_branch: { id: 'branch-A' } }), false, 'Selecting active_branch changes administrative authority');

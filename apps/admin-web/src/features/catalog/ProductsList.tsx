@@ -699,7 +699,9 @@ export const ProductsList: React.FC = () => {
             <Package size={18} />
             <h1 style={{ fontSize: 'inherit', fontWeight: 'inherit', margin: 0 }}>Productos</h1>
             <div className="productos-window-context" aria-label="Contexto de vista previa del catálogo">
-              <span className="productos-context-badge preview">Vista previa POS: {session.active_branch.name}</span>
+              <span className="productos-context-badge preview">
+                {session.active_branch ? `Vista previa POS: ${session.active_branch.name}` : 'Catálogo corporativo'}
+              </span>
             </div>
           </div>
           <div className="productos-window-controls">

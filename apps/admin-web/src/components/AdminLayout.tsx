@@ -88,7 +88,7 @@ const AdminLayout = () => {
   let entry: PosAdminReturnContext | null = null;
   try { entry = JSON.parse(sessionStorage.getItem(POS_ADMIN_RETURN_CONTEXT) || 'null'); } catch { /* Ignore malformed navigation preferences. */ }
   const returnDestination = posReturnDestination(session, entry);
-  const branchId = session.active_branch.id;
+  const branchId = session.active_branch?.id || '';
   const [scopeError, setScopeError] = useState('');
   const [switchingActiveBranch, setSwitchingActiveBranch] = useState(false);
   const [isAssistantOpen, setIsAssistantOpen] = useState(false);
@@ -480,9 +480,9 @@ const AdminLayout = () => {
                 </select>
               ) : session.scope.level === 'organization' ? (
                 <span className="admin-corporate-context" title="El alcance de cada operación se indica dentro de su módulo">Administración corporativa</span>
-              ) : <span className="admin-active-branch-label">{session.active_branch.name}</span>}
+              ) : <span className="admin-active-branch-label">{session.active_branch?.name || 'Sin sucursal'}</span>}
             </div>}
-            {session.scope.can_select_branch && branches.length > 1 && !isDashboard && (
+            {session.scope.can_select_branch && branches.length > 1 && (!isDashboard || !branchId) && (
               <div className="admin-configuration-scope-control" title="Sucursal activa para módulos operativos (Gastos, Compras locales, Integraciones y POS)">
                 <Store size={17} />
                 <select
@@ -503,6 +503,7 @@ const AdminLayout = () => {
                     }
                   }}
                 >
+                  {!branchId && <option value="">Seleccionar sucursal para caja…</option>}
                   {branches.map((branch) => <option key={branch.id} value={branch.id}>{branch.name}</option>)}
                 </select>
               </div>

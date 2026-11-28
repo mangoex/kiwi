@@ -28915,7 +28915,7 @@ def build_session_profile(
     has_org_scope = any(row["scope"] == "organization" for row in role_rows)
     has_workspace_scope = bool(role_ids & workspace_role_ids)
     assigned_ids = {str(row["branch_id"]) for row in role_rows if row["branch_id"]}
-    if has_workspace_scope and len(assigned_ids) != 1:
+    if has_workspace_scope and not has_org_scope and len(assigned_ids) != 1:
         raise BusinessError(
             "operational_branch_scope_ambiguous",
             "A mobile operational profile requires exactly one home branch",

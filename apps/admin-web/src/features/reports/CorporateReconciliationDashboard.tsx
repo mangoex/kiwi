@@ -20,7 +20,7 @@ export default function CorporateReconciliationDashboard({ embedded = false, bra
   const {session, dashboardBranchId, selectDashboardBranch} = useAdminSession();
   const canReadOrganization = session.admin_capabilities['dashboard.read.organization'] === true;
   const selectedBranchId = branchId === undefined
-    ? (canReadOrganization ? dashboardBranchId : session.active_branch.id)
+    ? (canReadOrganization ? dashboardBranchId : (session.active_branch?.id ?? null))
     : branchId;
   const [exportError, setExportError] = useState('');
   const today = new Date().toISOString().split('T')[0];
@@ -31,7 +31,7 @@ export default function CorporateReconciliationDashboard({ embedded = false, bra
   const branches: Branch[] = session.allowed_branches.filter((branch) => branch.status === 'active');
   const selectableBranches = canReadOrganization
     ? branches
-    : branches.filter((branch) => branch.id === session.active_branch.id);
+    : session.active_branch ? branches.filter((branch) => branch.id === session.active_branch!.id) : [];
 
   const { data, isLoading, error, refetch } = useQuery<ConsolidatedReport>({
     queryKey: ['consolidated-reconciliation-v2', session?.organization_id, session?.user.id, dateFrom, dateTo, selectedBranchId],

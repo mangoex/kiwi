@@ -13,7 +13,7 @@ export interface AdminSession extends AdministrativeSession, Omit<BranchWorkspac
   roles: { id: string; name: string; scope: string; branch_id: string | null }[];
   permissions: string[];
   scope: { level: 'branch' | 'organization'; allowed_branch_ids: string[]; assigned_branch_id: string | null; authorization_version?:number; can_select_branch?: boolean; branch_selection_block_reason?: string | null };
-  active_branch: { id: string; name: string; code: string; timezone: string };
+  active_branch: { id: string; name: string; code: string; timezone: string } | null;
   admin_capabilities: Record<string, boolean>;
   allowed_branches: {id:string;name:string;code:string;status:string;timezone:string}[];
   inventory_query_capabilities?: InventoryCapabilities;
@@ -47,7 +47,7 @@ const token = () => localStorage.getItem('auth_token') || sessionStorage.getItem
 export function sameAdministrativeAuthority(previous:AdminSession, next:AdminSession): boolean {
   return previous.user.id === next.user.id
     && previous.organization_id === next.organization_id
-    && previous.active_branch.id === next.active_branch.id
+    && previous.active_branch?.id === next.active_branch?.id
     && previous.branch_workspace_context_id === next.branch_workspace_context_id
     && JSON.stringify(previous.inventory_query_capabilities) === JSON.stringify(next.inventory_query_capabilities)
     && JSON.stringify(previous.financial_access) === JSON.stringify(next.financial_access)
@@ -81,7 +81,7 @@ export function AdminSessionProvider({children}:{children:ReactNode}) {
     const previous = confirmed.current;
     const preserve = keepWorkspace && previous && credential === confirmedCredential.current
       && routeKey === confirmedRoute.current
-      && (!requested || requested === previous.active_branch.id);
+      && (!requested || requested === previous.active_branch?.id);
     const discardContext = () => {
       publishAdminSession(null); setApiReadAuthority(null); quarantineWorkspaceSnapshots(); resetQueries(); revision.current++;
     };
@@ -92,14 +92,25 @@ export function AdminSessionProvider({children}:{children:ReactNode}) {
       if (!credential) throw new ApiError(401, 'actor_required', 'Inicia sesión para continuar.');
       let session = await fetchApi<AdminSession>('/auth/session', {signal:controller.signal});
       if (controller.signal.aborted || credential !== token() || routeKey !== route.current) return;
-      if (!session.admin_capabilities || !Array.isArray(session.allowed_branches) || !session.active_branch || typeof session.active_branch.timezone !== 'string' || !session.active_branch.timezone.trim() || !session.scope.allowed_branch_ids.includes(session.active_branch.id)
-        || (requested && session.active_branch.id !== requested)) {
+      const validActiveBranch = Boolean(
+        session.active_branch
+        && typeof session.active_branch.timezone === 'string'
+        && session.active_branch.timezone.trim()
+        && session.scope.allowed_branch_ids.includes(session.active_branch.id)
+        && (!requested || session.active_branch.id === requested),
+      );
+      const validCorporateWithoutBranch = !session.active_branch
+        && session.scope.level === 'organization'
+        && session.scope.allowed_branch_ids.length > 0
+        && !requested;
+      if (!session.admin_capabilities || !Array.isArray(session.allowed_branches)
+        || (!validActiveBranch && !validCorporateWithoutBranch)) {
         throw new Error('El servidor no confirmó la sucursal y las capacidades de esta sesión.');
       }
       const documentWorkspace = ['/purchases', '/expenses'].includes(location.pathname.replace(/\/+$/, '').toLowerCase())
         && ['purchases.manage', 'expenses.manage', 'expenses.cancel'].some(code => session.admin_capabilities[code]);
-      if (documentWorkspace || ['pos.operate', 'invoicing.read', 'invoicing.issue', 'invoicing.cancel', 'invoicing.receipt.create']
-        .some(code => session.admin_capabilities[code])) session = await ensureBranchWorkspace(session,workspaceRequest,token,
+      if (session.active_branch && (documentWorkspace || ['pos.operate', 'invoicing.read', 'invoicing.issue', 'invoicing.cancel', 'invoicing.receipt.create']
+        .some(code => session.admin_capabilities[code]))) session = await ensureBranchWorkspace(session,workspaceRequest,token,
         body => fetchApi<AdminSession>('/auth/branch-context-reissues', {
           method:'POST',signal:controller.signal,headers:{'Idempotency-Key':crypto.randomUUID()},body:JSON.stringify(body),
         }));
@@ -108,12 +119,12 @@ export function AdminSessionProvider({children}:{children:ReactNode}) {
       if (preserve && !sameAdministrativeAuthority(previous,session)) discardContext();
       confirmed.current = session;
       confirmedCredential.current = credential; confirmedRoute.current = routeKey;
-      setCanonicalBranchId(session.active_branch.id); publishAdminSession(session); setApiReadAuthority(session);
+      setCanonicalBranchId(session.active_branch?.id || ''); publishAdminSession(session); setApiReadAuthority(session);
       setInventoryQueryScope(current => previous?.user.id === session.user.id
         && previous.organization_id === session.organization_id && current
         && inventoryScopeAllowed(session.inventory_query_capabilities, current)
         ? current : initialInventoryScope(session.inventory_query_capabilities));
-      if (session.scope.level !== 'organization') {
+      if (session.scope.level !== 'organization' && session.active_branch) {
         setConfigurationScope({kind:'branch',branch_id:session.active_branch.id});
         setDashboardBranchId(session.active_branch.id);
       } else if (!previous || previous.user.id !== session.user.id || previous.organization_id !== session.organization_id) {
@@ -185,7 +196,7 @@ export function AdminSessionProvider({children}:{children:ReactNode}) {
     setDashboardBranchId(branchId);
   };
   const selectActiveBranch = async (branchId: string): Promise<boolean> => {
-    if (branchId === session.active_branch.id) return true;
+    if (branchId === session.active_branch?.id) return true;
     if (!confirmWorkspaceNavigation()) return false;
     assertCurrentAuthority();
     const credential = token();
@@ -232,11 +243,11 @@ export function AdminSessionProvider({children}:{children:ReactNode}) {
       confirmed.current = nextSession;
       confirmedCredential.current = credential;
       confirmedRoute.current = route.current;
-      setCanonicalBranchId(nextSession.active_branch.id);
+      setCanonicalBranchId(nextSession.active_branch?.id || '');
       publishAdminSession(nextSession);
       setApiReadAuthority(nextSession);
       setInventoryQueryScope(initialInventoryScope(nextSession.inventory_query_capabilities));
-      if (nextSession.scope.level !== 'organization') {
+      if (nextSession.scope.level !== 'organization' && nextSession.active_branch) {
         setConfigurationScope({ kind: 'branch', branch_id: nextSession.active_branch.id });
         setDashboardBranchId(nextSession.active_branch.id);
       }
@@ -266,7 +277,7 @@ export function AdminSessionProvider({children}:{children:ReactNode}) {
   };
   return <Context.Provider value={{session,assertCurrentAuthority,configurationScope,selectConfigurationScope,dashboardBranchId,selectDashboardBranch,selectActiveBranch,inventoryQueryScope,selectInventoryQueryScope}}>
     {state.validating && <p role="status">Validando sesión y sucursal…</p>}
-    <div key={`${session.user.id}:${session.active_branch.id}:${revision.current}`} inert={Boolean(state.validating)} aria-busy={Boolean(state.validating)}>{children}</div>
+    <div key={`${session.user.id}:${session.active_branch?.id || 'corporate'}:${revision.current}`} inert={Boolean(state.validating)} aria-busy={Boolean(state.validating)}>{children}</div>
   </Context.Provider>;
 }
 

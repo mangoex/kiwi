@@ -179,16 +179,17 @@ def _secret_hash(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()
 
 
-def _assert_no_open_shift(session: Session, actor: str) -> None:
-    if session.scalar(
-        sa.select(models.cash_shifts.c.id)
-        .where(
-            models.cash_shifts.c.organization_id == ops.ORGANIZATION_ID,
-            models.cash_shifts.c.cashier_user_id == actor,
-            sa.func.upper(models.cash_shifts.c.status).in_(("OPEN", "CLOSING")),
-        )
-        .limit(1)
-    ):
+def _assert_no_open_shift(
+    session: Session, actor: str, target_branch_id: str | None = None
+) -> None:
+    query = sa.select(models.cash_shifts.c.id).where(
+        models.cash_shifts.c.organization_id == ops.ORGANIZATION_ID,
+        models.cash_shifts.c.cashier_user_id == actor,
+        sa.func.upper(models.cash_shifts.c.status).in_(("OPEN", "CLOSING")),
+    )
+    if target_branch_id is not None:
+        query = query.where(models.cash_shifts.c.branch_id != target_branch_id)
+    if session.scalar(query.limit(1)):
         raise ops.BusinessError(
             "branch_switch_open_shift", "Close the active cash shift before changing branch"
         )
@@ -319,7 +320,7 @@ def _reissue_branch_context(
         raise ops.AuthorizationError("permission_denied", "Branch is not authorized")
     if row and not (old or requested) and row["branch_id"] != branch:
         # A changed authority version must not turn first emission into a branch-switch bypass.
-        _assert_no_open_shift(session, actor)
+        _assert_no_open_shift(session, actor, branch)
         from restaurant_os.operational_intents import (
             assert_transition_allowed as assert_no_uncertain,
         )
@@ -437,7 +438,7 @@ def _select_branch_workspace(
         raise ops.BusinessError(
             "branch_context_mismatch", "Source branch is not the canonical workspace"
         )
-    _assert_no_open_shift(session, actor)
+    _assert_no_open_shift(session, actor, target)
     from restaurant_os.operational_intents import assert_transition_allowed as assert_no_uncertain
 
     assert_no_uncertain(session, actor)

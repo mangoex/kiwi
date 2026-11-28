@@ -80,22 +80,23 @@ function BranchAvailability({ kind, standalone = false }: { kind: AvailabilityKi
   const client = useQueryClient();
   const [search, setSearch] = useState('');
   const [statusMessage, setStatusMessage] = useState('');
-  const [selectedScope, setSelectedScope] = useState(() =>
-    kind === 'products' && session.scope.level === 'organization' ? 'all-active' : session.active_branch.id,
-  );
   const activeBranches = session.allowed_branches.filter((branch) => branch.status === 'active');
+  const fallbackBranch = session.active_branch || activeBranches[0] || null;
+  const [selectedScope, setSelectedScope] = useState(() =>
+    kind === 'products' && session.scope.level === 'organization' ? 'all-active' : (fallbackBranch?.id || ''),
+  );
   const organizationScope = session.scope.level === 'organization';
   const canSelectScope = organizationScope && (kind === 'products' || activeBranches.length > 1);
   const allActive = kind === 'products' && organizationScope && selectedScope === 'all-active';
-  const selectedBranch = activeBranches.find((branch) => branch.id === selectedScope) || session.active_branch;
-  const branchId = selectedBranch.id;
+  const selectedBranch = activeBranches.find((branch) => branch.id === selectedScope) || fallbackBranch;
+  const branchId = selectedBranch?.id || '';
 
   useEffect(() => {
     if (kind === 'products' && organizationScope && selectedScope === 'all-active') return;
     if (!activeBranches.some((branch) => branch.id === selectedScope)) {
-      setSelectedScope(kind === 'products' && organizationScope ? 'all-active' : session.active_branch.id);
+      setSelectedScope(kind === 'products' && organizationScope ? 'all-active' : (fallbackBranch?.id || ''));
     }
-  }, [activeBranches, kind, organizationScope, selectedScope, session.active_branch.id]);
+  }, [activeBranches, fallbackBranch?.id, kind, organizationScope, selectedScope]);
 
   const endpoint = `/branch-administration/catalog/${resources[kind]}`;
   const query = allActive ? '' : `?branch_id=${encodeURIComponent(branchId)}`;

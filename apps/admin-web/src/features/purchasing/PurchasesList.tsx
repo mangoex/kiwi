@@ -31,13 +31,42 @@ const PurchasesList = () => {
     </div>
     {mode === 'corporate'
       ? <CorporatePurchaseWorkspace key={`${session.organization_id}:${session.user.id}`} canManage={canCorporateManage} />
-      : <BranchPurchaseWorkspace key={`${session.organization_id}:${session.user.id}:${session.active_branch.id}`} />}
+      : session.active_branch
+        ? <BranchPurchaseWorkspace key={`${session.organization_id}:${session.user.id}:${session.active_branch.id}`} />
+        : <BranchSelectionRequiredForPurchases />}
   </>;
+};
+
+const BranchSelectionRequiredForPurchases = () => {
+  const { session, selectActiveBranch } = useAdminSession();
+  const [targetBranch, setTargetBranch] = useState('');
+  const [selecting, setSelecting] = useState(false);
+  const [selectError, setSelectError] = useState('');
+  return (
+    <section style={{ padding: 24, maxWidth: 520 }}>
+      <h2>Selecciona una sucursal para compras locales</h2>
+      <p>Tu sesión está en modo corporativo. Elige la sucursal donde registrarás compras locales.</p>
+      <div style={{ display: 'flex', gap: 10, marginTop: 12 }}>
+        <select aria-label="Sucursal para compras" value={targetBranch} onChange={(e) => { setTargetBranch(e.target.value); setSelectError(''); }}>
+          <option value="">Selecciona una sucursal…</option>
+          {session.allowed_branches.filter((b) => b.status === 'active').map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+        </select>
+        <Button variant="primary" disabled={!targetBranch || selecting || !session.scope.can_select_branch} onClick={async () => {
+          setSelecting(true);
+          setSelectError('');
+          try { await selectActiveBranch(targetBranch); }
+          catch (err) { setSelectError(err instanceof Error ? err.message : 'No se pudo seleccionar la sucursal.'); }
+          finally { setSelecting(false); }
+        }}>{selecting ? 'Confirmando…' : 'Confirmar sucursal'}</Button>
+      </div>
+      {selectError && <p role="alert" style={{ color: '#b91c1c', marginTop: 8 }}>{selectError}</p>}
+    </section>
+  );
 };
 
 const BranchPurchaseWorkspace = () => {
   const {session:canonicalSession} = useAdminSession();
-  const authority = { organization_id: canonicalSession.organization_id || '', actor_id: canonicalSession.user.id, branch_id: canonicalSession.active_branch.id };
+  const authority = { organization_id: canonicalSession.organization_id || '', actor_id: canonicalSession.user.id, branch_id: canonicalSession.active_branch!.id };
   const scope = purchaseScopeKey(authority);
   const canWrite = useAdminPermission('purchases.manage');
   const canWithdraw = useAdminPermission('cash.movement.withdraw');
@@ -157,7 +186,7 @@ const BranchPurchaseWorkspace = () => {
     <>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 32 }}>
         <div>
-          <p style={{ margin: '0 0 4px', color: '#64748b', fontWeight: 700 }}>Sucursal: {canonicalSession.active_branch.name}</p>
+          <p style={{ margin: '0 0 4px', color: '#64748b', fontWeight: 700 }}>Sucursal: {canonicalSession.active_branch!.name}</p>
           <h1 className="premium-header-title">Compra de sucursal</h1>
           <p className="premium-header-subtitle">Recepciones, retiro de caja y costo promedio conciliados.</p>
         </div>
@@ -216,7 +245,7 @@ const BranchPurchaseWorkspace = () => {
             {cash.data?.open_registers.map(box => <option key={box.cash_shift_id} value={box.register_id}>{box.register_id}</option>)}
           </select>
           <small style={{ color: '#64748b', fontWeight: 400, fontSize: '0.8125rem' }}>
-            {!canWithdraw ? 'Tu cuenta no tiene permiso de retiro.' : cash.error ? cash.error.message : cash.isPending ? 'Consultando turnos abiertos…' : cash.data?.open_registers.length === 0 ? 'No hay turnos abiertos. Puedes guardar una nota y confirmarla después.' : `Sucursal: ${canonicalSession.active_branch.name}.`}
+            {!canWithdraw ? 'Tu cuenta no tiene permiso de retiro.' : cash.error ? cash.error.message : cash.isPending ? 'Consultando turnos abiertos…' : cash.data?.open_registers.length === 0 ? 'No hay turnos abiertos. Puedes guardar una nota y confirmarla después.' : `Sucursal: ${canonicalSession.active_branch!.name}.`}
           </small>
         </label>
       </div>}
@@ -334,10 +363,10 @@ const BranchPurchaseWorkspace = () => {
         </div>
       </div>}
 
-      <PurchaseDocumentReview purchase={review} paymentContext={{ branchName: canonicalSession.active_branch.name, method: purchaseMethodLabels[review?.payment_method || ''] || review?.payment_method || '', registerId: uncertain ? attempt.current?.body.register_id || '' : registerId, cashShiftId: uncertain ? attempt.current?.body.expected_cash_shift_id || '' : cash.data?.open_registers.find(box => box.register_id === registerId)?.cash_shift_id || '', message: error, recovering: uncertain, canManage: canWrite, canConfirm: Boolean(authority.organization_id) && canWrite && (!uncertain || Boolean(attempt.current)) && (!review?.paid_from_cash || (canWithdraw && (uncertain || Boolean(cash.data?.open_registers.some(box => box.register_id === registerId))))) }} onClose={() => { if (!uncertain) setReview(null); }} onConfirm={async () => { if (review && await confirmPurchase(review)) setReview(null); }} />
+      <PurchaseDocumentReview purchase={review} paymentContext={{ branchName: canonicalSession.active_branch!.name, method: purchaseMethodLabels[review?.payment_method || ''] || review?.payment_method || '', registerId: uncertain ? attempt.current?.body.register_id || '' : registerId, cashShiftId: uncertain ? attempt.current?.body.expected_cash_shift_id || '' : cash.data?.open_registers.find(box => box.register_id === registerId)?.cash_shift_id || '', message: error, recovering: uncertain, canManage: canWrite, canConfirm: Boolean(authority.organization_id) && canWrite && (!uncertain || Boolean(attempt.current)) && (!review?.paid_from_cash || (canWithdraw && (uncertain || Boolean(cash.data?.open_registers.some(box => box.register_id === registerId))))) }} onClose={() => { if (!uncertain) setReview(null); }} onConfirm={async () => { if (review && await confirmPurchase(review)) setReview(null); }} />
       {canWrite && canonicalSession && <PurchaseDocumentEditor
         key={scope + ':' + captureVersion + ':' + (editingPurchase?.id || 'new') + ':' + (editingPurchase?.version || 0)}
-        scope={scope} branchId={branchId} branchTimeZone={canonicalSession.active_branch.timezone} isOpen={open} onClose={() => { setOpen(false); setEditingPurchase(null); }}
+        scope={scope} branchId={branchId} branchTimeZone={canonicalSession.active_branch!.timezone} isOpen={open} onClose={() => { setOpen(false); setEditingPurchase(null); }}
         suppliers={suppliers} presentations={presentations} request={fetchApi}
         initialSupplierId={initialSupplierId}
         editingPurchase={editingPurchase}

@@ -29,4 +29,4 @@ export const setCanonicalBranchId = (branchId: string) => {
   localStorage.setItem('admin_branch_id', branchId);
 };
 
-export const resolveBranchId = (_user?: SessionUser) => canonicalSession?.active_branch.id || '';
+export const resolveBranchId = (_user?: SessionUser) => canonicalSession?.active_branch?.id || '';
