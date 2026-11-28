@@ -12911,6 +12911,7 @@ def get_recipes_workspace(
             sa.select(
                 models.inventory_items.c.id,
                 models.inventory_items.c.name,
+                models.inventory_items.c.item_type,
                 models.inventory_items.c.base_unit_id,
                 models.inventory_units.c.code.label("unit_code"),
                 sa.func.coalesce(

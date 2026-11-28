@@ -11,6 +11,7 @@ import '../../premium-catalogs.css';
 export interface RecipeWorkspaceItem {
   id: string;
   name: string;
+  item_type?: string;
   unit_id: string;
   unit_code: string;
   last_unit_cost?: number;

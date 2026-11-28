@@ -70,6 +70,7 @@ def test_workspace_is_recipe_authorized_and_scope_is_explicit() -> None:
     assert foreign.status_code == 403
     owner = client.get("/api/v1/recipes/workspace", headers={"X-Actor-User-Id": OWNER_ID})
     assert owner.status_code == 200 and owner.json()["corporate_allowed"] is True
+    assert owner.json()["items"] and "item_type" in owner.json()["items"][0]
 
 
 def test_recipe_http_requires_actor_key_and_strict_json() -> None:
