@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router-dom';
 import { fetchApi } from '@restaurantos/api-client';
@@ -11,6 +11,8 @@ import '../../premium-catalogs.css';
 
 type Branch = { id: string; name: string; code: string };
 type Product = { id: string; name: string; sku: string; has_recipe?: boolean };
+type Category = { id: string; name: string; status?: string };
+type InventoryUnit = { id: string; code: string; name?: string };
 type Workspace = {
   selected_branch_id: string | null;
   corporate_allowed: boolean;
@@ -23,20 +25,45 @@ type SubrecipeComponent = { item_id: string; net_quantity: string; waste_percent
 
 const emptySubrecipeForm = () => ({
   output_item_id: '',
+  new_item_name: '',
+  new_item_sku: '',
+  new_item_unit_id: '',
   yield_quantity: '1',
   components: [{ item_id: '', net_quantity: '1', waste_percent: '0' }] as SubrecipeComponent[],
 });
 
+const emptyNewProductForm = () => ({
+  name: '',
+  sku: '',
+  category_id: '',
+  price_mxn: '',
+  station: 'kitchen' as 'kitchen' | 'bar' | 'packaging',
+});
+
+function parsePriceToCents(raw: string): number | null {
+  const normalized = raw.trim().replace(',', '.');
+  if (!/^\d+(?:\.\d{1,2})?$/.test(normalized)) return null;
+  const [whole, fraction = ''] = normalized.split('.');
+  return Number(whole) * 100 + Number(fraction.padEnd(2, '0'));
+}
+
 export default function RecipesWorkspace() {
   const queryClient = useQueryClient();
   const canManageCatalog = useAdminPermission('catalog.manage');
+  const productIntentKeyRef = useRef(`recipe-new-product-${crypto.randomUUID()}`);
   const [scope, setScope] = useState<string | null>(null);
   const [selected, setSelected] = useState<Product | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [recipeFilter, setRecipeFilter] = useState<RecipeFilter>('all');
+
   const [newProductRecipeOpen, setNewProductRecipeOpen] = useState(false);
+  const [productModalMode, setProductModalMode] = useState<'new' | 'existing'>('new');
   const [pickedProductId, setPickedProductId] = useState('');
+  const [newProductForm, setNewProductForm] = useState(emptyNewProductForm);
+  const [newProductError, setNewProductError] = useState('');
+
   const [subrecipeOpen, setSubrecipeOpen] = useState(false);
+  const [subrecipeMode, setSubrecipeMode] = useState<'new' | 'existing'>('new');
   const [subrecipeForm, setSubrecipeForm] = useState(emptySubrecipeForm);
   const [subrecipeError, setSubrecipeError] = useState('');
   const [workspaceNotice, setWorkspaceNotice] = useState('');
@@ -47,9 +74,29 @@ export default function RecipesWorkspace() {
     queryFn: () => fetchApi<Workspace>(`/recipes/workspace${scope === null ? '' : `?branch_id=${encodeURIComponent(scope)}`}`),
   });
 
+  const categoriesQuery = useQuery<Category[]>({
+    queryKey: ['categories'],
+    queryFn: () => fetchApi<Category[]>('/categories').catch(() => []),
+    enabled: newProductRecipeOpen && canManageCatalog,
+  });
+
+  const unitsQuery = useQuery<InventoryUnit[]>({
+    queryKey: ['inventory', 'units'],
+    queryFn: () => fetchApi<InventoryUnit[]>('/inventory/units').catch(() => []),
+    enabled: subrecipeOpen && canManageCatalog,
+  });
+
   const workspace = query.data;
   const branches = workspace?.scopes.branches || [];
   const selectedScope = useMemo(() => scope, [scope]);
+  const activeCategories = useMemo(
+    () => (Array.isArray(categoriesQuery.data) ? categoriesQuery.data : []).filter((c) => !c.status || c.status === 'active'),
+    [categoriesQuery.data]
+  );
+  const units = useMemo(
+    () => (Array.isArray(unitsQuery.data) ? unitsQuery.data : []),
+    [unitsQuery.data]
+  );
 
   const counts = useMemo(() => {
     const all = workspace?.products || [];
@@ -87,6 +134,10 @@ export default function RecipesWorkspace() {
     () => elaboratedItems.find((item) => item.id === subrecipeForm.output_item_id),
     [elaboratedItems, subrecipeForm.output_item_id]
   );
+  const selectedNewUnit = useMemo(
+    () => units.find((u) => u.id === subrecipeForm.new_item_unit_id),
+    [units, subrecipeForm.new_item_unit_id]
+  );
   const subrecipeCaptureInvalid = useMemo(() => {
     if (recipeCaptureError(subrecipeForm.yield_quantity)) return true;
     return subrecipeForm.components.some(
@@ -94,17 +145,86 @@ export default function RecipesWorkspace() {
     );
   }, [subrecipeForm]);
 
+  const createProductAndOpenRecipe = useMutation({
+    mutationFn: async () => {
+      const trimmedName = newProductForm.name.trim().toLocaleUpperCase('es-MX');
+      const trimmedSku = newProductForm.sku.trim().toLocaleUpperCase('es-MX');
+      const priceCents = parsePriceToCents(newProductForm.price_mxn);
+      if (!trimmedName) throw new Error('Ingresa el nombre del producto.');
+      if (!trimmedSku) throw new Error('Ingresa un SKU o código para el producto.');
+      if (!newProductForm.category_id) throw new Error('Selecciona una categoría.');
+      if (priceCents === null) throw new Error('Ingresa un precio válido con máximo 2 decimales.');
+      return fetchApi<Product>('/catalog/product-configurations', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': productIntentKeyRef.current },
+        body: JSON.stringify({
+          name: trimmedName,
+          sku: trimmedSku,
+          category_id: newProductForm.category_id,
+          subgroup_option_value_id: null,
+          price_cents: priceCents,
+          station: newProductForm.station,
+          image_url: null,
+          status: 'active',
+        }),
+      });
+    },
+    onSuccess: async (created) => {
+      productIntentKeyRef.current = `recipe-new-product-${crypto.randomUUID()}`;
+      setNewProductRecipeOpen(false);
+      setNewProductForm(emptyNewProductForm());
+      setNewProductError('');
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['recipes-workspace'] }),
+        queryClient.invalidateQueries({ queryKey: ['products'] }),
+      ]);
+      setSelected({
+        id: created.id,
+        name: created.name,
+        sku: created.sku,
+        has_recipe: false,
+      });
+    },
+    onError: (reason) => {
+      setNewProductError(reason instanceof Error ? reason.message : 'No fue posible crear el producto.');
+    },
+  });
+
   const createSubrecipe = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
       if (subrecipeCaptureInvalid) {
         throw new Error('Corrige los campos numéricos: máximo 2 decimales, sin signos ni exponentes.');
       }
-      return fetchApi('/production-recipes', {
+      let outputItemId = subrecipeForm.output_item_id;
+      let yieldUnitId = selectedOutput?.unit_id || '';
+      let outputLabel = selectedOutput?.name || 'la subreceta';
+
+      if (subrecipeMode === 'new') {
+        const itemName = subrecipeForm.new_item_name.trim().toLocaleUpperCase('es-MX');
+        const itemSku = subrecipeForm.new_item_sku.trim().toLocaleUpperCase('es-MX');
+        if (!itemName) throw new Error('Ingresa el nombre de la subreceta / insumo elaborado.');
+        if (!itemSku) throw new Error('Ingresa un SKU o código para el insumo elaborado.');
+        if (!subrecipeForm.new_item_unit_id) throw new Error('Selecciona la unidad base del elaborado.');
+        const createdItem = await fetchApi<{ id: string; name: string; base_unit_id?: string }>('/inventory/items', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: itemName,
+            sku: itemSku,
+            base_unit_id: subrecipeForm.new_item_unit_id,
+            item_type: 'elaborated',
+          }),
+        });
+        outputItemId = createdItem.id;
+        yieldUnitId = createdItem.base_unit_id || subrecipeForm.new_item_unit_id;
+        outputLabel = createdItem.name || itemName;
+      }
+
+      await fetchApi('/production-recipes', {
         method: 'POST',
         body: JSON.stringify({
-          output_item_id: subrecipeForm.output_item_id,
+          output_item_id: outputItemId,
           yield_quantity: subrecipeForm.yield_quantity.trim().replace(',', '.'),
-          yield_unit_id: selectedOutput?.unit_id || '',
+          yield_unit_id: yieldUnitId,
           branch_id: selectedScope || null,
           components: subrecipeForm.components.map((c) => ({
             item_id: c.item_id,
@@ -113,16 +233,17 @@ export default function RecipesWorkspace() {
           })),
         }),
       });
+      return outputLabel;
     },
-    onSuccess: async () => {
-      const outputName = selectedOutput?.name || 'la subreceta';
+    onSuccess: async (outputLabel) => {
       setSubrecipeOpen(false);
       setSubrecipeForm(emptySubrecipeForm());
       setSubrecipeError('');
-      setWorkspaceNotice(`Subreceta de producción guardada para ${outputName}.`);
+      setWorkspaceNotice(`Subreceta de producción guardada para ${outputLabel}.`);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['recipes'] }),
         queryClient.invalidateQueries({ queryKey: ['recipes-workspace'] }),
+        queryClient.invalidateQueries({ queryKey: ['inventory', 'items'] }),
       ]);
     },
     onError: (reason) => {
@@ -163,6 +284,14 @@ export default function RecipesWorkspace() {
       </div>
     );
   }
+
+  const subrecipeOutputReady =
+    subrecipeMode === 'new'
+      ? Boolean(subrecipeForm.new_item_name.trim() && subrecipeForm.new_item_sku.trim() && subrecipeForm.new_item_unit_id)
+      : Boolean(subrecipeForm.output_item_id);
+
+  const subrecipeYieldUnitCode =
+    subrecipeMode === 'new' ? selectedNewUnit?.code : selectedOutput?.unit_code;
 
   return (
     <section>
@@ -205,6 +334,7 @@ export default function RecipesWorkspace() {
               onClick={() => {
                 setSubrecipeError('');
                 setSubrecipeForm(emptySubrecipeForm());
+                setSubrecipeMode('new');
                 setSubrecipeOpen(true);
               }}
             >
@@ -216,10 +346,13 @@ export default function RecipesWorkspace() {
             type="button"
             className="premium-add-btn"
             onClick={() => {
+              productIntentKeyRef.current = `recipe-new-product-${crypto.randomUUID()}`;
+              setNewProductError('');
+              setNewProductForm(emptyNewProductForm());
               setPickedProductId(productsWithoutRecipe[0]?.id || workspace.products[0]?.id || '');
+              setProductModalMode(canManageCatalog ? 'new' : 'existing');
               setNewProductRecipeOpen(true);
             }}
-            disabled={workspace.products.length === 0}
           >
             <Plus size={16} /> Nueva receta
           </button>
@@ -390,60 +523,212 @@ export default function RecipesWorkspace() {
         isOpen={newProductRecipeOpen}
         onClose={() => setNewProductRecipeOpen(false)}
         title="Nueva receta de producto"
-        maxWidth="540px"
+        maxWidth="580px"
       >
         <div className="premium-form-layout">
-          <p style={{ margin: 0, fontSize: '0.875rem', color: 'var(--color-text-muted)' }}>
-            Elige el producto del menú para capturar su primera receta (o registrar una nueva versión).
-          </p>
-          <div className="premium-form-group">
-            <label className="premium-form-label" htmlFor="new-recipe-product-select">
-              Producto del menú
-            </label>
-            <Select
-              id="new-recipe-product-select"
-              value={pickedProductId}
-              onChange={(event) => setPickedProductId(event.target.value)}
-            >
-              <option value="">Selecciona un producto</option>
-              {productsWithoutRecipe.length > 0 && (
-                <optgroup label={`Sin receta configurada (${productsWithoutRecipe.length})`}>
-                  {productsWithoutRecipe.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} · {p.sku}
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-              {productsWithRecipe.length > 0 && (
-                <optgroup label={`Con receta existente (${productsWithRecipe.length})`}>
-                  {productsWithRecipe.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} · {p.sku}
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-            </Select>
-          </div>
-          <div className="premium-footer-actions">
-            <Button variant="secondary" onClick={() => setNewProductRecipeOpen(false)}>
-              Cancelar
-            </Button>
-            <Button
-              variant="primary"
-              disabled={!pickedProductId}
-              onClick={() => {
-                const target = workspace.products.find((p) => p.id === pickedProductId) || null;
-                if (target) {
-                  setNewProductRecipeOpen(false);
-                  setSelected(target);
-                }
-              }}
-            >
-              Continuar a captura
-            </Button>
-          </div>
+          {canManageCatalog && (
+            <div role="tablist" aria-label="Modo de alta de receta" style={{ display: 'flex', gap: 8 }}>
+              <Button
+                type="button"
+                variant={productModalMode === 'new' ? 'primary' : 'secondary'}
+                onClick={() => {
+                  setNewProductError('');
+                  setProductModalMode('new');
+                }}
+              >
+                Crear producto nuevo
+              </Button>
+              <Button
+                type="button"
+                variant={productModalMode === 'existing' ? 'primary' : 'secondary'}
+                onClick={() => {
+                  setNewProductError('');
+                  setProductModalMode('existing');
+                }}
+              >
+                Producto existente
+              </Button>
+            </div>
+          )}
+
+          {newProductError && (
+            <div role="alert" style={{ background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca', padding: '10px 14px', borderRadius: 10, display: 'flex', alignItems: 'center', gap: 8 }}>
+              <AlertCircle size={16} />
+              <span>{newProductError}</span>
+            </div>
+          )}
+
+          {productModalMode === 'new' && canManageCatalog ? (
+            <>
+              <p style={{ margin: 0, fontSize: '0.875rem', color: 'var(--color-text-muted)' }}>
+                Da de alta el nuevo producto del menú y enseguida se abrirá el editor para capturar sus ingredientes.
+              </p>
+              <div className="premium-form-grid">
+                <div className="premium-form-group">
+                  <label className="premium-form-label" htmlFor="new-product-name">
+                    Nombre del producto
+                  </label>
+                  <Input
+                    id="new-product-name"
+                    type="text"
+                    placeholder="Ej. ENSALADA TROPICAL"
+                    value={newProductForm.name}
+                    onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
+                      setNewProductError('');
+                      setNewProductForm({ ...newProductForm, name: event.target.value });
+                    }}
+                  />
+                </div>
+
+                <div className="premium-form-group">
+                  <label className="premium-form-label" htmlFor="new-product-sku">
+                    SKU / Código
+                  </label>
+                  <Input
+                    id="new-product-sku"
+                    type="text"
+                    placeholder="Ej. ENS-TROP-01"
+                    value={newProductForm.sku}
+                    onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
+                      setNewProductError('');
+                      setNewProductForm({ ...newProductForm, sku: event.target.value });
+                    }}
+                  />
+                </div>
+
+                <div className="premium-form-group">
+                  <label className="premium-form-label" htmlFor="new-product-category">
+                    Categoría
+                  </label>
+                  <Select
+                    id="new-product-category"
+                    value={newProductForm.category_id}
+                    onChange={(event) => {
+                      setNewProductError('');
+                      setNewProductForm({ ...newProductForm, category_id: event.target.value });
+                    }}
+                  >
+                    <option value="">Selecciona categoría</option>
+                    {activeCategories.map((cat) => (
+                      <option key={cat.id} value={cat.id}>
+                        {cat.name}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+
+                <div className="premium-form-group">
+                  <label className="premium-form-label" htmlFor="new-product-price">
+                    Precio de venta (MXN)
+                  </label>
+                  <Input
+                    id="new-product-price"
+                    type="text"
+                    inputMode="decimal"
+                    placeholder="0.00"
+                    value={newProductForm.price_mxn}
+                    onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
+                      setNewProductError('');
+                      setNewProductForm({ ...newProductForm, price_mxn: event.target.value });
+                    }}
+                  />
+                </div>
+
+                <div className="premium-form-group">
+                  <label className="premium-form-label" htmlFor="new-product-station">
+                    Estación de preparación
+                  </label>
+                  <Select
+                    id="new-product-station"
+                    value={newProductForm.station}
+                    onChange={(event) =>
+                      setNewProductForm({
+                        ...newProductForm,
+                        station: event.target.value as 'kitchen' | 'bar' | 'packaging',
+                      })
+                    }
+                  >
+                    <option value="kitchen">Cocina</option>
+                    <option value="bar">Barra</option>
+                    <option value="packaging">Empaque</option>
+                  </Select>
+                </div>
+              </div>
+
+              <div className="premium-footer-actions">
+                <Button variant="secondary" onClick={() => setNewProductRecipeOpen(false)}>
+                  Cancelar
+                </Button>
+                <Button
+                  variant="primary"
+                  disabled={
+                    createProductAndOpenRecipe.isPending
+                    || !newProductForm.name.trim()
+                    || !newProductForm.sku.trim()
+                    || !newProductForm.category_id
+                    || parsePriceToCents(newProductForm.price_mxn) === null
+                  }
+                  onClick={() => createProductAndOpenRecipe.mutate()}
+                >
+                  {createProductAndOpenRecipe.isPending ? 'Creando producto…' : 'Crear y capturar receta'}
+                </Button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p style={{ margin: 0, fontSize: '0.875rem', color: 'var(--color-text-muted)' }}>
+                Elige un producto existente del menú para capturar su primera receta (o registrar una nueva versión).
+              </p>
+              <div className="premium-form-group">
+                <label className="premium-form-label" htmlFor="new-recipe-product-select">
+                  Producto del menú
+                </label>
+                <Select
+                  id="new-recipe-product-select"
+                  value={pickedProductId}
+                  onChange={(event) => setPickedProductId(event.target.value)}
+                >
+                  <option value="">Selecciona un producto</option>
+                  {productsWithoutRecipe.length > 0 && (
+                    <optgroup label={`Sin receta configurada (${productsWithoutRecipe.length})`}>
+                      {productsWithoutRecipe.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} · {p.sku}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {productsWithRecipe.length > 0 && (
+                    <optgroup label={`Con receta existente (${productsWithRecipe.length})`}>
+                      {productsWithRecipe.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} · {p.sku}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </Select>
+              </div>
+              <div className="premium-footer-actions">
+                <Button variant="secondary" onClick={() => setNewProductRecipeOpen(false)}>
+                  Cancelar
+                </Button>
+                <Button
+                  variant="primary"
+                  disabled={!pickedProductId}
+                  onClick={() => {
+                    const target = workspace.products.find((p) => p.id === pickedProductId) || null;
+                    if (target) {
+                      setNewProductRecipeOpen(false);
+                      setSelected(target);
+                    }
+                  }}
+                >
+                  Continuar a captura
+                </Button>
+              </div>
+            </>
+          )}
         </div>
       </Modal>
 
@@ -454,6 +739,30 @@ export default function RecipesWorkspace() {
         maxWidth="720px"
       >
         <div className="premium-form-layout">
+          <div role="tablist" aria-label="Modo de alta de subreceta" style={{ display: 'flex', gap: 8 }}>
+            <Button
+              type="button"
+              variant={subrecipeMode === 'new' ? 'primary' : 'secondary'}
+              onClick={() => {
+                setSubrecipeError('');
+                setSubrecipeMode('new');
+              }}
+            >
+              Crear elaborado nuevo
+            </Button>
+            <Button
+              type="button"
+              variant={subrecipeMode === 'existing' ? 'primary' : 'secondary'}
+              disabled={elaboratedItems.length === 0}
+              onClick={() => {
+                setSubrecipeError('');
+                setSubrecipeMode('existing');
+              }}
+            >
+              Elaborado existente ({elaboratedItems.length})
+            </Button>
+          </div>
+
           {subrecipeError && (
             <div role="alert" style={{ background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca', padding: '10px 14px', borderRadius: 10, display: 'flex', alignItems: 'center', gap: 8 }}>
               <AlertCircle size={16} />
@@ -461,156 +770,220 @@ export default function RecipesWorkspace() {
             </div>
           )}
 
-          {elaboratedItems.length === 0 ? (
-            <p role="status" style={{ color: 'var(--color-text-muted)', margin: 0 }}>
-              No hay insumos de tipo <strong>elaborado</strong> activos. Da de alta primero el insumo elaborado en <em>Inventario → Insumos</em> para poder asociarle una subreceta.
-            </p>
-          ) : (
-            <>
-              <div className="premium-form-grid">
-                <div className="premium-form-group">
-                  <label className="premium-form-label" htmlFor="subrecipe-output-select">
-                    Insumo elaborado a producir
-                  </label>
-                  <Select
-                    id="subrecipe-output-select"
-                    value={subrecipeForm.output_item_id}
-                    onChange={(event) => {
-                      setSubrecipeError('');
-                      setSubrecipeForm({ ...subrecipeForm, output_item_id: event.target.value });
-                    }}
-                  >
-                    <option value="">Selecciona elaborado</option>
-                    {elaboratedItems.map((item) => (
-                      <option key={item.id} value={item.id}>
-                        {item.name} ({item.unit_code})
-                      </option>
-                    ))}
-                  </Select>
-                </div>
-
-                <div className="premium-form-group">
-                  <label className="premium-form-label" htmlFor="subrecipe-yield-input">
-                    Rendimiento esperado {selectedOutput?.unit_code ? `(${selectedOutput.unit_code})` : ''}
-                  </label>
-                  <Input
-                    id="subrecipe-yield-input"
-                    type="text"
-                    inputMode="decimal"
-                    placeholder="1.00"
-                    value={subrecipeForm.yield_quantity}
-                    onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
-                      setSubrecipeError('');
-                      setSubrecipeForm({ ...subrecipeForm, yield_quantity: event.target.value });
-                    }}
-                  />
-                </div>
+          {subrecipeMode === 'new' ? (
+            <div className="premium-form-grid">
+              <div className="premium-form-group">
+                <label className="premium-form-label" htmlFor="subrecipe-new-name">
+                  Nombre de la subreceta / elaborado
+                </label>
+                <Input
+                  id="subrecipe-new-name"
+                  type="text"
+                  placeholder="Ej. ADEREZO MANGO HABANERO"
+                  value={subrecipeForm.new_item_name}
+                  onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
+                    setSubrecipeError('');
+                    setSubrecipeForm({ ...subrecipeForm, new_item_name: event.target.value });
+                  }}
+                />
               </div>
 
-              <div className="premium-section-box">
-                <div className="premium-section-title">
-                  <span>Componentes e insumos requeridos ({subrecipeForm.components.length})</span>
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    onClick={() =>
-                      setSubrecipeForm({
-                        ...subrecipeForm,
-                        components: [...subrecipeForm.components, { item_id: '', net_quantity: '1', waste_percent: '0' }],
-                      })
-                    }
-                  >
-                    <Plus size={15} /> Agregar insumo
-                  </Button>
-                </div>
+              <div className="premium-form-group">
+                <label className="premium-form-label" htmlFor="subrecipe-new-sku">
+                  SKU / Código
+                </label>
+                <Input
+                  id="subrecipe-new-sku"
+                  type="text"
+                  placeholder="Ej. SUB-MANGO-01"
+                  value={subrecipeForm.new_item_sku}
+                  onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
+                    setSubrecipeError('');
+                    setSubrecipeForm({ ...subrecipeForm, new_item_sku: event.target.value });
+                  }}
+                />
+              </div>
 
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                  {subrecipeForm.components.map((component, index) => (
-                    <div key={index} className="premium-line-item">
-                      <div style={{ flex: 1 }}>
-                        <Select
-                          aria-label={`Insumo ${index + 1}`}
-                          value={component.item_id}
-                          onChange={(event) => updateSubrecipeComponent(index, 'item_id', event.target.value)}
-                        >
-                          <option value="">Selecciona insumo</option>
-                          {workspace.items
-                            .filter((item) => item.id !== subrecipeForm.output_item_id)
-                            .map((item) => (
-                              <option key={item.id} value={item.id}>
-                                {item.name} ({item.unit_code})
-                              </option>
-                            ))}
-                        </Select>
-                      </div>
-
-                      <div style={{ width: '110px' }}>
-                        <Input
-                          type="text"
-                          inputMode="decimal"
-                          placeholder="Cant. neta"
-                          value={component.net_quantity}
-                          onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
-                            updateSubrecipeComponent(index, 'net_quantity', event.target.value)
-                          }
-                          aria-label="Cantidad neta"
-                        />
-                      </div>
-
-                      <div style={{ width: '100px' }}>
-                        <Input
-                          type="text"
-                          inputMode="decimal"
-                          placeholder="Merma %"
-                          value={component.waste_percent}
-                          onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
-                            updateSubrecipeComponent(index, 'waste_percent', event.target.value)
-                          }
-                          aria-label="Merma porcentual"
-                        />
-                      </div>
-
-                      {subrecipeForm.components.length > 1 && (
-                        <button
-                          type="button"
-                          className="premium-action-btn delete"
-                          title="Eliminar insumo"
-                          aria-label="Eliminar insumo"
-                          onClick={() =>
-                            setSubrecipeForm({
-                              ...subrecipeForm,
-                              components: subrecipeForm.components.filter((_, itemIndex) => itemIndex !== index),
-                            })
-                          }
-                        >
-                          <Trash2 size={16} />
-                        </button>
-                      )}
-                    </div>
+              <div className="premium-form-group">
+                <label className="premium-form-label" htmlFor="subrecipe-new-unit">
+                  Unidad base
+                </label>
+                <Select
+                  id="subrecipe-new-unit"
+                  value={subrecipeForm.new_item_unit_id}
+                  onChange={(event) => {
+                    setSubrecipeError('');
+                    setSubrecipeForm({ ...subrecipeForm, new_item_unit_id: event.target.value });
+                  }}
+                >
+                  <option value="">Selecciona unidad</option>
+                  {units.map((unit) => (
+                    <option key={unit.id} value={unit.id}>
+                      {unit.code}{unit.name ? ` · ${unit.name}` : ''}
+                    </option>
                   ))}
-                </div>
+                </Select>
               </div>
-            </>
+
+              <div className="premium-form-group">
+                <label className="premium-form-label" htmlFor="subrecipe-yield-input">
+                  Rendimiento esperado {subrecipeYieldUnitCode ? `(${subrecipeYieldUnitCode})` : ''}
+                </label>
+                <Input
+                  id="subrecipe-yield-input"
+                  type="text"
+                  inputMode="decimal"
+                  placeholder="1.00"
+                  value={subrecipeForm.yield_quantity}
+                  onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
+                    setSubrecipeError('');
+                    setSubrecipeForm({ ...subrecipeForm, yield_quantity: event.target.value });
+                  }}
+                />
+              </div>
+            </div>
+          ) : (
+            <div className="premium-form-grid">
+              <div className="premium-form-group">
+                <label className="premium-form-label" htmlFor="subrecipe-output-select">
+                  Insumo elaborado a producir
+                </label>
+                <Select
+                  id="subrecipe-output-select"
+                  value={subrecipeForm.output_item_id}
+                  onChange={(event) => {
+                    setSubrecipeError('');
+                    setSubrecipeForm({ ...subrecipeForm, output_item_id: event.target.value });
+                  }}
+                >
+                  <option value="">Selecciona elaborado</option>
+                  {elaboratedItems.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.name} ({item.unit_code})
+                    </option>
+                  ))}
+                </Select>
+              </div>
+
+              <div className="premium-form-group">
+                <label className="premium-form-label" htmlFor="subrecipe-yield-input">
+                  Rendimiento esperado {subrecipeYieldUnitCode ? `(${subrecipeYieldUnitCode})` : ''}
+                </label>
+                <Input
+                  id="subrecipe-yield-input"
+                  type="text"
+                  inputMode="decimal"
+                  placeholder="1.00"
+                  value={subrecipeForm.yield_quantity}
+                  onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
+                    setSubrecipeError('');
+                    setSubrecipeForm({ ...subrecipeForm, yield_quantity: event.target.value });
+                  }}
+                />
+              </div>
+            </div>
           )}
+
+          <div className="premium-section-box">
+            <div className="premium-section-title">
+              <span>Componentes e insumos requeridos ({subrecipeForm.components.length})</span>
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={() =>
+                  setSubrecipeForm({
+                    ...subrecipeForm,
+                    components: [...subrecipeForm.components, { item_id: '', net_quantity: '1', waste_percent: '0' }],
+                  })
+                }
+              >
+                <Plus size={15} /> Agregar insumo
+              </Button>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {subrecipeForm.components.map((component, index) => (
+                <div key={index} className="premium-line-item">
+                  <div style={{ flex: 1 }}>
+                    <Select
+                      aria-label={`Insumo ${index + 1}`}
+                      value={component.item_id}
+                      onChange={(event) => updateSubrecipeComponent(index, 'item_id', event.target.value)}
+                    >
+                      <option value="">Selecciona insumo</option>
+                      {workspace.items
+                        .filter((item) => subrecipeMode === 'new' || item.id !== subrecipeForm.output_item_id)
+                        .map((item) => (
+                          <option key={item.id} value={item.id}>
+                            {item.name} ({item.unit_code})
+                          </option>
+                        ))}
+                    </Select>
+                  </div>
+
+                  <div style={{ width: '110px' }}>
+                    <Input
+                      type="text"
+                      inputMode="decimal"
+                      placeholder="Cant. neta"
+                      value={component.net_quantity}
+                      onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
+                        updateSubrecipeComponent(index, 'net_quantity', event.target.value)
+                      }
+                      aria-label="Cantidad neta"
+                    />
+                  </div>
+
+                  <div style={{ width: '100px' }}>
+                    <Input
+                      type="text"
+                      inputMode="decimal"
+                      placeholder="Merma %"
+                      value={component.waste_percent}
+                      onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
+                        updateSubrecipeComponent(index, 'waste_percent', event.target.value)
+                      }
+                      aria-label="Merma porcentual"
+                    />
+                  </div>
+
+                  {subrecipeForm.components.length > 1 && (
+                    <button
+                      type="button"
+                      className="premium-action-btn delete"
+                      title="Eliminar insumo"
+                      aria-label="Eliminar insumo"
+                      onClick={() =>
+                        setSubrecipeForm({
+                          ...subrecipeForm,
+                          components: subrecipeForm.components.filter((_, itemIndex) => itemIndex !== index),
+                        })
+                      }
+                    >
+                      <Trash2 size={16} />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
 
           <div className="premium-footer-actions">
             <Button variant="secondary" onClick={() => setSubrecipeOpen(false)}>
               Cancelar
             </Button>
-            {elaboratedItems.length > 0 && (
-              <Button
-                variant="primary"
-                onClick={() => createSubrecipe.mutate()}
-                disabled={
-                  createSubrecipe.isPending
-                  || subrecipeCaptureInvalid
-                  || !subrecipeForm.output_item_id
-                  || subrecipeForm.components.some((c) => !c.item_id || !c.net_quantity.trim())
-                }
-              >
-                {createSubrecipe.isPending ? 'Guardando...' : 'Guardar subreceta'}
-              </Button>
-            )}
+            <Button
+              variant="primary"
+              onClick={() => createSubrecipe.mutate()}
+              disabled={
+                createSubrecipe.isPending
+                || subrecipeCaptureInvalid
+                || !subrecipeOutputReady
+                || subrecipeForm.components.some((c) => !c.item_id || !c.net_quantity.trim())
+              }
+            >
+              {createSubrecipe.isPending ? 'Guardando...' : 'Guardar subreceta'}
+            </Button>
           </div>
         </div>
       </Modal>
