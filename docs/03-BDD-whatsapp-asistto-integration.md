@@ -40,3 +40,11 @@ Feature: Integración omnicanal con Asistto para atención de clientes y pedidos
     When el cliente solicita hablar con un humano o el personal responde desde la app móvil de WhatsApp Business
     Then Kiwi transiciona el estado de la conversación a PAUSED durante la ventana de tiempo configurada
     And el bot no interfiere con la conversación humana mientras el estado permanezca pausado
+
+  @BDD-SC-825
+  Scenario: Validación de horarios por sucursal, aviso de sucursal cerrada y toma de pedido pendiente
+    Given sucursales activas con horarios de atención configurados y la sucursal La Primavera con horario temporal en prompt de lunes a domingo de 08:00 a 16:00
+    When un cliente consulta horarios o escribe fuera del horario de atención de una sucursal
+    Then el contexto del agente incluye la hora local actual, el estado ABIERTA o CERRADA de cada sucursal, su próxima apertura y sus horarios exactos
+    And el prompt instruye informar al cliente que la sucursal está cerrada, compartir sus horarios y levantar el pedido como pendiente para considerarlo en cuanto abran
+    And si responde el fallback conversacional ante consultas de horario, devuelve los horarios y el estado real sin inventar datos

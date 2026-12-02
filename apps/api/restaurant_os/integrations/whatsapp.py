@@ -13,18 +13,104 @@ import logging
 import os
 import re
 import uuid
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
 
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
 from .. import models
+from ..branch_schedule import DAY_NAMES_ES, get_operating_hours_by_branch
 from .base import IOrderChannelAdapter, NormalizedOrder, NormalizedOrderItem
 
 logger = logging.getLogger(__name__)
+
+_LA_PRIMAVERA_BRANCH_ID = "6bf77697-8270-4cbc-b5a5-b389ba26e3af"
+_LA_PRIMAVERA_PROMPT_HOURS: list[dict[str, Any]] = [
+    {"day_of_week": day, "is_open": True, "open_time": "08:00", "close_time": "16:00"}
+    for day in range(7)
+]
+
+
+def _is_la_primavera_branch(branch: Mapping[str, Any]) -> bool:
+    branch_id = str(branch.get("id") or "").strip()
+    branch_name = str(branch.get("name") or "").strip().lower()
+    return branch_id == _LA_PRIMAVERA_BRANCH_ID or "la primavera" in branch_name
+
+
+def _format_day_entry(entry: Mapping[str, Any]) -> str:
+    if not entry.get("is_open"):
+        return "Cerrado"
+    return f"{entry.get('open_time')} - {entry.get('close_time')}"
+
+
+def _format_branch_schedule_summary(hours: list[dict[str, Any]]) -> str:
+    if len(hours) != 7:
+        return "Horario por confirmar"
+    groups: list[tuple[int, int, str]] = []
+    for entry in hours:
+        day = int(entry["day_of_week"])
+        label = _format_day_entry(entry)
+        if groups and groups[-1][2] == label:
+            start_day, _, _ = groups[-1]
+            groups[-1] = (start_day, day, label)
+        else:
+            groups.append((day, day, label))
+    parts: list[str] = []
+    for start_day, end_day, label in groups:
+        day_range = (
+            DAY_NAMES_ES[start_day]
+            if start_day == end_day
+            else f"{DAY_NAMES_ES[start_day]} a {DAY_NAMES_ES[end_day]}"
+        )
+        parts.append(f"{day_range}: {label}")
+    return " | ".join(parts)
+
+
+def _evaluate_branch_schedule_status(
+    hours: list[dict[str, Any]],
+    tz_name: str,
+    now_utc: datetime,
+) -> dict[str, Any]:
+    ref_utc = now_utc if now_utc.tzinfo else now_utc.replace(tzinfo=timezone.utc)
+    try:
+        tz = ZoneInfo(tz_name or "America/Mazatlan")
+    except Exception:
+        tz = ZoneInfo("America/Mazatlan")
+    local_dt = ref_utc.astimezone(tz)
+    day_of_week = local_dt.weekday()
+    local_hhmm = local_dt.strftime("%H:%M")
+    day_cfg = hours[day_of_week]
+
+    is_open_now = bool(
+        day_cfg.get("is_open")
+        and str(day_cfg.get("open_time")) <= local_hhmm <= str(day_cfg.get("close_time"))
+    )
+
+    next_open_str: str | None = None
+    if not is_open_now:
+        if day_cfg.get("is_open") and local_hhmm < str(day_cfg.get("open_time")):
+            next_open_str = f"hoy a las {day_cfg['open_time']}"
+        else:
+            for offset in range(1, 8):
+                cand_day = (day_of_week + offset) % 7
+                cand_cfg = hours[cand_day]
+                if cand_cfg.get("is_open"):
+                    day_prefix = "mañana" if offset == 1 else DAY_NAMES_ES[cand_day]
+                    next_open_str = f"{day_prefix} a las {cand_cfg['open_time']}"
+                    break
+
+    return {
+        "is_open_now": is_open_now,
+        "local_hhmm": local_hhmm,
+        "day_name": DAY_NAMES_ES[day_of_week],
+        "next_open": next_open_str,
+        "schedule_summary": _format_branch_schedule_summary(hours),
+    }
 
 
 def normalize_mexican_phone(raw_phone: str) -> str:
@@ -168,8 +254,10 @@ class WhatsAppAdapter(IOrderChannelAdapter):
         sender_phone: str | None,
         payload: dict[str, Any] | None = None,
         default_prep_time_minutes: int = 25,
+        now_utc: datetime | None = None,
     ) -> dict[str, Any]:
         """Build full live context from DB: customer, menu/prices, branches, and history."""
+        ref_now_utc = now_utc or datetime.now(timezone.utc)
         customer: dict[str, Any] = {
             "found": False,
             "normalized_phone": normalize_mexican_phone(sender_phone or ""),
@@ -232,7 +320,7 @@ class WhatsAppAdapter(IOrderChannelAdapter):
         else:
             past_orders_str = "Sin pedidos previos registrados"
 
-        # Fetch active branches
+        # Fetch active branches with schedules and current open/closed status
         branches_str = ""
         try:
             branch_rows = list(
@@ -246,6 +334,7 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                         models.branches.c.neighborhood,
                         models.branches.c.city,
                         models.branches.c.phone,
+                        models.branches.c.timezone,
                     )
                     .where(
                         models.branches.c.organization_id == organization_id,
@@ -257,8 +346,11 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                 .all()
             )
             if branch_rows:
+                branch_ids = [str(b["id"]) for b in branch_rows]
+                hours_by_branch = get_operating_hours_by_branch(session, branch_ids)
                 b_lines = []
                 for b in branch_rows:
+                    bid = str(b["id"])
                     addr_parts = [
                         p
                         for p in (
@@ -271,7 +363,35 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                     ]
                     addr_txt = f" — Dirección: {', '.join(addr_parts)}" if addr_parts else ""
                     phone_txt = f" — Tel: {b['phone']}" if b.get("phone") else ""
-                    b_lines.append(f"• {b['name']} ({b['code']}){addr_txt}{phone_txt}")
+                    branch_hours = (
+                        _LA_PRIMAVERA_PROMPT_HOURS
+                        if _is_la_primavera_branch(dict(b))
+                        else hours_by_branch.get(bid, [])
+                    )
+                    sched_status = _evaluate_branch_schedule_status(
+                        branch_hours,
+                        str(b.get("timezone") or "America/Mazatlan"),
+                        ref_now_utc,
+                    )
+                    if sched_status["is_open_now"]:
+                        status_txt = (
+                            f"ABIERTA ahora ({sched_status['day_name']} "
+                            f"{sched_status['local_hhmm']})"
+                        )
+                    else:
+                        next_open = (
+                            f", abre {sched_status['next_open']}"
+                            if sched_status.get("next_open")
+                            else ""
+                        )
+                        status_txt = (
+                            f"CERRADA en este momento ({sched_status['day_name']} "
+                            f"{sched_status['local_hhmm']}{next_open})"
+                        )
+                    b_lines.append(
+                        f"• {b['name']} ({b['code']}){addr_txt}{phone_txt} — "
+                        f"Estado: {status_txt} | Horario: {sched_status['schedule_summary']}"
+                    )
                 branches_str = "\n".join(b_lines)
         except Exception as exc:
             logger.warning("Error consultando sucursales para WhatsApp: %s", exc)
@@ -708,7 +828,18 @@ class WhatsAppAdapter(IOrderChannelAdapter):
             f"- Platillos favoritos del cliente: {fav_str}\n"
             f"- Historial de pedidos recientes: {past_str}\n"
             f"- Tiempo estimado de preparación: {prep_str} minutos\n"
-            f"- Sucursales activas:\n{branches_str}\n\n"
+            f"- Sucursales activas, estado actual y horarios de atención:\n{branches_str}\n\n"
+            "- REGLAS DE HORARIOS Y SUCURSAL CERRADA:\n"
+            "  * Si el cliente pregunta por horarios de atención, comparte exactamente los "
+            "horarios configurados de cada sucursal indicados arriba (nunca inventes horarios).\n"
+            "  * Si el cliente solicita o confirma un pedido para una sucursal que aparece como "
+            "CERRADA en este momento:\n"
+            "    1. Infórmale amablemente que la sucursal se encuentra cerrada en este momento y "
+            "compártele sus horarios de atención (y cuándo vuelve a abrir).\n"
+            "    2. Aclárale que con gusto levantarás y registrarás su pedido de una vez para "
+            "que el equipo lo considere en cuanto abran.\n"
+            "    3. Continúa tomando su pedido normalmente (platillos, variaciones obligatorias, "
+            "sucursal y domicilio/recoger) sin rechazar el pedido.\n\n"
             "- REGLAS DE VARIACIONES Y MODIFICADORES:\n"
             "  * Cuando el cliente pida un platillo que tenga '↳ Variaciones:', revisa sus "
             "grupos, extras y comentarios antes de confirmar el platillo.\n"
@@ -875,13 +1006,32 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                 "¿Con quién tengo el gusto hoy? Puedo mostrarte nuestro menú con precios, "
                 "sucursales disponibles o tomar tu pedido para recoger o a domicilio."
             )
-        if any(w in text_lower for w in ("horario", "horarios", "abren", "cierran", "abierto")):
+        if any(
+            w in text_lower
+            for w in (
+                "horario",
+                "horarios",
+                "abren",
+                "cierran",
+                "abierto",
+                "abierta",
+                "cerrado",
+                "cerrada",
+            )
+        ):
             branch_info = (
-                f"\n\n📍 *Sucursales:*\n{effective_branches}" if effective_branches else ""
+                f"\n\n📍 *Sucursales y horarios:*\n{effective_branches}"
+                if effective_branches
+                else ""
+            )
+            closed_note = (
+                "\n\nSi tu sucursal está cerrada en este momento, con gusto puedo levantar "
+                "tu pedido de una vez para que lo consideren en cuanto abran."
+                if "CERRADA" in effective_branches
+                else ""
             )
             return (
-                f"⏰ *Horarios de Atención Kiwi:*\n"
-                f"Nuestra cocina saludable está lista para preparar tus alimentos.{branch_info}\n\n"
+                f"⏰ *Horarios de Atención Kiwi:*{branch_info}{closed_note}\n\n"
                 "¿Deseas conocer el menú o levantar tu pedido?"
             )
 

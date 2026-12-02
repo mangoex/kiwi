@@ -405,16 +405,20 @@ class ChannelIntegrationService:
                     models.branches.c.status == "active",
                 )
                 .order_by(models.branches.c.created_at.asc())
+                .limit(1)
             ).scalar_one_or_none()
             if not first_branch:
                 first_branch = session.execute(
                     sa.select(models.branches.c.id)
                     .where(models.branches.c.status == "active")
                     .order_by(models.branches.c.created_at.asc())
+                    .limit(1)
                 ).scalar_one_or_none()
             if not first_branch:
                 first_branch = session.execute(
-                    sa.select(models.branches.c.id).order_by(models.branches.c.created_at.asc())
+                    sa.select(models.branches.c.id)
+                    .order_by(models.branches.c.created_at.asc())
+                    .limit(1)
                 ).scalar_one_or_none()
             if not first_branch:
                 raise ValueError("No hay sucursales registradas para enrutar el pedido.")

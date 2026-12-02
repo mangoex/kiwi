@@ -1059,3 +1059,185 @@ def test_whatsapp_ai_context_includes_variations_and_asks_for_them(test_db):
     )
     assert "OBLIGATORIAS" in rendered
     assert "preguntar" in rendered.lower()
+
+
+def test_tc496_whatsapp_branch_schedules_closed_notice_and_la_primavera(test_db):
+    from types import SimpleNamespace
+
+    now = datetime.now(timezone.utc)
+    legal_id = test_db.execute(models.legal_entities.select()).scalar_one()
+    bu_id = test_db.execute(models.business_units.select()).scalar_one()
+    primavera_id = "6bf77697-8270-4cbc-b5a5-b389ba26e3af"
+
+    test_db.execute(
+        models.branches.update()
+        .where(models.branches.c.id == BRANCH_ID)
+        .values(timezone="America/Mazatlan")
+    )
+    test_db.execute(
+        models.branches.insert().values(
+            id=primavera_id,
+            organization_id=ORGANIZATION_ID,
+            legal_entity_id=legal_id,
+            business_unit_id=bu_id,
+            name="La Primavera",
+            code="SUC06",
+            timezone="America/Mazatlan",
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.commit()
+
+    adapter = WhatsAppAdapter()
+
+    # Sunday 2026-11-29 10:00 America/Mazatlan (UTC-7) -> 17:00 UTC
+    # Sucursal Principal (default) is closed on Sunday; La Primavera is open 08:00-16:00
+    sunday_morning_utc = datetime(2026, 11, 29, 17, 0, tzinfo=timezone.utc)
+    ctx_sun = adapter.build_runtime_context(
+        test_db,
+        ORGANIZATION_ID,
+        "6671234567",
+        now_utc=sunday_morning_utc,
+    )
+    branches_sun = ctx_sun["branches"]
+    assert "La Primavera" in branches_sun
+    assert "08:00" in branches_sun and "16:00" in branches_sun
+    assert "ABIERTA" in branches_sun
+    assert "CERRADA" in branches_sun
+
+    # Fallback reply for schedule inquiry returns real branch statuses & schedules
+    dummy_settings = SimpleNamespace(
+        openrouter_api_key=None,
+        openrouter_base_url="https://openrouter.ai/api/v1",
+        openrouter_model="google/gemini-3.1-flash-lite",
+    )
+    reply = adapter.generate_ai_reply(
+        incoming_text="¿Cuáles son sus horarios?",
+        system_prompt="",
+        customer_name=ctx_sun["customer_name"],
+        menu_items=ctx_sun["menu_items"],
+        settings=dummy_settings,
+        context=ctx_sun,
+    )
+    assert "La Primavera" in reply
+    assert "08:00" in reply and "16:00" in reply
+    assert "CERRADA" in reply or "Cerrado" in reply
+
+    # Wednesday 2026-12-02 20:00 America/Mazatlan (UTC-7) -> 2026-12-03 03:00 UTC
+    # Both branches are closed
+    wed_night_utc = datetime(2026, 12, 3, 3, 0, tzinfo=timezone.utc)
+    ctx_wed = adapter.build_runtime_context(
+        test_db,
+        ORGANIZATION_ID,
+        "6671234567",
+        now_utc=wed_night_utc,
+    )
+    rendered_wed = adapter.render_system_prompt(
+        system_prompt="",
+        customer_name=ctx_wed["customer_name"],
+        menu_items=ctx_wed["menu_items"],
+        context=ctx_wed,
+    )
+    assert "CERRADA" in rendered_wed
+    assert "en cuanto abran" in rendered_wed.lower()
+    assert "08:00" in rendered_wed and "16:00" in rendered_wed
+
+
+def test_tc496b_whatsapp_order_persists_in_pos_even_when_branch_closed(
+    client, test_db, auth_headers
+):
+    now = datetime.now(timezone.utc)
+    legal_id = test_db.execute(models.legal_entities.select()).scalar_one()
+    bu_id = test_db.execute(models.business_units.select()).scalar_one()
+    primavera_id = "6bf77697-8270-4cbc-b5a5-b389ba26e3af"
+
+    test_db.execute(
+        models.branches.insert().values(
+            id=primavera_id,
+            organization_id=ORGANIZATION_ID,
+            legal_entity_id=legal_id,
+            business_unit_id=bu_id,
+            name="La Primavera",
+            code="SUC06",
+            timezone="America/Mazatlan",
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    # Mark all 7 days as closed in branch_operating_hours and ensure 0 open cash shifts
+    for day in range(7):
+        test_db.execute(
+            models.branch_operating_hours.insert().values(
+                branch_id=primavera_id,
+                day_of_week=day,
+                organization_id=ORGANIZATION_ID,
+                is_open=False,
+                open_time=None,
+                close_time=None,
+                updated_at=now,
+            )
+        )
+    test_db.commit()
+
+    # Map WhatsApp store to La Primavera and enable integration (auto_accept=False)
+    client.post(
+        "/api/v1/integrations/whatsapp/stores",
+        json={"branch_id": primavera_id, "external_store_id": "wa_primavera", "is_active": True},
+        headers=auth_headers,
+    )
+    cfg_resp = client.post(
+        "/api/v1/integrations/whatsapp/config",
+        json={"is_enabled": True, "auto_accept": False},
+        headers=auth_headers,
+    )
+    secret = cfg_resp.json().get("webhook_secret")
+
+    order_payload = {
+        "event_type": "NEW_ORDER",
+        "order_id": "wa_order_closed_primavera_001",
+        "display_id": "W901",
+        "external_store_id": "wa_primavera",
+        "customer": {"name": "Carlos Mendoza", "phone": "3312345678"},
+        "delivery_address": "Calle Industrial 6 #37",
+        "items": [
+            {
+                "item_id": "item_1",
+                "name": "Hamburguesa Clásica",
+                "quantity": 1,
+                "unit_price_cents": 12000,
+            }
+        ],
+        "total_cents": 12000,
+        "currency": "MXN",
+    }
+
+    resp = client.post(
+        "/api/v1/integrations/whatsapp/webhook",
+        json=order_payload,
+        headers={"Authorization": f"Bearer {secret}"},
+    )
+    assert resp.status_code == 200
+    res_data = resp.json()["result"]
+    assert res_data["status"] == "created"
+    order_id = res_data["order_id"]
+
+    order_row = (
+        test_db.execute(models.orders.select().where(models.orders.c.id == order_id))
+        .mappings()
+        .first()
+    )
+    assert order_row is not None
+    assert order_row["branch_id"] == primavera_id
+    assert order_row["channel"] == "WHATSAPP"
+    assert order_row["status"] == "PENDING"
+    assert order_row["cash_shift_id"] is None
+
+    pos_resp = client.get(
+        f"/api/v1/pos/whatsapp/orders?branch_id={primavera_id}",
+        headers=auth_headers,
+    )
+    assert pos_resp.status_code == 200
+    assert any(o["id"] == order_id and o["status"] == "PENDING" for o in pos_resp.json())
