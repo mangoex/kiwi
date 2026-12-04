@@ -25,6 +25,11 @@ export interface OrderLike {
   service_type?: string | null;
   order_type?: string | null;
   driver_name?: string | null;
+  payments?: Array<{
+    method: string;
+    amount_cents: number;
+    status?: string;
+  }>;
   lines?: Array<{
     product_id?: string | null;
     productId?: string | null;
@@ -139,6 +144,12 @@ export function buildTicketPrintData(
 
   const serviceLabel = getServiceTypeLabel(order.service_type || order.order_type);
   const shortOrder = extractShortOrderNumber(order.folio, order.order_number);
+  const confirmedPayments = (order.payments || [])
+    .filter((payment) => !payment.status || payment.status === 'CONFIRMED')
+    .map((payment) => ({
+      method: payment.method,
+      amountCents: payment.amount_cents,
+    }));
 
   return {
     folio: order.folio,
@@ -154,6 +165,7 @@ export function buildTicketPrintData(
     subtotalCents: order.subtotal_cents,
     taxCents: order.tax_cents,
     totalCents: order.total_cents,
+    payments: confirmedPayments.length > 0 ? confirmedPayments : undefined,
     cashTender: options?.cashTender,
     footerNotes: options?.footerNotes,
   };

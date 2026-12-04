@@ -6,8 +6,22 @@ export interface CashTender {
   shortfall_cents: number;
   can_confirm: boolean;
 }
+export interface PaymentSplitSummary {
+  payments: Array<{ method: string; amount_cents: number }>;
+  allocated_cents: number;
+  remaining_cents: number;
+  cash_total_cents: number;
+  is_balanced: boolean;
+}
 export interface PaymentPreview {
   total_cents: number;
+  method?: string;
+  payments?: Array<{ method: string; amount_cents: number }>;
+  allocated_cents?: number;
+  remaining_cents?: number;
+  cash_total_cents?: number;
+  is_balanced?: boolean;
+  payment_split?: PaymentSplitSummary;
   cash_tender?: CashTender;
 }
 export type OrderRequest = <T>(endpoint: string, options?: RequestInit) => Promise<T>;

@@ -932,11 +932,22 @@ def finalize_blind_cut(
             )
             continue
 
+        def _blind_cash_method_bucket(raw_method: str) -> str | None:
+            normalized = raw_method.strip().lower()
+            if normalized in {"debit", "debit_card", "card_debit", "card"}:
+                return "debit"
+            if normalized in {"credit", "credit_card", "card_credit"}:
+                return "credit"
+            if normalized in {"transfer", "bank_transfer", "spei"}:
+                return "transfer"
+            if normalized == "platform":
+                return "platform"
+            return None
+
         matching = [
             p
             for p in shift_payments
-            if str(p["method"]).lower() == method
-            or (method == "debit" and str(p["method"]).lower() == "card")
+            if _blind_cash_method_bucket(str(p["method"])) == method
         ]
         expected_val = sum(int(p["amount_cents"]) for p in matching)
         if declared_val is None and expected_val == 0:

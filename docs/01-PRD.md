@@ -1316,7 +1316,7 @@ por permisos granulares persistidos y alcance, nunca por comparar nombres en la 
   Despachar/entregar sólo se ofrece con `orders.fulfill` y las transiciones existentes; cancelar
   mantiene `orders.cancel` y compensaciones existentes, sin añadir un botón nuevo en este paquete
   hasta verificar concurrencia frente a pago/cocina. Cajero no recibe permisos adicionales.
-  No se incorpora tarifa de entrega ni pago mixto sin especificación funcional independiente.
+  No se incorpora tarifa de entrega ni pago mixto sin especificación funcional independiente (actualizado posteriormente por MIXED-PAY-001 en PRD-FR-305..308).
 
 ### 4.23 UIX-USABILITY-001 — densidad visual configurable del catálogo POS
 
@@ -1876,3 +1876,40 @@ del pedido, separado del catálogo de alimentos y de la remuneración del repart
   explícita antes del cobro; no se transforma en envío gratis. La activación de cada canal y offline
   requiere pruebas reales de su contrato y autorización productiva separada. La habilitación POS
   no autoriza activar conjuntamente canales externos u offline.
+
+## MIXED-PAY-001 — Pagos mixtos atómicos con N métodos y regla SAT
+
+Alcance aprobado por el usuario para `R3` (cobro atómico, N métodos, regla SAT CFDI 4.0).
+
+- `PRD-FR-305`: El sistema debe permitir cobrar un pedido mediante un pago mixto atómico con N
+  métodos (`cash`, `debit_card`, `credit_card`, `transfer`; manteniendo compatibilidad con `card`
+  heredado) en un único comando idempotente de `1` a `10` tramos, admitiendo métodos repetidos
+  (por ejemplo, dos tarjetas distintas). La suma exacta de los tramos en centavos enteros positivos
+  sin `float` debe coincidir exactamente con `order.total_cents`; no existen pagos parciales ni
+  estados `PARTIALLY_PAID`. Cada tramo persiste su fila inmutable en `payments` bajo el mismo
+  `settlement_group_id` y `leg_index` dentro de una única transacción atómica; en caja, cortes y
+  conciliación cada tramo impacta únicamente su medio sin duplicar ventas ni efectivo esperado.
+- `PRD-FR-306`: Cuando un cobro mixto incluye uno o más tramos `cash`, el efectivo recibido
+  (`received_cash`, captura decimal máxima de dos decimales conforme a `PRD-NFR-012` y
+  `SDD-ADR-010`, sin redondeo silencioso) se valida y calcula cambio en servidor únicamente contra
+  la suma de los tramos `cash` del cobro, nunca contra el total de la orden ni contra los medios
+  no efectivo. Si ningún tramo es `cash`, enviar `received_cash` se rechaza con
+  `cash_received_invalid`. La entrada al cajón y el efectivo esperado de turno suman
+  exclusivamente los tramos `cash` confirmados.
+- `PRD-FR-307`: Cada cobro mixto atómico genera exactamente un `sales_operation_snapshot` y,
+  cuando aplica envío, un único `delivery_sale_snapshot`, sin duplicar ventas, líneas ni entregas.
+  `payments_by_method` de Agent Tools y el corte ciego (`blind_cash_phase2`) atribuyen cada tramo
+  a su medio real (`debit_card` a `debit`, `credit_card` a `credit`, `transfer`, `cash`). Las
+  correcciones post-pago (`order_corrections`) calculan `settlement_delta_cents` contra la suma
+  confirmada de todos los tramos del pedido. El ticket del cliente desglosa los N métodos sin
+  exponer importes en la comanda de cocina. Para CFDI 4.0 (regla SAT de `FormaPago`), se suman
+  importes netos confirmados agrupados por clave SAT `c_FormaPago` (`01`, `03`, `04`, `28`, `31`) y
+  se elige la de mayor importe; ante empate exacto aplica el desempate determinista
+  `03 > 04 > 28 > 31 > 01`.
+- `PRD-FR-308`: El POS debe permitir alternar entre pago único y pago dividido (N métodos) tanto
+  en cobro inmediato (`PointOfSale`) como en cobro diferido (`CashierPaymentDialog`), preservando
+  compatibilidad hacia atrás con clientes de pago único. Python conserva autoridad exclusiva sobre
+  balance, faltante/excedente y cambio (`/orders/quote`, `/orders/{id}/payment-preview`,
+  `/orders/{id}/payments`); el POS congela la intención completa bajo un único `Idempotency-Key`
+  para recuperación ante fallos, dispara apertura del cajón únicamente cuando existe algún tramo
+  `cash` y sincroniza deterministamente de SQLite local (`edge-gateway`) a PostgreSQL central.

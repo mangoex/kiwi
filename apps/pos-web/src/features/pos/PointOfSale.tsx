@@ -50,7 +50,21 @@ import { componentDrilldownAfterToggle, modifierSelectionsMeetMinimums, progress
 import { parseCartQuantity, requiredGroupsFirst } from './cashierCapture';
 import { CashTenderFields } from './CashTenderFields';
 import { useCashTenderPreview } from './useCashTenderPreview';
-import { readPaymentAttempt, paymentWasDefinitelyRejected, submitCashierPayment } from './cashierPayment';
+import {
+  hasCashLeg,
+  MAX_PAYMENT_LEGS,
+  PAYMENT_METHOD_VALUES,
+  paymentWasDefinitelyRejected,
+  readPaymentAttempt,
+  submitCashierPayment,
+  type PaymentLeg,
+} from './cashierPayment';
+import {
+  SplitPaymentEditor,
+  createDefaultSplitDrafts,
+  parseSplitDrafts,
+  type SplitLegDraft,
+} from './SplitPaymentEditor';
 import { readPendingOrderAction } from './CashierOrderActionDialog';
 import { useCashierDrafts } from './useCashierDrafts';
 import {OrderExceptionDialog} from './OrderExceptionDialog';
@@ -263,6 +277,7 @@ type PendingCheckout = {
   orderKey: string;
   paymentKey: string;
   paymentMethod: PaymentMethod;
+  paymentLegs?: PaymentLeg[];
   requiresPayment: boolean;
   transportMode?: 'online' | 'local';
   gatewayUrl?: string;
@@ -283,6 +298,19 @@ function readPendingCheckout(): PendingCheckout | null {
     const validPaymentMethod = PAYMENT_METHODS.some(
       (method) => method.value === candidate.paymentMethod,
     );
+    const validLegs = candidate.paymentLegs === undefined || (
+      Array.isArray(candidate.paymentLegs)
+      && candidate.paymentLegs.length >= 1
+      && candidate.paymentLegs.length <= MAX_PAYMENT_LEGS
+      && candidate.paymentLegs.every((leg) => (
+        Boolean(leg) && typeof leg === 'object'
+        && (PAYMENT_METHOD_VALUES as readonly string[]).includes(String(leg.method))
+        && Number.isSafeInteger(leg.amount_cents) && leg.amount_cents > 0
+      ))
+    );
+    const cashPresent = candidate.paymentLegs
+      ? hasCashLeg({ payments: candidate.paymentLegs })
+      : candidate.paymentMethod === 'cash';
     if (
       (candidate.schemaVersion !== 1 && candidate.schemaVersion !== 2)
       || typeof candidate.branchId !== 'string' || !UUID_PATTERN.test(candidate.branchId)
@@ -291,7 +319,8 @@ function readPendingCheckout(): PendingCheckout | null {
       || typeof candidate.paymentKey !== 'string' || !UUID_PATTERN.test(candidate.paymentKey)
       || typeof candidate.requiresPayment !== 'boolean'
       || !validPaymentMethod
-      || (candidate.receivedCash !== undefined && typeof candidate.receivedCash !== 'string')
+      || !validLegs
+      || (candidate.receivedCash !== undefined && (typeof candidate.receivedCash !== 'string' || !cashPresent))
       || (candidate.paymentTotalCents !== undefined && (!Number.isSafeInteger(candidate.paymentTotalCents) || candidate.paymentTotalCents <= 0))
       || (candidate.schemaVersion === 2 && !['online', 'local'].includes(String(candidate.transportMode)))
     ) {
@@ -386,6 +415,8 @@ const PointOfSale = () => {
   const [isPaymentOpen, setPaymentOpen] = useState(false);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod | null>(null);
   const [receivedCash, setReceivedCash] = useState('');
+  const [splitMode, setSplitMode] = useState(false);
+  const [splitDrafts, setSplitDrafts] = useState<SplitLegDraft[]>(() => createDefaultSplitDrafts());
   const [cart, setCart] = useState<CartItem[]>([]);
   const [orderQuote, setOrderQuote] = useState<OrderQuote | null>(null);
   const [deliverySelection, setDeliverySelection] = useState<DeliverySelection>({ mode: 'AUTO' });
@@ -507,13 +538,56 @@ const PointOfSale = () => {
       ? operationalOrderRequest<T>(localOrderConfig, endpoint, options)
       : fetchApi<T>(endpoint, options);
   };
+  const immediateSplitActive = !editingOrder && !isScheduled && orderType === 'dine-in' && splitMode;
+  const parsedSplit = parseSplitDrafts(splitDrafts);
+  const splitHasCash = splitDrafts.some((leg) => leg.method === 'cash');
+  const splitCashLegsPresent = parsedSplit.previewLegs.some((leg) => leg.method === 'cash');
+  const cashPreviewPayload: Record<string, unknown> | null = isPaymentOpen && cart.length && orderType === 'dine-in' && !editingOrder && !isScheduled
+    ? (immediateSplitActive
+      ? (!parsedSplit.hasSyntaxErrors && parsedSplit.previewLegs.length > 0
+        ? {
+          branch_id: branchId,
+          lines: buildOrderLines(cart),
+          payments: parsedSplit.previewLegs,
+          ...(splitCashLegsPresent && receivedCash.trim() ? { received_cash: receivedCash } : {}),
+          adjustment_authorization_id: adjustmentAuthorizationId || undefined,
+          order_type: orderType,
+        }
+        : null)
+      : (paymentMethod === 'cash' && receivedCash.trim()
+        ? {
+          branch_id: branchId,
+          lines: buildOrderLines(cart),
+          received_cash: receivedCash,
+          adjustment_authorization_id: adjustmentAuthorizationId || undefined,
+        }
+        : null))
+    : null;
   const cashPreview = useCashTenderPreview(requestOrder,
     JSON.stringify([session?.user.id, branchId, localStorage.getItem('pos_register_id'), localOrderConfig?.gatewayUrl, localOrderConfig?.deviceId]),
-    '/orders/quote', isPaymentOpen && orderType === 'dine-in' && paymentMethod === 'cash' && receivedCash.trim() && cart.length
-      ? { branch_id: branchId, lines: buildOrderLines(cart), received_cash: receivedCash,
-        adjustment_authorization_id: adjustmentAuthorizationId || undefined } : null);
+    '/orders/quote', cashPreviewPayload);
   const cashReady = Boolean(cashPreview?.data?.cash_tender?.can_confirm
     && cashPreview.data.total_cents === orderQuote?.total_cents);
+  const splitRemainingCents = immediateSplitActive
+    ? parsedSplit.previewLegs.length > 0
+      ? (cashPreview?.data?.payment_split?.remaining_cents ?? null)
+      : (!parsedSplit.hasSyntaxErrors && (orderQuote?.total_cents ?? 0) > 0 ? orderQuote!.total_cents : null)
+    : null;
+  const splitIsBalanced = Boolean(
+    immediateSplitActive
+    && parsedSplit.valid
+    && cashPreview?.data?.payment_split?.is_balanced
+    && cashPreview.data.total_cents === orderQuote?.total_cents,
+  );
+  const splitReady = Boolean(
+    splitIsBalanced
+    && (!splitHasCash || Boolean(cashPreview?.data?.cash_tender?.can_confirm)),
+  );
+  useEffect(() => {
+    if (editingOrder || isScheduled || orderType !== 'dine-in') {
+      setSplitMode(false);
+    }
+  }, [editingOrder, isScheduled, orderType]);
   const recordOfflineOrderStatus = (response: unknown) => {
     const offline = (response as { _offline?: { status?: OfflineOrderStatus; command_id?: string } } | null)?._offline;
     const status = offline?.status;
@@ -653,6 +727,7 @@ const PointOfSale = () => {
       setDeliverySelection(deliverySelectionFromDraft(draft?.deliverySelection));
       setCustomerPhone(draft?.customer?.phones?.[0]?.captured_number || '');
       setAdjustmentAuthorizationId(null); setCourtesyReason(''); setPaymentOpen(false);
+      setSplitMode(false); setSplitDrafts(createDefaultSplitDrafts());
       setDraftRestorationNotice(draft?.requiresAdjustmentReview ? 'La captura tenía un ajuste de precio. Revisa el total y solicita nuevamente su autorización antes de confirmar.' : '');
       checkoutIntentRef.current = null;
     }, () => Boolean(readPendingCheckout() || readPaymentAttempt(sessionStorage) || readPendingOrderAction() || checkoutState === 'submitting'));
@@ -688,15 +763,22 @@ const PointOfSale = () => {
         });
         try {
         if (pendingCheckout.requiresPayment) {
-          const payment = await submitCashierPayment(requestOrder, orderData.id, {
-            method: 'POST',
-            headers: { 'Idempotency-Key': pendingCheckout.paymentKey },
-            body: JSON.stringify({
+          const payBody = pendingCheckout.paymentLegs?.length
+            ? {
+              payments: pendingCheckout.paymentLegs,
+              register_id: pendingCheckout.registerId,
+              ...(pendingCheckout.receivedCash !== undefined ? { received_cash: pendingCheckout.receivedCash } : {}),
+            }
+            : {
               amount_cents: pendingCheckout.paymentTotalCents ?? orderData.total_cents,
               method: pendingCheckout.paymentMethod,
               register_id: pendingCheckout.registerId,
               ...(pendingCheckout.receivedCash !== undefined ? { received_cash: pendingCheckout.receivedCash } : {}),
-            }),
+            };
+          const payment = await submitCashierPayment(requestOrder, orderData.id, {
+            method: 'POST',
+            headers: { 'Idempotency-Key': pendingCheckout.paymentKey },
+            body: JSON.stringify(payBody),
           });
           setConfirmation({ id: orderData.id, folio: orderData.folio, paid: true, change: payment.cash_tender?.change_cents });
         } else {
@@ -714,6 +796,8 @@ const PointOfSale = () => {
         setAdjustmentAuthorizationId(null); setCourtesyReason(''); setReceivedCash('');
         setPaymentOpen(false);
         setPaymentMethod(null);
+        setSplitMode(false);
+        setSplitDrafts(createDefaultSplitDrafts());
         setCheckoutState('idle');
       } catch (reason) {
         if (reason instanceof ApiError && reason.code === 'order_create_not_found') {
@@ -1597,8 +1681,14 @@ const PointOfSale = () => {
       }
       setScheduleError('');
     }
-    if (!schedulingNow && !paymentMethod && !editingOrder) return;
-    if (!schedulingNow && !editingOrder && orderType === 'dine-in' && paymentMethod === 'cash' && !cashReady) return;
+    if (!schedulingNow && !editingOrder && !immediateSplitActive && !paymentMethod) return;
+    if (!schedulingNow && !editingOrder && orderType === 'dine-in') {
+      if (immediateSplitActive) {
+        if (!splitReady) return;
+      } else if (paymentMethod === 'cash' && !cashReady) {
+        return;
+      }
+    }
     if (!branchId) {
       alert('No hay sucursal asignada para este POS. Inicia sesión de nuevo o configura la sucursal.');
       return;
@@ -1628,7 +1718,16 @@ const PointOfSale = () => {
       scheduled_for: scheduledIso,
       lines: buildOrderLines(cart),
     };
-    const fingerprint = JSON.stringify({ payload, receivedCash: !schedulingNow && orderType === 'dine-in' && paymentMethod === 'cash' ? receivedCash : undefined });
+    const immediateLegs = immediateSplitActive ? parsedSplit.legs : undefined;
+    const immediateHasCash = immediateSplitActive ? splitHasCash : paymentMethod === 'cash';
+    const immediatePaymentTotal = immediateLegs
+      ? immediateLegs.reduce((sum, leg) => sum + leg.amount_cents, 0)
+      : orderQuote?.total_cents;
+    const fingerprint = JSON.stringify({
+      payload,
+      paymentLegs: immediateLegs,
+      receivedCash: !schedulingNow && orderType === 'dine-in' && immediateHasCash ? receivedCash : undefined,
+    });
     const checkoutIntent = checkoutIntentRef.current?.fingerprint === fingerprint
       ? checkoutIntentRef.current
       : { fingerprint, key: drafts.identity.id, paymentKey: drafts.identity.paymentKey };
@@ -1640,14 +1739,15 @@ const PointOfSale = () => {
         registerId,
         orderKey: checkoutIntent.key,
         paymentKey: checkoutIntent.paymentKey,
-        paymentMethod: (paymentMethod || 'cash') as PaymentMethod,
+        paymentMethod: (immediateLegs?.[0]?.method || paymentMethod || 'cash') as PaymentMethod,
+        ...(immediateLegs ? { paymentLegs: immediateLegs } : {}),
         requiresPayment: !schedulingNow && orderType === 'dine-in',
         transportMode: localOrderConfig ? 'local' : 'online',
         gatewayUrl: localOrderConfig?.gatewayUrl,
         gatewayDeviceId: localOrderConfig?.deviceId,
         userId: session?.user.id,
-        ...(!schedulingNow && orderType === 'dine-in' ? { paymentTotalCents: orderQuote?.total_cents } : {}),
-        ...(!schedulingNow && orderType === 'dine-in' && paymentMethod === 'cash' ? { receivedCash } : {}),
+        ...(!schedulingNow && orderType === 'dine-in' ? { paymentTotalCents: immediatePaymentTotal } : {}),
+        ...(!schedulingNow && orderType === 'dine-in' && immediateHasCash ? { receivedCash } : {}),
       };
       try {
         sessionStorage.setItem(PENDING_CHECKOUT_STORAGE_KEY, JSON.stringify(pendingCheckout));
@@ -1684,7 +1784,11 @@ const PointOfSale = () => {
       }
       const selectedAddr = (selectedCustomer?.addresses || []).find((a) => a.id === selectedAddressId);
       const selectedDriverObj = availableDrivers.find((d) => d.id === selectedDriverId);
-      const buildSnapshotOrder = (folioVal: string, totalVal: number): OrderLike => ({
+      const buildSnapshotOrder = (
+        folioVal: string,
+        totalVal: number,
+        paymentsVal?: Array<{ method: string; amount_cents: number; status?: string }>,
+      ): OrderLike => ({
         folio: folioVal,
         created_at: new Date().toISOString(),
         customer_name: selectedCustomer?.name || ownerName || 'Cliente General',
@@ -1700,6 +1804,7 @@ const PointOfSale = () => {
         subtotal_cents: orderQuote?.subtotal_cents ?? undefined,
         tax_cents: orderQuote?.tax_cents ?? undefined,
         total_cents: orderQuote?.total_cents || totalVal,
+        ...(paymentsVal?.length ? { payments: paymentsVal } : {}),
         lines: cart.map((item, idx) => {
           const quoteLine = orderQuote?.lines?.[idx];
           const modTexts = [
@@ -1776,6 +1881,8 @@ const PointOfSale = () => {
         setCourtesyReason('');
         setPaymentOpen(false);
         setPaymentMethod(null);
+        setSplitMode(false);
+        setSplitDrafts(createDefaultSplitDrafts());
         setSelectedDriverId('');
         setAvailableDrivers([]);
         clearCustomer();
@@ -1796,6 +1903,8 @@ const PointOfSale = () => {
         setCourtesyReason('');
         setPaymentOpen(false);
         setPaymentMethod(null);
+        setSplitMode(false);
+        setSplitDrafts(createDefaultSplitDrafts());
         setSelectedDriverId('');
         setAvailableDrivers([]);
         clearCustomer();
@@ -1803,27 +1912,43 @@ const PointOfSale = () => {
         return;
       }
       // Cobro inmediato en sucursal
+      const payBody = immediateLegs
+        ? {
+          payments: immediateLegs,
+          register_id: registerId,
+          ...(immediateHasCash ? { received_cash: receivedCash } : {}),
+        }
+        : {
+          amount_cents: orderQuote?.total_cents,
+          method: paymentMethod,
+          register_id: registerId,
+          ...(paymentMethod === 'cash' ? { received_cash: receivedCash } : {}),
+        };
       let cashChange: number | undefined;
       let cashReceivedCents: number | undefined;
+      let confirmedLegs: Array<{ method: string; amount_cents: number; status?: string }> | undefined;
       try {
         const payment = await submitCashierPayment(requestOrder, orderData.id, {
           method: 'POST',
           headers: { 'Idempotency-Key': checkoutIntent.paymentKey },
-          body: JSON.stringify({
-            amount_cents: orderQuote?.total_cents,
-            method: paymentMethod,
-            register_id: registerId,
-            ...(paymentMethod === 'cash' ? { received_cash: receivedCash } : {}),
-          }),
+          body: JSON.stringify(payBody),
         });
         recordOfflineOrderStatus(payment);
         cashChange = payment.cash_tender?.change_cents;
         cashReceivedCents = payment.cash_tender?.received_cents;
+        confirmedLegs = payment.payments?.length
+          ? payment.payments
+          : (immediateLegs
+            ? immediateLegs.map((leg) => ({ ...leg, status: 'CONFIRMED' }))
+            : (paymentMethod
+              ? [{ method: paymentMethod, amount_cents: orderQuote?.total_cents || orderData.total_cents, status: 'CONFIRMED' }]
+              : undefined));
       } catch (payErr) {
         const msg = payErr instanceof ApiError ? payErr.message : 'Error desconocido';
         if (paymentWasDefinitelyRejected(payErr)) {
           drafts.clearActive(); clearPendingCheckout(checkoutIntent.key); checkoutIntentRef.current = null;
-          setCart([]); setOrderType('takeout'); setPaymentOpen(false); setPaymentMethod(null); setReceivedCash(''); clearCustomer();
+          setCart([]); setOrderType('takeout'); setPaymentOpen(false); setPaymentMethod(null); setReceivedCash('');
+          setSplitMode(false); setSplitDrafts(createDefaultSplitDrafts()); clearCustomer();
           setConfirmation({ id: orderData.id, folio: orderData.folio, paid: false, warning: `El cobro fue rechazado: ${msg}. Abre este pedido en Pedidos para revisar su pago. No crees otra venta.` });
           setCheckoutState('idle'); return;
         }
@@ -1831,7 +1956,7 @@ const PointOfSale = () => {
         setCheckoutState('idle');
         return;
       }
-      const snapshot = buildSnapshotOrder(orderData.folio, orderData.total_cents);
+      const snapshot = buildSnapshotOrder(orderData.folio, orderData.total_cents, confirmedLegs);
       const tenderInfo =
         cashChange !== undefined
           ? {
@@ -1839,7 +1964,7 @@ const PointOfSale = () => {
               changeCents: cashChange,
             }
           : null;
-      triggerAutoPrint(snapshot, tenderInfo, paymentMethod === 'cash');
+      triggerAutoPrint(snapshot, tenderInfo, hasCashLeg(payBody));
       setConfirmation({ id: orderData.id, folio: orderData.folio, paid: true, change: cashChange });
       drafts.clearActive();
       clearPendingCheckout(checkoutIntent.key);
@@ -1849,6 +1974,8 @@ const PointOfSale = () => {
       setCourtesyReason('');
       setPaymentOpen(false);
       setPaymentMethod(null);
+      setSplitMode(false);
+      setSplitDrafts(createDefaultSplitDrafts());
       setReceivedCash('');
       setSelectedDriverId('');
       setAvailableDrivers([]);
@@ -2991,28 +3118,72 @@ const PointOfSale = () => {
         {!editingOrder && !isScheduled && <section className="pos-payment-methods" aria-labelledby="payment-method-title">
           <div className="pos-payment-heading">
             <div><span>{orderType === 'dine-in' ? 'Confirmar cobro' : 'Método previsto; no confirma pago'}</span><strong id="payment-method-title">¿Cómo pagará el cliente?</strong></div>
-            <strong>{orderQuote ? formatMxnCents(totalCents) : '—'}</strong>
-          </div>
-          <div className="pos-payment-grid">
-            {PAYMENT_METHODS.map((method) => {
-              const Icon = method.icon;
-              const selected = paymentMethod === method.value;
-              return (
-                <button key={method.value} type="button" className={selected ? 'active' : ''} aria-pressed={selected} onClick={() => setPaymentMethod(method.value)}>
-                  <span><Icon size={21} /></span>
-                  <div><strong>{method.label}</strong><small>{method.description}</small></div>
-                  {selected && <Check size={17} />}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              {orderType === 'dine-in' && (
+                <button
+                  type="button"
+                  disabled={checkoutState === 'submitting'}
+                  onClick={() => {
+                    if (!splitMode) {
+                      setSplitDrafts(createDefaultSplitDrafts(paymentMethod || undefined));
+                      setSplitMode(true);
+                    } else {
+                      setSplitMode(false);
+                    }
+                  }}
+                  style={{
+                    padding: '5px 10px',
+                    borderRadius: 8,
+                    border: '1px solid #cbd5e1',
+                    background: splitMode ? '#eff6ff' : '#ffffff',
+                    color: splitMode ? '#1d4ed8' : '#334155',
+                    fontSize: '0.78rem',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {splitMode ? 'Volver a un solo método' : 'Dividir pago (varios métodos)'}
                 </button>
-              );
-            })}
+              )}
+              <strong>{orderQuote ? formatMxnCents(totalCents) : '—'}</strong>
+            </div>
           </div>
+          {immediateSplitActive ? (
+            <SplitPaymentEditor
+              totalCents={totalCents}
+              drafts={splitDrafts}
+              onChangeDrafts={setSplitDrafts}
+              receivedCash={receivedCash}
+              onChangeReceivedCash={setReceivedCash}
+              remainingCents={splitRemainingCents}
+              isBalanced={splitIsBalanced}
+              cashTotalCents={cashPreview?.data?.payment_split?.cash_total_cents ?? 0}
+              cashTender={cashPreview?.data?.cash_tender}
+              previewError={cashPreview?.error}
+              disabled={checkoutState === 'submitting'}
+            />
+          ) : (
+            <div className="pos-payment-grid">
+              {PAYMENT_METHODS.map((method) => {
+                const Icon = method.icon;
+                const selected = paymentMethod === method.value;
+                return (
+                  <button key={method.value} type="button" className={selected ? 'active' : ''} aria-pressed={selected} onClick={() => setPaymentMethod(method.value)}>
+                    <span><Icon size={21} /></span>
+                    <div><strong>{method.label}</strong><small>{method.description}</small></div>
+                    {selected && <Check size={17} />}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </section>}
-        {!editingOrder && !isScheduled && orderType === 'dine-in' && paymentMethod === 'cash' && <CashTenderFields
+        {!editingOrder && !isScheduled && orderType === 'dine-in' && !immediateSplitActive && paymentMethod === 'cash' && <CashTenderFields
           received={receivedCash} onChange={setReceivedCash} tender={cashPreview?.data?.cash_tender}
           error={cashPreview?.error} disabled={checkoutState === 'submitting'} />}
         <button
           onClick={() => void processTransaction()}
-          disabled={checkoutState === 'submitting' || (!editingOrder && !drafts.ready) || !canCheckout || quoteState !== 'ready' || (!isScheduled && !paymentMethod && !editingOrder) || (!isScheduled && !editingOrder && orderType === 'dine-in' && paymentMethod === 'cash' && !cashReady)}
+          disabled={checkoutState === 'submitting' || (!editingOrder && !drafts.ready) || !canCheckout || quoteState !== 'ready' || (!isScheduled && !editingOrder && !immediateSplitActive && !paymentMethod) || (!isScheduled && !editingOrder && orderType === 'dine-in' && ((immediateSplitActive && !splitReady) || (!immediateSplitActive && paymentMethod === 'cash' && !cashReady)))}
           className="pos-payment-confirm"
         >
           {checkoutState === 'submitting'
@@ -3021,11 +3192,13 @@ const PointOfSale = () => {
             ? 'Guardar cambios sin confirmar pago'
             : isScheduled
             ? `Guardar pedido programado · ${formatMxnCents(totalCents)}`
-            : paymentMethod
-              ? orderType === 'dine-in'
-                ? `Confirmar cobro · ${formatMxnCents(totalCents)}`
-                : `Confirmar pedido · ${formatMxnCents(totalCents)}`
-              : 'Selecciona un método de pago'}
+            : immediateSplitActive
+              ? (splitReady ? `Confirmar cobro mixto · ${formatMxnCents(totalCents)}` : 'Completa el desglose de pago')
+              : paymentMethod
+                ? orderType === 'dine-in'
+                  ? `Confirmar cobro · ${formatMxnCents(totalCents)}`
+                  : `Confirmar pedido · ${formatMxnCents(totalCents)}`
+                : 'Selecciona un método de pago'}
         </button>
       </Modal>
     </div>

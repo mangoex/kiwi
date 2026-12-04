@@ -407,10 +407,20 @@ def prepare_issue(
             "updated_at": now,
         }
         from restaurant_os.delivery_fee_fiscal import payment_charge
+        from restaurant_os.invoicing.sat_payment_form import resolve_sat_payment_form_for_orders
+
+        resolved_payment_form = (
+            resolve_sat_payment_form_for_orders(
+                session, organization_id, selected, sorted(order_ids)
+            )
+            if normalized["payment_form"].lower() == "auto"
+            else normalized["payment_form"]
+        )
 
         snapshot = {
             "schema": "fiscal-command-payment/v1",
             "request": request,
+            "resolved_payment_form": resolved_payment_form,
             "payments": [asdict(payment) for payment in payments],
             "delivery_charges": {identifier: payment_charge(session, identifier)
                                  for identifier in sorted(order_ids)},

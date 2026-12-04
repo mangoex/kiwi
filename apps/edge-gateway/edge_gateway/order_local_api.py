@@ -127,6 +127,14 @@ def attach_order_routes(app: FastAPI, service: LocalOrderService) -> None:
                     )
             if path == "orders/quote":
                 require(grant, "orders.create")
+                if "payments" in payload and not isinstance(payload["payments"], list):
+                    raise HTTPException(
+                        409,
+                        detail={
+                            "code": "invalid_payment_split",
+                            "message": "payments must be a non-empty list",
+                        },
+                    )
                 with Session(service.outbox.engine) as session:
                     # The operational database was bootstrapped with the same immutable catalog.
                     return jsonable_encoder(
@@ -138,19 +146,51 @@ def attach_order_routes(app: FastAPI, service: LocalOrderService) -> None:
                             payload.get("adjustment_authorization_id"),
                             **({"received_cash": payload["received_cash"]}
                                if "received_cash" in payload else {}),
+                            **({"payments": payload["payments"]}
+                               if "payments" in payload else {}),
                         )
                     )
             preview_match = re.fullmatch(r'orders/([^/]+)/payment-preview', path)
             if preview_match:
                 require(grant, 'payments.confirm')
+                if "payments" in payload and (
+                    "method" in payload
+                    or "amount_cents" in payload
+                    or not isinstance(payload["payments"], list)
+                ):
+                    raise HTTPException(
+                        409,
+                        detail={
+                            "code": "invalid_payment_split",
+                            "message": (
+                                "Provide valid payments list without mixing single-method fields"
+                            ),
+                        },
+                    )
                 with Session(service.outbox.engine) as session:
                     return jsonable_encoder(domain.preview_order_payment(
                         session, preview_match[1], str(payload.get('method', 'cash')),
                         grant['actor_id'], expected_branch_id=grant['branch_id'],
                         **({'received_cash': payload['received_cash']}
                            if 'received_cash' in payload else {}),
+                        **({'payments': payload['payments']}
+                           if 'payments' in payload else {}),
                     ))
             command_type, aggregate_id, payload = command(path, payload, grant)
+            if command_type == "pay" and "payments" in payload and (
+                "method" in payload
+                or "amount_cents" in payload
+                or not isinstance(payload["payments"], list)
+            ):
+                raise HTTPException(
+                    409,
+                    detail={
+                        "code": "invalid_payment_split",
+                        "message": (
+                            "Provide either payments list or single method/amount_cents, not both"
+                        ),
+                    },
+                )
             key = request.headers.get("Idempotency-Key", "")
             if not 12 <= len(key) <= 160:
                 raise HTTPException(422, detail={"code": "idempotency_key_required"})

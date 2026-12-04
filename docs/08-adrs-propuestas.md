@@ -483,3 +483,26 @@ Detalle técnico de ADR-048 cerrado en F1-02: [permisos y lecturas financieras](
 Concesión humana separada de roles/capabilities técnicas, registro aditivo, proyecciones
 v2 y revocación revalidada. Inventario y pruebas previstas vinculados en §71.14; no
 implica código, migración ejecutada ni activación.
+
+## SDD-ADR-050 Aceptada para implementación local — Pagos mixtos atómicos con N métodos y regla SAT
+
+Decisión canónica en [SDD §73](02-SDD.md#73-mixed-pay-001--pagos-mixtos-atómicos-con-n-métodos-y-regla-sat), derivada de `PRD-FR-305..308`.
+Se adopta un modelo de grupo de liquidación atómico sobre `payments` mediante las columnas
+aditivas `settlement_group_id` y `leg_index` (entero `>= 0`, con constraint de grupo en
+tramos `leg_index > 0`), sustituyendo `uq_payments_confirmed_order` por los índices únicos
+parciales `uq_payments_confirmed_order_primary` (`order_id WHERE status = 'CONFIRMED' AND leg_index = 0`)
+y `uq_payments_confirmed_order_leg` (`order_id, leg_index WHERE status = 'CONFIRMED'`), más
+`ix_payments_settlement_group`. El tramo primario (`leg_index = 0`) concentra las llaves
+foráneas de `sales_operation_snapshots`, `delivery_sale_snapshots`, `payment_commands`,
+`order_payment_adjustments` y la evidencia `operational_intents`, evitando duplicar ventas,
+entregas o ingresos mientras cada tramo conserva su fila inmutable en `payments` para caja,
+cortes, conciliación por medio y cálculo SAT `FormaPago`.
+
+Se descartan tres alternativas: (1) pagos parciales secuenciales con estado `PARTIALLY_PAID`,
+porque introducen saldos abiertos vulnerables a cancelaciones, descuentos o cortes de turno
+inconclusos; (2) serializar el desglose dentro de un arreglo JSON en una sola fila de
+`payments`, porque rompe consultas SQL del libro de caja, corte ciego y conciliación por
+medio; y (3) emitir múltiples `sales_operation_snapshots` por pedido, porque duplica ventas
+e importes netos en reportes y P&L. No introduce dependencias nuevas; conserva paridad
+determinista `_id()` offline para pagos simples y requiere migración `0110_mixed_payments_atomic`
+con preflight de duplicados y bloqueo de downgrade ante historia mixta.

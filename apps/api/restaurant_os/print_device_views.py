@@ -115,11 +115,18 @@ class Tender(FinancialRecord):
     can_confirm: bool
 
 
+class TicketPayment(FinancialRecord):
+    id: str
+    method: str
+    amount_cents: int
+
+
 class TicketPayload(FinancialRecord):
     copy_kind: Literal["customer"] = Field(alias="copy")
     folio: str
     total_cents: int
     payment_id: str
+    payments: list[TicketPayment] | None = None
     cash_tender: Tender | None = None
     delivery_charge: OrderChargeV2 | None = None
     lines: list[TicketLine]
@@ -162,6 +169,12 @@ def project_payload(kind: str, raw: Any) -> dict[str, Any]:
             lines.append(line)
         value["lines"] = lines
         if kind == "ticket":
+            if value.get("payments") is not None:
+                if not isinstance(value["payments"], list):
+                    raise ValueError("invalid payments")
+                value["payments"] = [
+                    _fields(TicketPayment, item) for item in value["payments"]
+                ]
             if value.get("cash_tender") is not None:
                 value["cash_tender"] = _fields(Tender, value["cash_tender"])
             charge = value.get("delivery_charge")

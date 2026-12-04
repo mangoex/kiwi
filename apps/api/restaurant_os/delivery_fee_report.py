@@ -108,16 +108,17 @@ def report(
         .all()
     )
     missing = session.scalar(
-        sa.select(sa.func.count())
+        sa.select(sa.func.count(sa.distinct(o.c.id)))
         .select_from(p.join(o, o.c.id == p.c.order_id))
         .where(
             p.c.organization_id == ORGANIZATION_ID,
             p.c.branch_id == branch_id,
             p.c.status == "CONFIRMED",
+            p.c.leg_index == 0,
             o.c.order_type == "delivery",
             p.c.confirmed_at >= start,
             p.c.confirmed_at < end,
-            ~sa.exists(sa.select(s.c.id).where(s.c.payment_id == p.c.id)),
+            ~sa.exists(sa.select(s.c.id).where(s.c.order_id == o.c.id)),
         )
     )
     return {

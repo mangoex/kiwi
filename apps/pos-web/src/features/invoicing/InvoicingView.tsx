@@ -78,6 +78,7 @@ const SAT_CFDI_USES = [
 ];
 
 const SAT_PAYMENT_FORMS = [
+  { code: 'auto', label: 'Automática (Regla SAT — mayor importe)' },
   { code: '01', label: '01 - Efectivo' },
   { code: '04', label: '04 - Tarjeta de crédito' },
   { code: '28', label: '28 - Tarjeta de débito' },
@@ -105,7 +106,7 @@ export default function InvoicingView() {
   const [receptorZip, setReceptorZip] = useState('');
   const [receptorTaxSystem, setReceptorTaxSystem] = useState('601');
   const [receptorUse, setReceptorUse] = useState('G03');
-  const [paymentForm, setPaymentForm] = useState('01');
+  const [paymentForm, setPaymentForm] = useState('auto');
   const [paymentMethod, setPaymentMethod] = useState('PUE');
   const [receptorEmail, setReceptorEmail] = useState('');
 
@@ -179,7 +180,7 @@ export default function InvoicingView() {
     setReceptorZip(session?.active_branch?.code ? '80000' : '80000');
     setReceptorTaxSystem('616');
     setReceptorUse('S01');
-    setPaymentForm('01');
+    setPaymentForm('auto');
   };
 
   // Mutation Emisión

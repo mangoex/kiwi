@@ -31,7 +31,7 @@ from restaurant_os.auth import (
     hash_password,
     verify_password,
 )
-from restaurant_os.cash_tender import preview_cash_tender
+from restaurant_os.cash_tender import MAX_SAFE_CENTS, preview_cash_tender
 from restaurant_os.cashier_projection import project_cashier_contact
 from restaurant_os.catalog_policy import (
     canonical_category_name,
@@ -4064,6 +4064,10 @@ def create_local_order(
     return stable_response
 
 
+MAX_PAYMENT_LEGS = 10
+SUPPORTED_PAYMENT_METHODS = frozenset(
+    {"cash", "card", "debit_card", "credit_card", "transfer"}
+)
 _CASH_RECEIVED_UNSET = object()
 
 
@@ -4074,6 +4078,87 @@ def _cash_tender_preview(total_cents: int, received_cash: object) -> dict[str, A
         raise BusinessError(
             "cash_received_invalid", "Captura un importe recibido válido con hasta dos decimales."
         ) from exc
+
+
+def _normalize_payment_legs(
+    payments: Sequence[Mapping[str, Any]] | None,
+    amount_cents: int | None,
+    method: str = "cash",
+) -> tuple[list[dict[str, Any]], int, int]:
+    if payments is not None:
+        if amount_cents is not None:
+            raise BusinessError(
+                "invalid_payment_split",
+                "Provide either payments list or single amount_cents, not both",
+            )
+        if isinstance(payments, (str, bytes)) or not isinstance(payments, Sequence):
+            raise BusinessError("invalid_payment_split", "Payments must be a list of payment legs")
+        if not 1 <= len(payments) <= MAX_PAYMENT_LEGS:
+            raise BusinessError(
+                "invalid_payment_split",
+                f"Payments must contain between 1 and {MAX_PAYMENT_LEGS} legs",
+            )
+        legs: list[dict[str, Any]] = []
+        total_cents = 0
+        cash_total_cents = 0
+        for item in payments:
+            if not isinstance(item, Mapping) or set(item.keys()) != {"method", "amount_cents"}:
+                raise BusinessError(
+                    "invalid_payment_split",
+                    "Each payment leg must provide only method and amount_cents",
+                )
+            raw_method = item.get("method")
+            if not isinstance(raw_method, str) or not raw_method.strip():
+                raise BusinessError("invalid_payment_method", "Payment method is not supported")
+            leg_method = raw_method.strip().lower()
+            if leg_method not in SUPPORTED_PAYMENT_METHODS:
+                raise BusinessError("invalid_payment_method", "Payment method is not supported")
+            leg_amount = item.get("amount_cents")
+            if (
+                isinstance(leg_amount, bool)
+                or not isinstance(leg_amount, int)
+                or leg_amount <= 0
+                or leg_amount > MAX_SAFE_CENTS
+            ):
+                raise BusinessError(
+                    "invalid_payment_amount", "Payment amount must be positive"
+                )
+            legs.append({"method": leg_method, "amount_cents": leg_amount})
+            total_cents += leg_amount
+            if leg_method == "cash":
+                cash_total_cents += leg_amount
+        return legs, total_cents, cash_total_cents
+
+    if not isinstance(method, str) or not method.strip():
+        raise BusinessError("invalid_payment_method", "Payment method is not supported")
+    method_normalized = method.strip().lower()
+    if method_normalized not in SUPPORTED_PAYMENT_METHODS:
+        raise BusinessError("invalid_payment_method", "Payment method is not supported")
+    if (
+        isinstance(amount_cents, bool)
+        or not isinstance(amount_cents, int)
+        or amount_cents <= 0
+        or amount_cents > MAX_SAFE_CENTS
+    ):
+        raise BusinessError("invalid_payment_amount", "Payment amount must be positive")
+    cash_total_cents = amount_cents if method_normalized == "cash" else 0
+    return (
+        [{"method": method_normalized, "amount_cents": amount_cents}],
+        amount_cents,
+        cash_total_cents,
+    )
+
+
+def _payment_cash_tender_for_cash_portion(
+    cash_total_cents: int, received_cash: object
+) -> dict[str, Any] | None:
+    if received_cash is _CASH_RECEIVED_UNSET:
+        return None
+    if cash_total_cents <= 0:
+        raise BusinessError(
+            "cash_received_invalid", "Received cash applies only to cash payments"
+        )
+    return _cash_tender_preview(cash_total_cents, received_cash)
 
 
 def quote_local_order(
@@ -4087,6 +4172,7 @@ def quote_local_order(
     order_type: str = "dine-in",
     delivery_selection: Any = None,
     order_id: str | None = None,
+    payments: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Return a non-persistent quote from the same Python pricer as creation."""
     require_permission(session, actor_user_id, "orders.create", branch_id)
@@ -4166,6 +4252,18 @@ def quote_local_order(
         session, branch_id, order_type, delivery_selection, eligible, order_id=order_id
     )
     total_cents = eligible + (int(charge["charged_cents"]) if charge else 0)
+    split_projection: dict[str, Any] | None = None
+    cash_target_cents = total_cents
+    if payments is not None:
+        legs, allocated_cents, cash_total_cents = _normalize_payment_legs(payments, None)
+        cash_target_cents = cash_total_cents
+        split_projection = {
+            "payments": legs,
+            "allocated_cents": allocated_cents,
+            "remaining_cents": total_cents - allocated_cents,
+            "cash_total_cents": cash_total_cents,
+            "is_balanced": allocated_cents == total_cents,
+        }
     return {
         "schema_version": "order-quote.v2" if charge is not None else "order-quote.v1",
         "delivery_charge": charge,
@@ -4191,8 +4289,13 @@ def quote_local_order(
         ),
         "tax_cents": None,
         "total_cents": total_cents,
+        **({"payment_split": split_projection} if split_projection is not None else {}),
         **(
-            {"cash_tender": _cash_tender_preview(total_cents, received_cash)}
+            {
+                "cash_tender": _payment_cash_tender_for_cash_portion(
+                    cash_target_cents, received_cash
+                )
+            }
             if received_cash is not _CASH_RECEIVED_UNSET
             else {}
         ),
@@ -4440,30 +4543,41 @@ def _normalized_payment_method(method: str | None) -> str | None:
     return normalized
 
 
-def _confirmed_payment(session: Session, order_id: str) -> dict[str, Any] | None:
-    row = (
-        session.execute(
+def _confirmed_payments(session: Session, order_id: str) -> list[dict[str, Any]]:
+    return [
+        dict(row)
+        for row in session.execute(
             sa.select(models.payments)
             .where(
                 models.payments.c.order_id == order_id,
                 models.payments.c.status == "CONFIRMED",
             )
-            .order_by(models.payments.c.created_at.desc())
-            .limit(1)
-        )
-        .mappings()
-        .first()
-    )
-    return dict(row) if row else None
+            .order_by(
+                models.payments.c.leg_index,
+                models.payments.c.created_at,
+                models.payments.c.id,
+            )
+        ).mappings()
+    ]
+
+
+def _confirmed_payment(session: Session, order_id: str) -> dict[str, Any] | None:
+    rows = _confirmed_payments(session, order_id)
+    return rows[0] if rows else None
 
 
 def _order_payment_projection(session: Session, order: dict[str, Any]) -> dict[str, Any]:
-    payment = _confirmed_payment(session, order["id"])
-    pending_deferred = order.get("order_type") in {"takeout", "delivery"} and payment is None
+    payments_rows = _confirmed_payments(session, order["id"])
+    pending_deferred = order.get("order_type") in {"takeout", "delivery"} and not payments_rows
+    if not payments_rows:
+        projected_method: str | None = None
+    else:
+        distinct_methods = {str(row["method"]) for row in payments_rows}
+        projected_method = "mixed" if len(distinct_methods) > 1 else str(payments_rows[0]["method"])
     return {
         **order,
-        "payment_status": "CONFIRMED" if payment else "PENDING",
-        "payment_method": payment["method"] if payment else None,
+        "payment_status": "CONFIRMED" if payments_rows else "PENDING",
+        "payment_method": projected_method,
         "display_status": "PENDING_PAYMENT" if pending_deferred else order["status"],
         "delivery_assignment": _delivery_assignment_for_order(session, order["id"]),
     }
@@ -4787,7 +4901,11 @@ def _load_order_detail(
         for row in session.execute(
             sa.select(models.payments)
             .where(models.payments.c.order_id == order_id)
-            .order_by(models.payments.c.created_at)
+            .order_by(
+                models.payments.c.leg_index,
+                models.payments.c.created_at,
+                models.payments.c.id,
+            )
         ).mappings()
     ]
     events = (
@@ -5044,7 +5162,7 @@ def _pco005_before_snapshot(session: Session, order: dict[str, Any]) -> dict[str
     payments = session.execute(
         sa.select(models.payments)
         .where(models.payments.c.order_id == order["id"])
-        .order_by(models.payments.c.id)
+        .order_by(models.payments.c.leg_index, models.payments.c.id)
     ).mappings()
     tasks = session.execute(
         sa.select(models.production_tasks)
@@ -6060,15 +6178,22 @@ def _apply_order_reopen_request(
     payments = [
         dict(row)
         for row in session.execute(
-            sa.select(models.payments).where(
-                models.payments.c.order_id == order["id"], models.payments.c.status == "CONFIRMED"
+            sa.select(models.payments)
+            .where(
+                models.payments.c.order_id == order["id"],
+                models.payments.c.status == "CONFIRMED",
+            )
+            .order_by(
+                models.payments.c.leg_index,
+                models.payments.c.created_at,
+                models.payments.c.id,
             )
         ).mappings()
     ]
-    if len(payments) != 1 or payments[0]["currency"] != order["currency"]:
+    if not payments or any(p["currency"] != order["currency"] for p in payments):
         raise BusinessError(
             "payment_adjustment_invalid",
-            "Exactly one confirmed payment with matching currency is required",
+            "At least one confirmed payment with matching currency is required",
         )
     if not request["before_snapshot"].get("sales_operation_snapshot_id"):
         raise BusinessError("historical_snapshot_missing", "Historical sales snapshot is required")
@@ -6217,7 +6342,8 @@ def _apply_order_reopen_request(
         corrected_total += int(corrected_delivery["charged_cents"])
     elif "delivery_selection" in payload:
         raise BusinessError("delivery_policy_missing", "Historical order has no delivery charge")
-    delta = corrected_total - int(payments[0]["amount_cents"])
+    original_paid_cents = sum(int(p["amount_cents"]) for p in payments)
+    delta = corrected_total - original_paid_cents
     if delta and method != "cash" and not evidence:
         raise BusinessError("payment_adjustment_invalid", "Non-cash adjustment requires evidence")
     if method == "cash":
@@ -7685,6 +7811,7 @@ def preview_order_payment(
     *,
     received_cash: object = _CASH_RECEIVED_UNSET,
     expected_branch_id: str | None = None,
+    payments: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Read-only cashier preview; confirm revalidates the locked order and cash shift."""
     from restaurant_os.order_read_authority import audit_order_read, authorize_order_detail
@@ -7703,9 +7830,6 @@ def preview_order_payment(
     if not order or (expected_branch_id and order["branch_id"] != expected_branch_id):
         raise BusinessError("order_not_found", "Order was not found")
     require_permission(session, actor_user_id, "payments.confirm", order["branch_id"])
-    normalized = method.lower()
-    if normalized not in {"cash", "card", "debit_card", "credit_card", "transfer"}:
-        raise BusinessError("invalid_payment_method", "Payment method is not supported")
     if order["status"] in {"CLOSED", "CANCELLED"}:
         raise BusinessError("order_not_payable", "Order cannot be paid")
     paid = session.execute(
@@ -7716,13 +7840,39 @@ def preview_order_payment(
     ).first()
     if paid:
         raise BusinessError("payment_already_confirmed", "Order already has a confirmed payment")
-    tender = _payment_cash_tender(int(order["total_cents"]), normalized, received_cash)
+    order_total = int(order["total_cents"])
+    if payments is not None:
+        legs, allocated_cents, cash_total_cents = _normalize_payment_legs(payments, None)
+        remaining_cents = order_total - allocated_cents
+        is_balanced = allocated_cents == order_total
+        distinct_methods = {leg["method"] for leg in legs}
+        effective_method = "mixed" if len(distinct_methods) > 1 else legs[0]["method"]
+        tender = _payment_cash_tender_for_cash_portion(cash_total_cents, received_cash)
+        if context is not None:
+            audit_order_read(session, actor_user_id, context)
+        return {
+            "order_id": order_id,
+            "version": order["version"],
+            "total_cents": order_total,
+            "method": effective_method,
+            "payments": legs,
+            "allocated_cents": allocated_cents,
+            "remaining_cents": remaining_cents,
+            "cash_total_cents": cash_total_cents,
+            "is_balanced": is_balanced,
+            **({"cash_tender": tender} if tender is not None else {}),
+        }
+
+    normalized = method.strip().lower() if isinstance(method, str) else ""
+    if normalized not in SUPPORTED_PAYMENT_METHODS:
+        raise BusinessError("invalid_payment_method", "Payment method is not supported")
+    tender = _payment_cash_tender(order_total, normalized, received_cash)
     if context is not None:
         audit_order_read(session, actor_user_id, context)
     return {
         "order_id": order_id,
         "version": order["version"],
-        "total_cents": order["total_cents"],
+        "total_cents": order_total,
         "method": normalized,
         **({"cash_tender": tender} if tender is not None else {}),
     }
@@ -7738,10 +7888,29 @@ def _payment_cash_tender(
     return _cash_tender_preview(total_cents, received_cash)
 
 
+def _record_order_payment_metric(
+    *,
+    result: str,
+    is_mixed: bool,
+    leg_count: int,
+    reason_code: str | None = None,
+) -> None:
+    """Emit safe payment confirmation metrics without PII, amounts, or keys."""
+    extra: dict[str, Any] = {
+        "metric": "order_payment_confirm_total",
+        "result": result,
+        "is_mixed": is_mixed,
+        "leg_count": leg_count,
+    }
+    if reason_code is not None:
+        extra["reason_code"] = reason_code
+    logger.info("order_payment_confirm_total", extra=extra)
+
+
 def pay_order(
     session: Session,
     order_id: str,
-    amount_cents: int,
+    amount_cents: int | None = None,
     method: str = "cash",
     actor_user_id: str | None = None,
     register_id: str | None = None,
@@ -7752,7 +7921,69 @@ def pay_order(
     received_cash: object = _CASH_RECEIVED_UNSET,
     create_print_jobs: bool = True,
     source_context: Mapping[str, Any] | None = None,
+    payments: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    seq_legs = (
+        isinstance(payments, Sequence) and not isinstance(payments, (str, bytes))
+    )
+    fallback_leg_count = len(payments) if seq_legs and payments is not None else (1 if payments is None else 0)
+    fallback_is_mixed = fallback_leg_count > 1
+    try:
+        response, result_label, is_mixed, leg_count = _pay_order(
+            session=session,
+            order_id=order_id,
+            amount_cents=amount_cents,
+            method=method,
+            actor_user_id=actor_user_id,
+            register_id=register_id,
+            _failure_hook=_failure_hook,
+            idempotency_key=idempotency_key,
+            commit=commit,
+            received_cash=received_cash,
+            create_print_jobs=create_print_jobs,
+            source_context=source_context,
+            payments=payments,
+        )
+    except BusinessError as exc:
+        _record_order_payment_metric(
+            result="rejected",
+            is_mixed=fallback_is_mixed,
+            leg_count=fallback_leg_count,
+            reason_code=exc.code,
+        )
+        raise
+    except Exception:
+        _record_order_payment_metric(
+            result="rejected",
+            is_mixed=fallback_is_mixed,
+            leg_count=fallback_leg_count,
+            reason_code="unexpected_error",
+        )
+        raise
+    _record_order_payment_metric(
+        result=result_label,
+        is_mixed=is_mixed,
+        leg_count=leg_count,
+    )
+    return response
+
+
+def _pay_order(
+    *,
+    session: Session,
+    order_id: str,
+    amount_cents: int | None,
+    method: str,
+    actor_user_id: str | None,
+    register_id: str | None,
+    _failure_hook: Callable[[str], None] | None,
+    idempotency_key: str | None,
+    commit: bool,
+    received_cash: object,
+    create_print_jobs: bool,
+    source_context: Mapping[str, Any] | None,
+    payments: Sequence[Mapping[str, Any]] | None,
+) -> tuple[dict[str, Any], str, bool, int]:
     from restaurant_os.order_command_receipts import (
         command_metadata,
         payment_result,
@@ -7760,11 +7991,12 @@ def pay_order(
     )
 
     _begin_cash_shift_serialization(session)
-    method_normalized = method.lower()
-    if method_normalized not in {"cash", "card", "debit_card", "credit_card", "transfer"}:
-        raise BusinessError("invalid_payment_method", "Payment method is not supported")
-    if isinstance(amount_cents, bool) or not isinstance(amount_cents, int) or amount_cents <= 0:
-        raise BusinessError("invalid_payment_amount", "Payment amount must be positive")
+    legs, total_amount_cents, cash_total_cents = _normalize_payment_legs(
+        payments, amount_cents, method
+    )
+    is_mixed = len(legs) > 1
+    distinct_methods = {leg["method"] for leg in legs}
+    effective_method = "mixed" if len(distinct_methods) > 1 else legs[0]["method"]
 
     order = (
         session.execute(
@@ -7784,7 +8016,7 @@ def pay_order(
     if not register_id or not register_id.strip():
         raise BusinessError("register_id_required", "A collection register is required")
     register_code = register_id.strip()
-    tender = _payment_cash_tender(amount_cents, method_normalized, received_cash)
+    tender = _payment_cash_tender_for_cash_portion(cash_total_cents, received_cash)
     key = str(idempotency_key or "").strip()
     if receipt_policy is not None and not key:
         raise BusinessError("idempotency_key_required", "Idempotency-Key is required")
@@ -7797,9 +8029,10 @@ def pay_order(
         "organization_id": ORGANIZATION_ID,
         "actor_user_id": actor_id,
         "order_id": order_id,
-        "amount_cents": amount_cents,
-        "method": method_normalized,
+        "amount_cents": total_amount_cents,
+        "method": effective_method if payments is not None else legs[0]["method"],
         "register_id": register_code,
+        **({"payments": legs} if payments is not None else {}),
         **({"received_cents": tender["received_cents"]} if tender is not None else {}),
     }
     if not create_print_jobs:
@@ -7830,7 +8063,12 @@ def pay_order(
                     "payment_idempotency_conflict",
                     "Idempotency-Key was used for a different payment intention",
                 )
-            return payment_result(session, dict(existing_command), actor_id, commit=commit)
+            return (
+                payment_result(session, dict(existing_command), actor_id, commit=commit),
+                "replay",
+                is_mixed,
+                len(legs),
+            )
 
     require_permission(session, actor_id, "payments.confirm", order["branch_id"])
     collection_shift = _guard_open_cash_shift(session, register_code, order["branch_id"])
@@ -7863,7 +8101,12 @@ def pay_order(
                     "payment_idempotency_conflict",
                     "Idempotency-Key was used for a different payment intention",
                 )
-            return payment_result(session, dict(locked_command), actor_id, commit=commit)
+            return (
+                payment_result(session, dict(locked_command), actor_id, commit=commit),
+                "replay",
+                is_mixed,
+                len(legs),
+            )
     if order["status"] == "CLOSED":
         raise BusinessError("order_already_closed", "Order is already closed")
     if order["status"] == "CANCELLED":
@@ -7877,29 +8120,14 @@ def pay_order(
     ).first()
     if existing_payment:
         raise BusinessError("payment_already_confirmed", "Order already has a confirmed payment")
-    if amount_cents != int(order["total_cents"]):
+    if total_amount_cents != int(order["total_cents"]):
         raise BusinessError("payment_total_mismatch", "Payment amount must match order total")
-    tender = _payment_cash_tender(int(order["total_cents"]), method_normalized, received_cash)
+    tender = _payment_cash_tender_for_cash_portion(cash_total_cents, received_cash)
     if tender is not None and not tender["can_confirm"]:
         raise BusinessError(
-            "cash_received_insufficient", "Received cash must cover the order total"
+            "cash_received_insufficient", "Received cash must cover the cash portion of the payment"
         )
 
-    now = _now()
-    payment = {
-        "id": _id(),
-        "organization_id": ORGANIZATION_ID,
-        "branch_id": order["branch_id"],
-        "order_id": order_id,
-        "cash_shift_id": collection_shift["id"],
-        "method": method_normalized,
-        "status": "CONFIRMED",
-        "amount_cents": amount_cents,
-        "currency": order["currency"],
-        "confirmed_at": now,
-        "created_at": now,
-    }
-    session.execute(models.payments.insert().values(**payment))
     active_lines = [
         dict(row)
         for row in session.execute(
@@ -7931,18 +8159,55 @@ def pay_order(
         )
     )
     courtesy = product_adjustment if adjustment_kind == "courtesy" else 0
-    if gross_cents - product_adjustment != amount_cents or any(
+    if gross_cents - product_adjustment != total_amount_cents or any(
         not line.get("family_snapshot_source") or not line.get("family_name_snapshot")
         for line in active_lines
     ):
         raise BusinessError(
             "historical_snapshot_missing", "Historical sales snapshot cannot be created"
         )
+
+    now = _now()
+    primary_id = _id()
+    payment_rows: list[dict[str, Any]] = [
+        {
+            "id": primary_id if index == 0 else _id(),
+            "organization_id": ORGANIZATION_ID,
+            "branch_id": order["branch_id"],
+            "order_id": order_id,
+            "cash_shift_id": collection_shift["id"],
+            "settlement_group_id": primary_id,
+            "leg_index": index,
+            "method": leg["method"],
+            "status": "CONFIRMED",
+            "amount_cents": leg["amount_cents"],
+            "currency": order["currency"],
+            "confirmed_at": now,
+            "created_at": now,
+        }
+        for index, leg in enumerate(legs)
+    ]
+    primary_payment = payment_rows[0]
+    leg_breakdown = (
+        {
+            "payments": [
+                {
+                    "id": row["id"],
+                    "method": row["method"],
+                    "amount_cents": row["amount_cents"],
+                    "leg_index": row["leg_index"],
+                }
+                for row in payment_rows
+            ]
+        }
+        if is_mixed
+        else {}
+    )
     sales_snapshot = {
         "id": _id(),
         "organization_id": ORGANIZATION_ID,
         "branch_id": order["branch_id"],
-        "payment_id": payment["id"],
+        "payment_id": primary_payment["id"],
         "order_id": order_id,
         "cash_shift_id": collection_shift["id"],
         "register_code_snapshot": collection_shift["register_code"],
@@ -7950,7 +8215,7 @@ def pay_order(
         "service_type_snapshot": order["order_type"],
         "currency": order["currency"],
         "gross_cents": gross_cents,
-        "net_cents": amount_cents,
+        "net_cents": total_amount_cents,
         "discount_cents": product_adjustment - courtesy,
         "courtesy_cents": courtesy,
         "tax_cents": None if delivery_snapshot else 0,
@@ -7958,125 +8223,141 @@ def pay_order(
         "confirmed_at": now,
         "created_at": now,
     }
-    session.execute(models.sales_operation_snapshots.insert().values(**sales_snapshot))
-    if delivery_snapshot is not None:
+    line_snapshot_rows = [
+        {
+            "id": _id(),
+            "sales_operation_snapshot_id": sales_snapshot["id"],
+            "payment_id": primary_payment["id"],
+            "order_line_id": line["id"],
+            "product_id": line["product_id"],
+            "product_name_snapshot": line["product_name"],
+            "family_id_snapshot": line["family_id_snapshot"],
+            "family_name_snapshot": line["family_name_snapshot"],
+            "family_snapshot_source": line["family_snapshot_source"],
+            "quantity": line["quantity"],
+            "gross_cents": line["line_total_cents"],
+            "net_cents": int(line["line_total_cents"]) - allocations[index],
+            "discount_cents": allocations[index] if not courtesy else 0,
+            "courtesy_cents": allocations[index] if courtesy else 0,
+            "tax_cents": None if delivery_snapshot else 0,
+        }
+        for index, line in enumerate(active_lines)
+    ]
+
+    try:
+        session.execute(models.payments.insert(), payment_rows)
+        if _failure_hook:
+            _failure_hook("after_payment_leg_insert")
+        session.execute(models.sales_operation_snapshots.insert().values(**sales_snapshot))
+        if delivery_snapshot is not None:
+            session.execute(
+                models.delivery_sale_snapshots.insert().values(
+                    id=_id(),
+                    payment_id=primary_payment["id"],
+                    order_id=order_id,
+                    snapshot=delivery_snapshot,
+                    created_at=now,
+                )
+            )
+        session.execute(models.sales_operation_line_snapshots.insert(), line_snapshot_rows)
+        if _failure_hook:
+            _failure_hook("after_sales_snapshot")
         session.execute(
-            models.delivery_sale_snapshots.insert().values(
+            models.order_events.insert().values(
                 id=_id(),
-                payment_id=payment["id"],
                 order_id=order_id,
-                snapshot=delivery_snapshot,
+                event_type="PAYMENT_CONFIRMED",
+                payload={
+                    "payment_id": primary_payment["id"],
+                    "settlement_group_id": primary_id,
+                    "method": effective_method,
+                    "amount_cents": total_amount_cents,
+                    "is_mixed": is_mixed,
+                    **leg_breakdown,
+                    **payment_source,
+                    **({"cash_tender": tender} if tender is not None else {}),
+                },
                 created_at=now,
             )
         )
-    session.execute(
-        models.sales_operation_line_snapshots.insert(),
-        [
-            {
-                "id": _id(),
-                "sales_operation_snapshot_id": sales_snapshot["id"],
-                "payment_id": payment["id"],
-                "order_line_id": line["id"],
-                "product_id": line["product_id"],
-                "product_name_snapshot": line["product_name"],
-                "family_id_snapshot": line["family_id_snapshot"],
-                "family_name_snapshot": line["family_name_snapshot"],
-                "family_snapshot_source": line["family_snapshot_source"],
-                "quantity": line["quantity"],
-                "gross_cents": line["line_total_cents"],
-                "net_cents": int(line["line_total_cents"]) - allocations[index],
-                "discount_cents": allocations[index] if not courtesy else 0,
-                "courtesy_cents": allocations[index] if courtesy else 0,
-                "tax_cents": None if delivery_snapshot else 0,
-            }
-            for index, line in enumerate(active_lines)
-        ],
-    )
-    if _failure_hook:
-        try:
-            _failure_hook("after_sales_snapshot")
-        except Exception:
-            if commit:
-                session.rollback()
-            raise
-    session.execute(
-        models.order_events.insert().values(
-            id=_id(),
-            order_id=order_id,
-            event_type="PAYMENT_CONFIRMED",
+        print_jobs = (
+            _create_print_jobs(
+                session,
+                dict(order),
+                primary_payment,
+                now,
+                cash_tender=tender,
+                payments=payment_rows,
+            )
+            if create_print_jobs
+            else []
+        )
+        _audit(
+            session,
+            action="payment.confirmed",
+            entity_type="payment",
+            entity_id=primary_payment["id"],
             payload={
-                "payment_id": payment["id"],
-                "method": method_normalized,
-                "amount_cents": amount_cents,
+                "order_id": order_id,
+                "settlement_group_id": primary_id,
+                "method": effective_method,
+                "amount_cents": total_amount_cents,
+                "is_mixed": is_mixed,
+                **leg_breakdown,
                 **payment_source,
                 **({"cash_tender": tender} if tender is not None else {}),
             },
-            created_at=now,
+            branch_id=order["branch_id"],
+            actor_user_id=actor_id,
         )
-    )
-    print_jobs = (
-        _create_print_jobs(session, dict(order), payment, now, cash_tender=tender)
-        if create_print_jobs
-        else []
-    )
-    _audit(
-        session,
-        action="payment.confirmed",
-        entity_type="payment",
-        entity_id=payment["id"],
-        payload={
-            "order_id": order_id,
-            "method": method_normalized,
-            "amount_cents": amount_cents,
-            **payment_source,
+        response = {
+            **primary_payment,
+            "method": effective_method,
+            "amount_cents": total_amount_cents,
+            "settlement_group_id": primary_id,
+            "is_mixed": is_mixed,
+            "payments": payment_rows,
+            "order_status": order["status"],
             **({"cash_tender": tender} if tender is not None else {}),
-        },
-        branch_id=order["branch_id"],
-        actor_user_id=actor_id,
-    )
-    response = {
-        **payment,
-        "order_status": order["status"],
-        **({"cash_tender": tender} if tender is not None else {}),
-        "print_jobs": [
-            {
-                "id": job["id"],
-                "organization_id": job["organization_id"],
-                "branch_id": job["branch_id"],
-                "order_id": job["order_id"],
-                "job_type": job["job_type"],
-                "target": job["target"],
-                "status": job["status"],
-                "attempts": job["attempts"],
-                "created_at": job["created_at"],
-                "printed_at": job["printed_at"],
-            }
-            for job in print_jobs
-        ],
-    }
-    stable_response = cast(dict[str, Any], _sanitize_for_json(response))
-    if key:
-        session.execute(
-            models.payment_commands.insert().values(
-                id=_id(),
-                organization_id=ORGANIZATION_ID,
-                branch_id=order["branch_id"],
-                actor_user_id=actor_id,
-                order_id=order_id,
-                payment_id=payment["id"],
-                idempotency_key=key,
-                request_hash=request_hash,
-                response_snapshot=stable_response,
-                created_at=now,
+            "print_jobs": [
+                {
+                    "id": job["id"],
+                    "organization_id": job["organization_id"],
+                    "branch_id": job["branch_id"],
+                    "order_id": job["order_id"],
+                    "job_type": job["job_type"],
+                    "target": job["target"],
+                    "status": job["status"],
+                    "attempts": job["attempts"],
+                    "created_at": job["created_at"],
+                    "printed_at": job["printed_at"],
+                }
+                for job in print_jobs
+            ],
+        }
+        stable_response = cast(dict[str, Any], _sanitize_for_json(response))
+        if key:
+            session.execute(
+                models.payment_commands.insert().values(
+                    id=_id(),
+                    organization_id=ORGANIZATION_ID,
+                    branch_id=order["branch_id"],
+                    actor_user_id=actor_id,
+                    order_id=order_id,
+                    payment_id=primary_payment["id"],
+                    idempotency_key=key,
+                    request_hash=request_hash,
+                    response_snapshot=stable_response,
+                    created_at=now,
+                )
             )
-        )
-    if commit:
-        try:
+        if commit:
             session.commit()
-        except IntegrityError as exc:
-            session.rollback()
-            if not key:
-                raise
+    except IntegrityError as exc:
+        if not commit:
+            raise
+        session.rollback()
+        if key:
             concurrent = (
                 session.execute(
                     command_metadata(models.payment_commands).where(
@@ -8087,12 +8368,38 @@ def pay_order(
                 .mappings()
                 .first()
             )
-            if concurrent and concurrent["request_hash"] == request_hash:
-                return payment_result(session, dict(concurrent), actor_id, commit=commit)
+            if concurrent:
+                if concurrent["request_hash"] == request_hash:
+                    return (
+                        payment_result(session, dict(concurrent), actor_id, commit=commit),
+                        "replay",
+                        is_mixed,
+                        len(legs),
+                    )
+                raise BusinessError(
+                    "payment_idempotency_conflict",
+                    "Idempotency-Key was used for a different payment intention",
+                ) from exc
+        confirmed_elsewhere = session.execute(
+            sa.select(models.payments.c.id).where(
+                models.payments.c.order_id == order_id,
+                models.payments.c.status == "CONFIRMED",
+            )
+        ).first()
+        if confirmed_elsewhere:
+            raise BusinessError(
+                "payment_already_confirmed", "Order already has a confirmed payment"
+            ) from exc
+        if key:
             raise BusinessError(
                 "payment_idempotency_conflict",
                 "Idempotency-Key was used for a different payment intention",
             ) from exc
+        raise
+    except Exception:
+        if commit:
+            session.rollback()
+        raise
     if receipt_policy is not None:
         command = (
             session.execute(
@@ -8105,8 +8412,13 @@ def pay_order(
             .mappings()
             .one()
         )
-        return payment_result(session, dict(command), actor_id, commit=commit)
-    return stable_response
+        return (
+            payment_result(session, dict(command), actor_id, commit=commit),
+            "confirmed",
+            is_mixed,
+            len(legs),
+        )
+    return stable_response, "confirmed", is_mixed, len(legs)
 
 
 def settle_driver_cash_orders(
@@ -10585,6 +10897,7 @@ def _create_print_jobs(
     created_at: datetime,
     *,
     cash_tender: dict[str, Any] | None = None,
+    payments: Sequence[Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     lines = [
         dict(row)
@@ -10597,6 +10910,23 @@ def _create_print_jobs(
     ]
     from restaurant_os.delivery_fee import order_charge
 
+    source_payments = (
+        payments
+        if payments is not None
+        else ([payment] if "method" in payment and "amount_cents" in payment else None)
+    )
+    ticket_payments = (
+        [
+            {
+                "id": str(row["id"]),
+                "method": str(row["method"]),
+                "amount_cents": int(row["amount_cents"]),
+            }
+            for row in source_payments
+        ]
+        if source_payments is not None
+        else None
+    )
     common_payload = {
         "folio": order["folio"],
         "total_cents": order["total_cents"],
@@ -10626,6 +10956,7 @@ def _create_print_jobs(
                 **common_payload,
                 "copy": "customer",
                 "delivery_charge": order_charge(session, order["id"]),
+                **({"payments": ticket_payments} if ticket_payments is not None else {}),
             },
             "attempts": 1,
             "last_error": None,

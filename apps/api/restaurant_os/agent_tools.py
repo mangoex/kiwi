@@ -2121,17 +2121,69 @@ def get_agent_payments_by_method(
         orders.c.organization_id == principal.organization_id,
         orders.c.branch_id == authorized_branch,
     )
-    incomplete = session.scalar(
-        sa.select(sa.func.count())
-        .select_from(
-            snapshots.outerjoin(payments, payments.c.id == snapshots.c.payment_id).outerjoin(
-                orders, linked_orders
-            )
-        )
-        .where(*snapshot_scope, sa.or_(payments.c.id.is_(None), orders.c.id.is_(None)))
+    linked_payments = sa.and_(
+        payments.c.order_id == snapshots.c.order_id,
+        payments.c.organization_id == principal.organization_id,
+        payments.c.branch_id == authorized_branch,
+        payments.c.status == "CONFIRMED",
     )
-    if int(incomplete or 0):
+    snapshot_rows = list(
+        session.execute(
+            sa.select(
+                snapshots.c.order_id,
+                snapshots.c.payment_id,
+                snapshots.c.net_cents,
+                orders.c.id.label("linked_order_id"),
+            )
+            .select_from(snapshots.outerjoin(orders, linked_orders))
+            .where(*snapshot_scope)
+        ).mappings()
+    )
+    if any(row["linked_order_id"] is None for row in snapshot_rows):
         _fail(503, "dependency_unavailable", "Confirmed sale is missing its payment or order")
+    if snapshot_rows:
+        snapshot_order_ids = [str(row["order_id"]) for row in snapshot_rows]
+        order_payment_sums = {
+            str(row["order_id"]): (int(row["leg_count"]), int(row["paid_cents"] or 0))
+            for row in session.execute(
+                sa.select(
+                    payments.c.order_id,
+                    sa.func.count().label("leg_count"),
+                    sa.func.sum(payments.c.amount_cents).label("paid_cents"),
+                )
+                .where(
+                    payments.c.organization_id == principal.organization_id,
+                    payments.c.branch_id == authorized_branch,
+                    payments.c.order_id.in_(snapshot_order_ids),
+                    payments.c.status == "CONFIRMED",
+                )
+                .group_by(payments.c.order_id)
+            ).mappings()
+        }
+        primary_confirmed: set[str] = {
+            str(row["id"])
+            for row in session.execute(
+                sa.select(payments.c.id).where(
+                    payments.c.organization_id == principal.organization_id,
+                    payments.c.branch_id == authorized_branch,
+                    payments.c.id.in_([str(row["payment_id"]) for row in snapshot_rows]),
+                    payments.c.status == "CONFIRMED",
+                )
+            ).mappings()
+        }
+        for snap in snapshot_rows:
+            oid = str(snap["order_id"])
+            leg_count, paid_cents = order_payment_sums.get(oid, (0, 0))
+            if (
+                str(snap["payment_id"]) not in primary_confirmed
+                or leg_count < 1
+                or paid_cents != int(snap["net_cents"])
+            ):
+                _fail(
+                    503,
+                    "dependency_unavailable",
+                    "Confirmed sale is missing its payment or order",
+                )
     external_case = sa.case((orders.c.channel.in_(tuple(EXTERNAL_SALES_CHANNELS)), 1), else_=0)
     delivery_case = sa.case((snapshots.c.service_type_snapshot == "delivery", 1), else_=0)
     currency = sa.func.upper(snapshots.c.currency)
@@ -2142,14 +2194,12 @@ def get_agent_payments_by_method(
                 currency.label("currency"),
                 method_name.label("method"),
                 sa.func.count().label("operation_count"),
-                sa.func.sum(snapshots.c.net_cents).label("net_cents"),
+                sa.func.sum(payments.c.amount_cents).label("net_cents"),
                 sa.func.sum(external_case).label("external_operation_count"),
                 sa.func.sum(delivery_case).label("delivery_operation_count"),
             )
             .select_from(
-                snapshots.join(payments, payments.c.id == snapshots.c.payment_id).join(
-                    orders, linked_orders
-                )
+                snapshots.join(orders, linked_orders).join(payments, linked_payments)
             )
             .where(*snapshot_scope)
             .group_by(currency, method_name)

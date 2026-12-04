@@ -7994,3 +7994,115 @@ una sucursal canary; (B) modelo multibot y administración independiente; (C) cu
 mediadas. Cada fase exige contrato, pruebas focales, PostgreSQL cuando haya persistencia/concurrencia,
 cliente MCP real, auditoría Sol independiente y CI aplicable. Despliegue, migración, secretos,
 configuración de issuer/Redis y canary productivo conservan autorización separada.
+
+## 73. MIXED-PAY-001 — Pagos mixtos atómicos con N métodos y regla SAT
+
+Implementa `PRD-FR-305..308` bajo `SDD-ADR-050`. El riesgo es **R3** por afectar dinero,
+pagos, turnos de caja, corte ciego, snapshots de venta, correcciones post-pago, regla SAT
+CFDI 4.0 de `FormaPago`, sincronización offline SQLite/PostgreSQL, concurrencia y migración `0110`.
+
+### 73.1 Modelo de datos y migración `0110_mixed_payments_atomic`
+
+`payments` incorpora de forma aditiva `settlement_group_id` (`String(36)`, nullable para
+compatibilidad de fixtures heredados con `leg_index = 0`) y `leg_index` (`Integer`,
+`nullable=False`, `server_default="0"`), con constraints `ck_payments_leg_index_nonnegative`
+(`leg_index >= 0`) y `ck_payments_mixed_leg_group` (`leg_index = 0 OR settlement_group_id IS NOT NULL`).
+El índice único `uq_payments_confirmed_order` se reemplaza por:
+- `uq_payments_confirmed_order_primary`: único sobre `(order_id)` donde `status = 'CONFIRMED' AND leg_index = 0`.
+- `uq_payments_confirmed_order_leg`: único sobre `(order_id, leg_index)` donde `status = 'CONFIRMED'`.
+- `ix_payments_settlement_group`: índice sobre `(settlement_group_id)`.
+
+La migración `0110_mixed_payments_atomic` realiza preflight en línea para verificar que no
+existan múltiples filas `CONFIRMED` previas para un mismo `order_id`, elimina
+`uq_payments_confirmed_order` antes de `batch_alter_table("payments")` para compatibilidad
+SQLite/PostgreSQL, agrega columnas y constraints, ejecuta backfill `settlement_group_id = id`
+cuando `settlement_group_id IS NULL` y crea los tres índices. El `downgrade` bloquea con
+`RuntimeError` si existe cualquier fila con `leg_index > 0`, `settlement_group_id != id` o
+múltiples pagos confirmados por pedido.
+
+### 73.2 Contratos HTTP, validación y transporte offline (`ORD-OFF001`)
+
+- **`POST /api/v1/orders/{order_id}/payments`**: acepta el contrato heredado de pago único
+  (`{amount_cents, method, register_id, received_cash?}`) o el arreglo atómico
+  `{payments: [{method, amount_cents}, ...], register_id, received_cash?}` con `1..10` tramos,
+  permitiendo repetir métodos (ej. dos tarjetas distintas). Mezclar campos top-level heredados
+  (`method` o `amount_cents`) con `payments` se rechaza con `invalid_payment_split`.
+  Cada tramo exige exactamente las llaves `{method, amount_cents}`, método en
+  `{cash, card, debit_card, credit_card, transfer}` y `amount_cents` entero no booleano positivo
+  `<= MAX_SAFE_CENTS`. La suma exacta de tramos debe igualar `order.total_cents` o falla cerrado
+  con `payment_total_mismatch`. Un único `Idempotency-Key` protege el grupo completo; el
+  `request_hash` canoniza todos los tramos, `register_id` y `received_cents` cuando aplica. En
+  `IntegrityError` concurrente distingue replay idempotente, conflicto de intención
+  (`payment_idempotency_conflict`) y carrera con otra clave (`payment_already_confirmed`).
+- **`POST /api/v1/orders/{order_id}/payment-preview` y `POST /api/v1/orders/quote`**:
+  aceptan `payments[]` opcional para que Python calcule `allocated_cents`, `remaining_cents`,
+  `cash_total_cents`, `is_balanced` y `cash_tender` únicamente contra `cash_total_cents`.
+  Si `cash_total_cents == 0` y se envía `received_cash`, rechaza con `cash_received_invalid`.
+- **`Print` (`TicketPayload` v2 y `print-ticket-payload-v2.schema.json`)**: sólo el trabajo
+  `ticket` incluye opcionalmente `payments: [{id, method, amount_cents}]`; el trabajo
+  `kitchen` permanece estrictamente libre de importes, `payment_id` y `payments`.
+- **Gateway (`edge-gateway`) y `offline_orders.py`**: `/orders/quote`,
+  `/orders/{id}/payment-preview` y `ORD-OFF001` `command_type = "pay"` transportan `payments[]`,
+  `register_id` y `received_cash` sin campos calculados, y mantienen paridad exacta de `_id()`
+  usando `settlement_group_id = primary_payment_id` (sin llamadas extra a `_id()` en pagos simples).
+
+### 73.3 Integridad contable, cortes, correcciones y reportes
+
+- **Snapshots de venta y entrega**: `pay_order` crea exactamente **un** `sales_operation_snapshots`,
+  una serie de `sales_operation_line_snapshots` y, cuando aplica entrega, **un**
+  `delivery_sale_snapshots`, todos ligados al `primary_payment_id` (`leg_index = 0`) con
+  `net_cents = total_amount_cents`. `delivery_fee_report` verifica ausencia de snapshot por
+  pedido (`leg_index = 0`) para no reportar falsos faltantes en tramos secundarios.
+- **Caja y corte ciego**: `calculate_expected_cash`, `_cash_summary_for_shift` y
+  `UserCashCutService.finalize` filtran y suman únicamente las filas `payments` con
+  `method == 'cash'`. `blind_cash_phase2` normaliza `debit_card -> debit`,
+  `credit_card -> credit`, `transfer/bank_transfer/spei -> transfer` y `platform -> platform`.
+  `reconciliation_reports` clasifica cada tramo confirmado por su método y valida integridad
+  de sucursal/turno sin duplicar ventas.
+- **Agent Tools (`get_agent_payments_by_method`)**: une `sales_operation_snapshots` con todas las
+  filas `CONFIRMED` de `payments` por `(organization_id, branch_id, order_id)` verificando
+  previamente que la suma de tramos por orden coincida con `snapshot.net_cents` (fallo cerrado
+  503 `dependency_unavailable` ante inconsistencia), evitando atribuir el total al tramo primario.
+- **Correcciones post-pago (`order_corrections`)**: `apply_order_correction` suma todas las
+  filas `CONFIRMED` de `payments` del pedido (`original_paid_cents`) para calcular
+  `settlement_delta_cents = corrected_total - original_paid_cents` y enlaza `original_payment_id`
+  al tramo primario (`leg_index = 0`). `invoicing.eligibility.payment_snapshot` ya agrega
+  todos los pagos confirmados y valida consistencia contra el tramo primario.
+
+### 73.4 Regla SAT CFDI 4.0 de `FormaPago`
+
+El módulo [`invoicing/sat_payment_form.py`](../apps/api/restaurant_os/invoicing/sat_payment_form.py)
+implementa el mapeo canónico a claves `c_FormaPago`:
+- `cash -> "01"` (Efectivo)
+- `transfer`, `bank_transfer`, `spei` -> `"03"` (Transferencia electrónica de fondos)
+- `credit_card`, `card_credit` -> `"04"` (Tarjeta de crédito)
+- `debit_card`, `card_debit`, `card` -> `"28"` (Tarjeta de débito)
+- `marketplace_uber`, `marketplace_rappi`, `marketplace_didi` -> `"31"` (Intermediario pagos)
+
+Cualquier otro método en pagos confirmados o ajustes falla cerrado con
+`fiscal_payment_method_unknown`. Para uno o múltiples pedidos seleccionados se agrupan los
+importes netos por clave SAT (pagos confirmados más ajustes `CHARGE` menos ajustes `REFUND`
+aplicados a la clave del método del ajuste) y se selecciona la clave con mayor importe neto
+positivo. Ante empate exacto se aplica la prioridad determinista `03 > 04 > 28 > 31 > 01`.
+`create_receipt_for_order` deriva `payment_form` exclusivamente desde pagos confirmados
+(nunca desde `payment_method_intent`), `issue_invoice` la aplica cuando `receptor.payment_form`
+se omite, viene vacío o vale `"auto"`, y `commands.prepare_issue` la resuelve y sella
+en el snapshot cifrado cuando `payment_form == "auto"`.
+
+### 73.5 Observabilidad operativa
+
+Preguntas operativas sobre la señal estructurada `order_payment_confirm_total` (sin PII,
+importes ni idempotency keys):
+1. ¿Cuál es la tasa de éxito, replay idempotente y rechazo por código estable en cobros simples vs mixtos? (`result`, `is_mixed`, `reason_code`)
+2. ¿Aumentan rechazos de validación o conflictos de concurrencia/idempotencia en POS? (`result="rejected"`, `reason_code` allowlist)
+3. ¿Qué distribución de tramos (`leg_count`) confirman los cobros mixtos sin escrituras parciales? (`is_mixed`, `leg_count`)
+4. ¿Existen fallos al derivar `FormaPago` SAT o conciliar métodos? (`fiscal_payment_method_unknown`, `dependency_unavailable`)
+
+### 73.6 Afirmaciones adversariales R3
+
+| Afirmación (Claim) | Evidencia (Evidence) | Intento de refutación (Disproof attempted) | Resultado (Result) | Riesgo residual (Residual risk) |
+|---|---|---|---|---|
+| Cobro mixto N métodos es atómico y crea 1 único snapshot de venta/entrega | `test_mixed_payments.py` (7 passed) y `test_mixed_payments_postgres.py` (2 passed, 0 skipped en PG16) | Inyección de fallo `after_payment_leg_insert` y `after_sales_snapshot`; carrera concurrente PG mismo registro, replay paralelo y colisión cruzada `CAJA-01`/`CAJA-02`; `SAVEPOINT` cuando `commit=False` | Verificado localmente | Ninguno tras gates locales; pendiente ejecución en CI remoto |
+| Efectivo recibido/cambio y caja consideran sólo la suma de tramos `cash` | `test_mixed_payments.py` (`test_mixed_payment_cash_tender_uses_cash_legs_only`, `test_mixed_payment_cash_cuts_blind_reconciliation_and_agent_tools`) y `tests/frontend/test_pos_mixed_payments.mjs` | Pago no efectivo con `received_cash`, múltiples tramos `cash`, >2 decimales (`cash_received_invalid`), suma de caja esperada, corte ciego y apertura condicional de cajón | Verificado localmente | Ninguno adicional tras gates locales |
+| Regla SAT CFDI 4.0 elige mayor importe agrupado y desempate determinista | `test_mixed_payments.py` (`test_sat_forma_pago_rule_single_mixed_tie_break_and_invoicing`) y `test_mixed_payments_postgres.py` | 2 tarjetas de crédito (`200+200`) vs efectivo (`300`), empates exactos (`03 > 04 > 28 > 31 > 01`), ajustes `REFUND` post-pago y sello cifrado `prepare_issue` con `payment_form="auto"` | Verificado localmente | Emisión en vivo Facturapi requiere autorización aparte (`GOV-REL-001`) |
+| Migración `0110` preserva historia legacy y bloquea downgrade con historia mixta | `test_mixed_payments.py` y `test_mixed_payments_postgres.py` sobre SQLite y PostgreSQL 16 | Roundtrip `0110 <-> 0109` en BD limpia y bloqueo con `RuntimeError` tras insertar `leg_index > 0` | Verificado localmente | Ejecución productiva requiere autorización separada (`GOV-REL-001`) |

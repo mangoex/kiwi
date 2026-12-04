@@ -3121,6 +3121,8 @@ def quote_order(
         )
         if not branch_id:
             raise BusinessError("branch_scope_required", "A branch scope is required")
+        if "payments" in payload and not isinstance(payload["payments"], list):
+            raise BusinessError("invalid_payment_split", "payments must be a non-empty list")
         result = quote_local_order(
             session,
             list(payload.get("lines", [])),
@@ -3131,6 +3133,7 @@ def quote_order(
             delivery_selection=payload.get("delivery_selection"),
             order_id=payload.get("order_id"),
             **({"received_cash": payload["received_cash"]} if "received_cash" in payload else {}),
+            **({"payments": payload["payments"]} if "payments" in payload else {}),
         )
         if payload.get("order_id"):
             session.commit()  # The historical read has an audit; the quote creates no sale.
@@ -4016,9 +4019,18 @@ def preview_order_payment_endpoint(
     response.headers["Cache-Control"] = "no-store"
 
     def operation() -> dict[str, Any]:
+        has_split = "payments" in payload
+        if has_split and ("method" in payload or "amount_cents" in payload):
+            raise BusinessError(
+                "invalid_payment_split",
+                "Provide either payments list or single method/amount_cents, not both",
+            )
+        if has_split and not isinstance(payload["payments"], list):
+            raise BusinessError("invalid_payment_split", "payments must be a non-empty list")
         value = preview_order_payment(
             session, order_id, str(payload.get("method", "cash")), actor_id,
             **({"received_cash": payload["received_cash"]} if "received_cash" in payload else {}),
+            **({"payments": payload["payments"]} if has_split else {}),
         )
         session.commit()
         from restaurant_os.order_read_authority import authorize_order_detail
@@ -4060,7 +4072,8 @@ def create_order_payment(
         or str((payload or {}).get("idempotency_key", "")).strip()
         or None
     )
-    amount_cents = payload.get("amount_cents", 0)
+    has_split = "payments" in payload
+    amount_cents = None if has_split else payload.get("amount_cents", 0)
     method = str(payload.get("method", "cash"))
     register_id = str(payload.get("register_id", "")).strip()
 
@@ -4074,6 +4087,13 @@ def create_order_payment(
         )
         if not idempotency_key and not is_test_actor_header:
             raise BusinessError("idempotency_key_required", "Idempotency-Key is required")
+        if has_split and ("method" in payload or "amount_cents" in payload):
+            raise BusinessError(
+                "invalid_payment_split",
+                "Provide either payments list or single method/amount_cents, not both",
+            )
+        if has_split and not isinstance(payload["payments"], list):
+            raise BusinessError("invalid_payment_split", "payments must be a non-empty list")
 
         def execute() -> dict[str, Any]:
             return pay_order(
@@ -4090,6 +4110,7 @@ def create_order_payment(
                     if "received_cash" in payload
                     else {}
                 ),
+                **({"payments": payload["payments"]} if has_split else {}),
             )
 
         if settings.branch_scope_v2_enabled:

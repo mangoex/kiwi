@@ -465,6 +465,30 @@
       ],
       "title": "TicketLine",
       "type": "object"
+    },
+    "TicketPayment": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "method": {
+          "title": "Method",
+          "type": "string"
+        },
+        "amount_cents": {
+          "title": "Amount Cents",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "amount_cents"
+      ],
+      "title": "TicketPayment",
+      "type": "object"
     }
   },
   "additionalProperties": false,
@@ -485,6 +509,21 @@
     "payment_id": {
       "title": "Payment Id",
       "type": "string"
+    },
+    "payments": {
+      "anyOf": [
+        {
+          "items": {
+            "$ref": "#/$defs/TicketPayment"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Payments"
     },
     "cash_tender": {
       "anyOf": [

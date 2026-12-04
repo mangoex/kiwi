@@ -180,16 +180,11 @@ class InvoicingService:
         payment = payment_snapshot(session, organization_id, order_row["branch_id"], order_id)
         config = configuration_for_branch(session, organization_id, str(order_row["branch_id"]))
 
-        # Payment form mapping
-        pm = order_row.get("payment_method_intent") or "cash"
-        payment_form_map = {
-            "cash": "01",
-            "card_debit": "28",
-            "card_credit": "04",
-            "transfer": "03",
-            "marketplace_uber": "31",
-        }
-        sat_payment_form = payment_form_map.get(pm, "01")
+        from restaurant_os.invoicing.sat_payment_form import resolve_sat_payment_form_for_orders
+
+        sat_payment_form = resolve_sat_payment_form_for_orders(
+            session, organization_id, str(order_row["branch_id"]), [order_id]
+        )
 
         from restaurant_os.delivery_fee_fiscal import reject_aggregate_receipt
 
@@ -225,6 +220,7 @@ class InvoicingService:
         return {
             "receipt_id": receipt_id,
             "order_id": order_id,
+            "payment_form": sat_payment_form,
             "self_invoice_url": self_invoice_url,
             "key": res.get("key"),
             "status": "open",
@@ -314,7 +310,15 @@ class InvoicingService:
         zip_code = str(receptor.get("zip", "80000")).strip()
         tax_system = str(receptor.get("tax_system", "616")).strip()
         use = str(receptor.get("use", "S01")).upper().strip()
-        payment_form = str(receptor.get("payment_form", "01")).strip()
+        raw_payment_form = str(receptor.get("payment_form", "")).strip()
+        if not raw_payment_form or raw_payment_form.lower() == "auto":
+            from restaurant_os.invoicing.sat_payment_form import resolve_sat_payment_form_for_orders
+
+            payment_form = resolve_sat_payment_form_for_orders(
+                session, org_id, branch_id, order_ids
+            )
+        else:
+            payment_form = raw_payment_form
         payment_method = str(receptor.get("payment_method", "PUE")).upper().strip()
 
         customer_obj = {

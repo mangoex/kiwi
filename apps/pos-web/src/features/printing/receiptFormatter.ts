@@ -107,6 +107,10 @@ export interface TicketPrintData {
   subtotalCents?: number;
   taxCents?: number;
   totalCents: number;
+  payments?: Array<{
+    method: string;
+    amountCents: number;
+  }>;
   cashTender?: {
     receivedCents: number;
     changeCents: number;
@@ -525,7 +529,35 @@ export function formatTicketText(data: TicketPrintData, width: number = 42): str
 
   out.push('');
 
-  // 7. Cobro y cambio (si aplica)
+  // 7. Desglose de forma(s) de pago (si viene en el pedido)
+  if (data.payments && data.payments.length > 0) {
+    const methodLabel = (rawMethod: string): string => {
+      switch (rawMethod.toLowerCase()) {
+        case 'cash':
+          return 'EFECTIVO';
+        case 'debit_card':
+        case 'card_debit':
+        case 'card':
+          return 'TARJETA DEBITO';
+        case 'credit_card':
+        case 'card_credit':
+          return 'TARJETA CREDITO';
+        case 'transfer':
+        case 'bank_transfer':
+        case 'spei':
+          return 'TRANSFERENCIA';
+        default:
+          return rawMethod.toUpperCase();
+      }
+    };
+    out.push(data.payments.length > 1 ? 'FORMAS DE PAGO:' : 'FORMA DE PAGO:');
+    for (const leg of data.payments) {
+      out.push(twoColumns(methodLabel(leg.method), formatReceiptMoney(leg.amountCents), width));
+    }
+    out.push('');
+  }
+
+  // 8. Cobro y cambio (si aplica)
   if (data.cashTender) {
     const recibidoStr = formatReceiptMoney(data.cashTender.receivedCents);
     const cambioStr = formatReceiptMoney(data.cashTender.changeCents);

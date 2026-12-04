@@ -1401,6 +1401,29 @@ def _execute_canonical_operation(
             )
         )
     if command_type == "pay":
+        if "payments" in payload:
+            _require_payload_fields(
+                payload,
+                {"payments", "register_id", "received_cash"},
+                {"payments", "register_id"},
+            )
+            return _domain_result(
+                operations.pay_order(
+                    session,
+                    command["aggregate_id"],
+                    None,
+                    actor_user_id=command["actor_id"],
+                    register_id=payload.get("register_id"),
+                    idempotency_key=command["idempotency_key"],
+                    payments=payload["payments"],
+                    commit=False,
+                    **(
+                        {"received_cash": payload["received_cash"]}
+                        if "received_cash" in payload
+                        else {}
+                    ),
+                )
+            )
         _require_payload_fields(
             payload, {"amount_cents", "method", "register_id", "received_cash"},
             {"amount_cents", "register_id"}

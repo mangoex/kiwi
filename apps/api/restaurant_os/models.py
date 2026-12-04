@@ -2635,21 +2635,37 @@ payments = sa.Table(
     sa.Column("branch_id", sa.String(36), sa.ForeignKey("branches.id"), nullable=False),
     sa.Column("order_id", sa.String(36), sa.ForeignKey("orders.id"), nullable=False),
     sa.Column("cash_shift_id", sa.String(36), sa.ForeignKey("cash_shifts.id"), nullable=False),
+    sa.Column("settlement_group_id", sa.String(36), nullable=True),
+    sa.Column("leg_index", sa.Integer(), nullable=False, server_default="0"),
     sa.Column("method", sa.String(32), nullable=False),
     sa.Column("status", sa.String(32), nullable=False),
     sa.Column("amount_cents", sa.Integer(), nullable=False),
     sa.Column("currency", sa.String(3), nullable=False, server_default="MXN"),
     sa.Column("confirmed_at", sa.DateTime(timezone=True), nullable=False),
     sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+    sa.CheckConstraint("leg_index >= 0", name="ck_payments_leg_index_nonnegative"),
+    sa.CheckConstraint(
+        "leg_index = 0 OR settlement_group_id IS NOT NULL",
+        name="ck_payments_mixed_leg_group",
+    ),
 )
 
 sa.Index(
-    "uq_payments_confirmed_order",
+    "uq_payments_confirmed_order_primary",
     payments.c.order_id,
+    unique=True,
+    sqlite_where=sa.and_(payments.c.status == "CONFIRMED", payments.c.leg_index == 0),
+    postgresql_where=sa.and_(payments.c.status == "CONFIRMED", payments.c.leg_index == 0),
+)
+sa.Index(
+    "uq_payments_confirmed_order_leg",
+    payments.c.order_id,
+    payments.c.leg_index,
     unique=True,
     sqlite_where=payments.c.status == "CONFIRMED",
     postgresql_where=payments.c.status == "CONFIRMED",
 )
+sa.Index("ix_payments_settlement_group", payments.c.settlement_group_id)
 
 payment_commands = sa.Table(
     "payment_commands",
