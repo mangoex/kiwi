@@ -164,6 +164,7 @@ def test_branch_defaults_update_and_schedule_validation(client: TestClient, test
     created = create_resp.json()
     branch_id = created["id"]
     assert created["operating_hours"] == default_branch_operating_hours()
+    assert created["timezone"] == "America/Mazatlan"
 
     list_resp = client.get("/api/v1/branches", headers=headers)
     assert list_resp.status_code == 200
@@ -172,9 +173,10 @@ def test_branch_defaults_update_and_schedule_validation(client: TestClient, test
     hours_resp = client.get(f"/api/v1/branches/{branch_id}/operating-hours", headers=headers)
     assert hours_resp.status_code == 200
     assert hours_resp.json()["operating_hours"] == default_branch_operating_hours()
+    assert hours_resp.json()["timezone"] == "America/Mazatlan"
 
-    # Validate in branch timezone (America/Chihuahua)
-    tz = ZoneInfo("America/Chihuahua")
+    # Validate in branch timezone (America/Mazatlan)
+    tz = ZoneInfo("America/Mazatlan")
     # Monday 10:00 -> open
     mon_open = datetime(2026, 11, 16, 10, 0, tzinfo=tz)
     assert validate_branch_open_at(test_db, branch_id, mon_open)["open"] is True
@@ -191,7 +193,7 @@ def test_branch_defaults_update_and_schedule_validation(client: TestClient, test
         validate_branch_open_at(test_db, branch_id, sun_noon)
     assert exc_sun.value.code == "branch_closed_at_scheduled_time"
 
-    # Past time check
+    # Past time check (mon_open is 17:00 UTC, so now_utc=17:00 UTC fails 30m lead check)
     with pytest.raises(BusinessError) as exc_past:
         validate_branch_open_at(
             test_db,
@@ -201,6 +203,27 @@ def test_branch_defaults_update_and_schedule_validation(client: TestClient, test
             min_lead_minutes=30,
         )
     assert exc_past.value.code == "scheduled_time_in_past"
+
+    # Reject invalid timezone on update
+    bad_tz_resp = client.put(
+        f"/api/v1/branches/{branch_id}",
+        headers=headers,
+        json={"timezone": "Invalid/Zone"},
+    )
+    assert bad_tz_resp.status_code == 409
+    assert bad_tz_resp.json()["detail"]["code"] == "invalid_branch_timezone"
+
+    # Valid timezone update & audit
+    ok_tz_resp = client.put(
+        f"/api/v1/branches/{branch_id}",
+        headers=headers,
+        json={"timezone": "America/Mexico_City"},
+    )
+    assert ok_tz_resp.status_code == 200, ok_tz_resp.text
+    assert ok_tz_resp.json()["timezone"] == "America/Mexico_City"
+    hours_after_tz = client.get(f"/api/v1/branches/{branch_id}/operating-hours", headers=headers)
+    assert hours_after_tz.status_code == 200
+    assert hours_after_tz.json()["timezone"] == "America/Mexico_City"
 
     # Reject invalid update (open_time >= close_time)
     bad_hours = default_branch_operating_hours()
@@ -232,10 +255,14 @@ def test_branch_defaults_update_and_schedule_validation(client: TestClient, test
 
 
 def test_migration_0106_upgrade_and_downgrade(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    api_dir = Path(__file__).resolve().parents[1]
     db_path = tmp_path / "mig_0106.db"
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_path}")
     get_settings.cache_clear()
-    cfg = Config("alembic.ini")
+    cfg = Config(str(api_dir / "alembic.ini"))
+    cfg.set_main_option("script_location", str(api_dir / "alembic"))
     cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
     command.upgrade(cfg, "0105_mcp_oauth_bindings")
 
@@ -294,3 +321,218 @@ def test_migration_0106_upgrade_and_downgrade(tmp_path, monkeypatch):
     command.downgrade(cfg, "0105_mcp_oauth_bindings")
     inspector = sa.inspect(engine)
     assert "branch_operating_hours" not in inspector.get_table_names()
+
+
+def test_migration_0111_upgrade_and_downgrade(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    api_dir = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "mig_0111.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_path}")
+    get_settings.cache_clear()
+    cfg = Config(str(api_dir / "alembic.ini"))
+    cfg.set_main_option("script_location", str(api_dir / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+    command.upgrade(cfg, "0110_mixed_payments_atomic")
+
+    engine = create_engine(f"sqlite:///{db_path}")
+    now = datetime.now(timezone.utc)
+    primavera_id = "6bf77697-8270-4cbc-b5a5-b389ba26e3af"
+    default_rows = [
+        (0, 1, "07:00", "18:00"),
+        (1, 1, "07:00", "18:00"),
+        (2, 1, "07:00", "18:00"),
+        (3, 1, "07:00", "18:00"),
+        (4, 1, "07:00", "18:00"),
+        (5, 1, "07:30", "16:00"),
+        (6, 0, None, None),
+    ]
+    custom_rows = [
+        (0, 1, "09:00", "17:00"),
+        (1, 1, "09:00", "17:00"),
+        (2, 1, "09:00", "17:00"),
+        (3, 1, "09:00", "17:00"),
+        (4, 1, "09:00", "17:00"),
+        (5, 1, "09:00", "17:00"),
+        (6, 0, None, None),
+    ]
+
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text(
+                "INSERT INTO organizations (id, name, status, created_at, updated_at) "
+                "VALUES ('org-1', 'Kiwi', 'active', :now, :now)"
+            ),
+            {"now": now},
+        )
+        conn.execute(
+            sa.text(
+                "INSERT INTO legal_entities "
+                "(id, organization_id, name, status, created_at, updated_at) "
+                "VALUES ('le-1', 'org-1', 'Kiwi SA', 'active', :now, :now)"
+            ),
+            {"now": now},
+        )
+        conn.execute(
+            sa.text(
+                "INSERT INTO business_units "
+                "(id, organization_id, legal_entity_id, name, code, unit_type, status, "
+                "created_at, updated_at) "
+                "VALUES ('bu-1', 'org-1', 'le-1', 'Ops', 'OPS', 'restaurant', 'active', "
+                ":now, :now)"
+            ),
+            {"now": now},
+        )
+        branches_seed = [
+            ("br-centro", "Centro", "SUC01", "America/Chihuahua", "Culiacán", "Sinaloa"),
+            (primavera_id, "La Primavera", "SUC06", "America/Chihuahua", "Culiacán", "Sinaloa"),
+            (
+                "br-primavera-custom",
+                "La Primavera",
+                "SUC99",
+                "America/Mazatlan",
+                "Culiacán",
+                "Sinaloa",
+            ),
+            ("br-chihuahua", "Chihuahua", "SUC98", "America/Chihuahua", "Chihuahua", "Chihuahua"),
+        ]
+        for bid, bname, bcode, btz, bcity, bstate in branches_seed:
+            conn.execute(
+                sa.text(
+                    "INSERT INTO branches "
+                    "(id, organization_id, legal_entity_id, business_unit_id, name, code, "
+                    "timezone, status, pos_catalog_visuals_enabled, city, state, "
+                    "created_at, updated_at) "
+                    "VALUES (:id, 'org-1', 'le-1', 'bu-1', :name, :code, :tz, 'active', 1, "
+                    ":city, :state, :now, :now)"
+                ),
+                {
+                    "id": bid,
+                    "name": bname,
+                    "code": bcode,
+                    "tz": btz,
+                    "city": bcity,
+                    "state": bstate,
+                    "now": now,
+                },
+            )
+            sched = custom_rows if bid == "br-primavera-custom" else default_rows
+            for day_of_week, is_open, open_t, close_t in sched:
+                conn.execute(
+                    sa.text(
+                        "INSERT INTO branch_operating_hours "
+                        "(branch_id, day_of_week, organization_id, is_open, open_time, "
+                        "close_time, updated_at) "
+                        "VALUES (:bid, :day, 'org-1', :is_open, :open_t, :close_t, :now)"
+                    ),
+                    {
+                        "bid": bid,
+                        "day": day_of_week,
+                        "is_open": is_open,
+                        "open_t": open_t,
+                        "close_t": close_t,
+                        "now": now,
+                    },
+                )
+
+    command.upgrade(cfg, "0111_branch_tz_and_primavera_hours")
+    with engine.connect() as conn:
+        tz_map = dict(
+            conn.execute(sa.text("SELECT id, timezone FROM branches")).fetchall()
+        )
+        assert tz_map["br-centro"] == "America/Mazatlan"
+        assert tz_map[primavera_id] == "America/Mazatlan"
+        assert tz_map["br-primavera-custom"] == "America/Mazatlan"
+        assert tz_map["br-chihuahua"] == "America/Chihuahua"
+
+        prim_hours = conn.execute(
+            sa.text(
+                "SELECT day_of_week, is_open, open_time, close_time "
+                "FROM branch_operating_hours WHERE branch_id = :bid ORDER BY day_of_week"
+            ),
+            {"bid": primavera_id},
+        ).fetchall()
+        assert prim_hours == [(d, 1, "08:00", "16:00") for d in range(7)]
+
+        custom_after = conn.execute(
+            sa.text(
+                "SELECT day_of_week, is_open, open_time, close_time "
+                "FROM branch_operating_hours WHERE branch_id = 'br-primavera-custom' "
+                "ORDER BY day_of_week"
+            )
+        ).fetchall()
+        assert custom_after == custom_rows
+
+    command.downgrade(cfg, "0110_mixed_payments_atomic")
+    with engine.connect() as conn:
+        tz_map = dict(
+            conn.execute(sa.text("SELECT id, timezone FROM branches")).fetchall()
+        )
+        assert tz_map["br-centro"] == "America/Chihuahua"
+        assert tz_map[primavera_id] == "America/Chihuahua"
+        assert tz_map["br-primavera-custom"] == "America/Mazatlan"
+        assert tz_map["br-chihuahua"] == "America/Chihuahua"
+
+        prim_reverted = conn.execute(
+            sa.text(
+                "SELECT day_of_week, is_open, open_time, close_time "
+                "FROM branch_operating_hours WHERE branch_id = :bid ORDER BY day_of_week"
+            ),
+            {"bid": primavera_id},
+        ).fetchall()
+        assert prim_reverted == default_rows
+
+        custom_reverted = conn.execute(
+            sa.text(
+                "SELECT day_of_week, is_open, open_time, close_time "
+                "FROM branch_operating_hours WHERE branch_id = 'br-primavera-custom' "
+                "ORDER BY day_of_week"
+            )
+        ).fetchall()
+        assert custom_reverted == custom_rows
+
+    # Re-upgrade, simulate post-migration admin edit on br-primavera, then downgrade:
+    # post-migration admin edit must be preserved!
+    command.upgrade(cfg, "0111_branch_tz_and_primavera_hours")
+    admin_edited_rows = [
+        (0, 1, "09:00", "15:00"),
+        (1, 1, "09:00", "15:00"),
+        (2, 1, "09:00", "15:00"),
+        (3, 1, "09:00", "15:00"),
+        (4, 1, "09:00", "15:00"),
+        (5, 1, "09:00", "15:00"),
+        (6, 0, None, None),
+    ]
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text("DELETE FROM branch_operating_hours WHERE branch_id = :bid"),
+            {"bid": primavera_id},
+        )
+        for day_of_week, is_open, open_t, close_t in admin_edited_rows:
+            conn.execute(
+                sa.text(
+                    "INSERT INTO branch_operating_hours "
+                    "(branch_id, day_of_week, organization_id, is_open, open_time, "
+                    "close_time, updated_at) "
+                    "VALUES (:bid, :day, 'org-1', :is_open, :open_t, :close_t, :now)"
+                ),
+                {
+                    "bid": primavera_id,
+                    "day": day_of_week,
+                    "is_open": is_open,
+                    "open_t": open_t,
+                    "close_t": close_t,
+                    "now": now,
+                },
+            )
+
+    command.downgrade(cfg, "0110_mixed_payments_atomic")
+    with engine.connect() as conn:
+        prim_preserved = conn.execute(
+            sa.text(
+                "SELECT day_of_week, is_open, open_time, close_time "
+                "FROM branch_operating_hours WHERE branch_id = :bid ORDER BY day_of_week"
+            ),
+            {"bid": primavera_id},
+        ).fetchall()
+        assert prim_preserved == admin_edited_rows

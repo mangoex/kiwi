@@ -89,10 +89,11 @@ Then recibe rechazo o rollback completo sin efectos parciales.
 Casos:
 
 - la migración `0106_branch_operating_hours` crea `branch_operating_hours` con llave `(branch_id, day_of_week)`, siembra los horarios por defecto en sucursales existentes y es reversible;
-- `create_branch` sin `operating_hours` persiste lunes-viernes `07:00-18:00`, sábado `07:30-16:00` y domingo cerrado;
-- `update_branch` con `operating_hours` actualiza los 7 días en la misma transacción, audita el cambio y rechaza rangos inválidos (`open_time >= close_time`, días faltantes o duplicados);
+- `create_branch` asigna `timezone = "America/Mazatlan"` por defecto, valida zonas IANA explícitas, y sin `operating_hours` persiste lunes-viernes `07:00-18:00`, sábado `07:30-16:00` y domingo cerrado;
+- `update_branch` valida y audita `timezone` (rechazando valores inválidos con `invalid_branch_timezone`), y con `operating_hours` actualiza los 7 días en la misma transacción, audita el cambio y rechaza rangos inválidos (`open_time >= close_time`, días faltantes o duplicados);
 - `GET /branches` y `GET /branches/{branch_id}/operating-hours` devuelven los 7 días ordenados;
-- `validate_branch_open_at` evalúa la fecha/hora en el `timezone` de la sucursal y rechaza fechas en día cerrado o fuera de rango.
+- `validate_branch_open_at` evalúa la fecha/hora en el `timezone` de la sucursal y rechaza fechas en día cerrado o fuera de rango;
+- la migración reversible `0111_branch_tz_and_primavera_hours` actualiza sucursales de Sinaloa/Culiacán de `America/Chihuahua` a `America/Mazatlan`, ajusta el default de `branches.timezone` en PostgreSQL a `America/Mazatlan` y persiste el horario `08:00-16:00` lunes-domingo en `branch_operating_hours` para La Primavera únicamente cuando permanece sin cambios/default (preservando horarios personalizados en Admin y ediciones posteriores en downgrade).
 
 ## TDD-TC-410 La sucursal valida apertura y cierre en su zona horaria
 

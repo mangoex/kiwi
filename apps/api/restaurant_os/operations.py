@@ -1021,9 +1021,17 @@ def create_branch(
     phone: str | None = None,
     google_review_url: str | None = None,
     operating_hours: list[dict[str, Any]] | None = None,
+    branch_timezone: str | None = None,
 ) -> dict[str, Any]:
     actor_id = _actor_user_id(actor_user_id)
     require_permission(session, actor_id, "catalog.manage")
+    from .branch_schedule import (
+        DEFAULT_BRANCH_TIMEZONE,
+        default_branch_operating_hours,
+        normalize_operating_hours,
+        upsert_branch_operating_hours,
+        validate_branch_timezone,
+    )
     from .catalog_classification_rollout import _lock as lock_classification_organization
 
     lock_classification_organization(session)
@@ -1033,6 +1041,12 @@ def create_branch(
         raise BusinessError("invalid_branch_name", "Branch name is required")
     if not normalized_code:
         raise BusinessError("invalid_branch_code", "Branch code is required")
+
+    resolved_timezone = (
+        validate_branch_timezone(branch_timezone)
+        if branch_timezone is not None and str(branch_timezone).strip() != ""
+        else DEFAULT_BRANCH_TIMEZONE
+    )
 
     existing = (
         session.execute(
@@ -1071,7 +1085,7 @@ def create_branch(
         "business_unit_id": business_unit["id"],
         "name": normalized_name,
         "code": normalized_code,
-        "timezone": "America/Chihuahua",
+        "timezone": resolved_timezone,
         "status": "active",
         "street": str(street).strip() if street else None,
         "exterior_number": str(exterior_number).strip() if exterior_number else None,
@@ -1109,12 +1123,6 @@ def create_branch(
             created_at=now,
         )
     )
-    from .branch_schedule import (
-        default_branch_operating_hours,
-        normalize_operating_hours,
-        upsert_branch_operating_hours,
-    )
-
     hours_to_save = (
         normalize_operating_hours(operating_hours)
         if operating_hours is not None
@@ -1135,6 +1143,7 @@ def create_branch(
         payload={
             "name": normalized_name,
             "code": normalized_code,
+            "timezone": resolved_timezone,
             "business_unit_id": business_unit["id"],
             "warehouse_id": warehouse["id"],
             "cross_streets": branch["cross_streets"],
@@ -14221,6 +14230,10 @@ def update_branch(
         if "longitude" in extra_payload and "longitude" not in update_data:
             v_lng = extra_payload["longitude"]
             update_data["longitude"] = float(v_lng) if v_lng != "" and v_lng is not None else None
+        if "timezone" in extra_payload and extra_payload["timezone"] is not None:
+            from .branch_schedule import validate_branch_timezone
+
+            update_data["timezone"] = validate_branch_timezone(extra_payload["timezone"])
 
     saved_hours: list[dict[str, Any]] | None = None
     if extra_payload and "operating_hours" in extra_payload and extra_payload["operating_hours"] is not None:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
@@ -14,6 +14,8 @@ from restaurant_os import models
 from restaurant_os.operations import BusinessError
 
 _TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+DEFAULT_BRANCH_TIMEZONE = "America/Mazatlan"
 
 DAY_NAMES_ES = (
     "Lunes",
@@ -38,6 +40,28 @@ DEFAULT_BRANCH_OPERATING_HOURS: tuple[dict[str, Any], ...] = (
 
 def default_branch_operating_hours() -> list[dict[str, Any]]:
     return [dict(item) for item in DEFAULT_BRANCH_OPERATING_HOURS]
+
+
+def validate_branch_timezone(raw_timezone: Any) -> str:
+    if not isinstance(raw_timezone, str):
+        raise BusinessError(
+            "invalid_branch_timezone",
+            "timezone must be a valid IANA timezone string",
+        )
+    tz_name = raw_timezone.strip()
+    if not tz_name or len(tz_name) > 64 or tz_name.startswith("/") or ".." in tz_name:
+        raise BusinessError(
+            "invalid_branch_timezone",
+            f"Invalid branch timezone: {raw_timezone!r}",
+        )
+    try:
+        ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, ValueError, KeyError):
+        raise BusinessError(
+            "invalid_branch_timezone",
+            f"Unknown IANA timezone: {tz_name}",
+        ) from None
+    return tz_name
 
 
 def _validate_hhmm(value: Any, *, field: str, day_of_week: int) -> str:
@@ -218,7 +242,7 @@ def is_branch_open_at(
                 "timezone": branch["timezone"],
             }
 
-    tz_name = str(branch["timezone"] or "America/Chihuahua")
+    tz_name = str(branch["timezone"] or DEFAULT_BRANCH_TIMEZONE)
     local_dt = target_utc.astimezone(ZoneInfo(tz_name))
     day_of_week = local_dt.weekday()
     local_hhmm = local_dt.strftime("%H:%M")

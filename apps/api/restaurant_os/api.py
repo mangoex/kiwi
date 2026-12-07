@@ -1012,6 +1012,7 @@ def post_branch(
             phone=payload.get("phone"),
             google_review_url=payload.get("google_review_url"),
             operating_hours=payload.get("operating_hours"),
+            branch_timezone=payload.get("timezone"),
         )
     )
 
@@ -4677,7 +4678,10 @@ def get_branch_operating_hours_endpoint(
     authorization: AuthorizationDep = None,
 ) -> dict[str, Any]:
     def operation() -> dict[str, Any]:
-        from restaurant_os.branch_schedule import get_branch_operating_hours
+        from restaurant_os.branch_schedule import (
+            DEFAULT_BRANCH_TIMEZONE,
+            get_branch_operating_hours,
+        )
 
         actor_id = _required_actor_from_request(actor_user_id, authorization)
         authorize_branch_scope(session, actor_id, "orders.create", branch_id)
@@ -4700,7 +4704,7 @@ def get_branch_operating_hours_endpoint(
         return {
             "branch_id": str(branch["id"]),
             "branch_name": str(branch["name"]),
-            "timezone": str(branch["timezone"] or "America/Chihuahua"),
+            "timezone": str(branch["timezone"] or DEFAULT_BRANCH_TIMEZONE),
             "operating_hours": get_branch_operating_hours(session, branch_id),
         }
 

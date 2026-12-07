@@ -42,9 +42,9 @@ Feature: Integración omnicanal con Asistto para atención de clientes y pedidos
     And el bot no interfiere con la conversación humana mientras el estado permanezca pausado
 
   @BDD-SC-825
-  Scenario: Validación de horarios por sucursal, aviso de sucursal cerrada y toma de pedido pendiente
-    Given sucursales activas con horarios de atención configurados y la sucursal La Primavera con horario temporal en prompt de lunes a domingo de 08:00 a 16:00
+  Scenario: Validación de horarios por sucursal, zona horaria local, aviso de sucursal cerrada y precedencia del fallback
+    Given sucursales activas cuyos horarios provienen exclusivamente de branch_operating_hours (incluyendo La Primavera SUC06) evaluados en la zona horaria IANA de cada sucursal (America/Mazatlan UTC-7 por defecto para Culiacán/Sinaloa)
     When un cliente consulta horarios o escribe fuera del horario de atención de una sucursal
-    Then el contexto del agente incluye la hora local actual, el estado ABIERTA o CERRADA de cada sucursal, su próxima apertura y sus horarios exactos
+    Then el contexto del agente incluye la hora local actual, el estado ABIERTA o CERRADA de cada sucursal, su próxima apertura y sus horarios exactos sin overrides fijos en prompt
     And el prompt instruye informar al cliente que la sucursal está cerrada, compartir sus horarios y levantar el pedido como pendiente para considerarlo en cuanto abran
-    And si responde el fallback conversacional ante consultas de horario, devuelve los horarios y el estado real sin inventar datos
+    And si responde el fallback conversacional ante consultas de horario, las consultas de horario tienen precedencia sobre saludos, sucursales y menú (incluyendo mensajes combinados como "Hola, ¿cuáles son sus horarios?" y formas verbales en singular como "abre" o "cierra"), devolviendo los horarios y el estado real sin inventar datos

@@ -24,22 +24,20 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
 from .. import models
-from ..branch_schedule import DAY_NAMES_ES, get_operating_hours_by_branch
+from ..branch_schedule import (
+    DAY_NAMES_ES,
+    DEFAULT_BRANCH_TIMEZONE,
+    get_operating_hours_by_branch,
+)
 from .base import IOrderChannelAdapter, NormalizedOrder, NormalizedOrderItem
 
 logger = logging.getLogger(__name__)
 
-_LA_PRIMAVERA_BRANCH_ID = "6bf77697-8270-4cbc-b5a5-b389ba26e3af"
-_LA_PRIMAVERA_PROMPT_HOURS: list[dict[str, Any]] = [
-    {"day_of_week": day, "is_open": True, "open_time": "08:00", "close_time": "16:00"}
-    for day in range(7)
-]
-
-
-def _is_la_primavera_branch(branch: Mapping[str, Any]) -> bool:
-    branch_id = str(branch.get("id") or "").strip()
-    branch_name = str(branch.get("name") or "").strip().lower()
-    return branch_id == _LA_PRIMAVERA_BRANCH_ID or "la primavera" in branch_name
+_SCHEDULE_INQUIRY_RE = re.compile(
+    r"\b(?:horarios?|abrir|abren?|abres|abierto[sa]?|cerrar|cierran?|cierras|"
+    r"cerrado[sa]?|apertura|cierre|a\s+qu[eé]\s+hora)\b",
+    re.IGNORECASE,
+)
 
 
 def _format_day_entry(entry: Mapping[str, Any]) -> str:
@@ -78,9 +76,9 @@ def _evaluate_branch_schedule_status(
 ) -> dict[str, Any]:
     ref_utc = now_utc if now_utc.tzinfo else now_utc.replace(tzinfo=timezone.utc)
     try:
-        tz = ZoneInfo(tz_name or "America/Mazatlan")
+        tz = ZoneInfo(tz_name or DEFAULT_BRANCH_TIMEZONE)
     except Exception:
-        tz = ZoneInfo("America/Mazatlan")
+        tz = ZoneInfo(DEFAULT_BRANCH_TIMEZONE)
     local_dt = ref_utc.astimezone(tz)
     day_of_week = local_dt.weekday()
     local_hhmm = local_dt.strftime("%H:%M")
@@ -363,14 +361,10 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                     ]
                     addr_txt = f" — Dirección: {', '.join(addr_parts)}" if addr_parts else ""
                     phone_txt = f" — Tel: {b['phone']}" if b.get("phone") else ""
-                    branch_hours = (
-                        _LA_PRIMAVERA_PROMPT_HOURS
-                        if _is_la_primavera_branch(dict(b))
-                        else hours_by_branch.get(bid, [])
-                    )
+                    branch_hours = hours_by_branch.get(bid, [])
                     sched_status = _evaluate_branch_schedule_status(
                         branch_hours,
-                        str(b.get("timezone") or "America/Mazatlan"),
+                        str(b.get("timezone") or DEFAULT_BRANCH_TIMEZONE),
                         ref_now_utc,
                     )
                     if sched_status["is_open_now"]:
@@ -933,6 +927,22 @@ class WhatsAppAdapter(IOrderChannelAdapter):
         has_known_name = bool(customer_name and customer_name != "Estimado cliente")
         greeting_name = f" {customer_name}" if has_known_name else ""
 
+        if _SCHEDULE_INQUIRY_RE.search(text_lower):
+            branch_info = (
+                f"\n\n📍 *Sucursales y horarios:*\n{effective_branches}"
+                if effective_branches
+                else ""
+            )
+            closed_note = (
+                "\n\nSi tu sucursal está cerrada en este momento, con gusto puedo levantar "
+                "tu pedido de una vez para que lo consideren en cuanto abran."
+                if "CERRADA" in effective_branches
+                else ""
+            )
+            return (
+                f"⏰ *Horarios de Atención Kiwi:*{branch_info}{closed_note}\n\n"
+                "¿Deseas conocer el menú o levantar tu pedido?"
+            )
         if any(
             w in text_lower
             for w in (
@@ -1005,34 +1015,6 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                 "¡Hola! 🥗 Bienvenido a *Kiwi - Comida Saludable* 🥝\n\n"
                 "¿Con quién tengo el gusto hoy? Puedo mostrarte nuestro menú con precios, "
                 "sucursales disponibles o tomar tu pedido para recoger o a domicilio."
-            )
-        if any(
-            w in text_lower
-            for w in (
-                "horario",
-                "horarios",
-                "abren",
-                "cierran",
-                "abierto",
-                "abierta",
-                "cerrado",
-                "cerrada",
-            )
-        ):
-            branch_info = (
-                f"\n\n📍 *Sucursales y horarios:*\n{effective_branches}"
-                if effective_branches
-                else ""
-            )
-            closed_note = (
-                "\n\nSi tu sucursal está cerrada en este momento, con gusto puedo levantar "
-                "tu pedido de una vez para que lo consideren en cuanto abran."
-                if "CERRADA" in effective_branches
-                else ""
-            )
-            return (
-                f"⏰ *Horarios de Atención Kiwi:*{branch_info}{closed_note}\n\n"
-                "¿Deseas conocer el menú o levantar tu pedido?"
             )
 
         menu_snippet = f"\n\n📋 *Menú disponible:*\n{effective_menu}" if effective_menu else ""

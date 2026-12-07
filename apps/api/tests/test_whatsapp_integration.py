@@ -1064,16 +1064,14 @@ def test_whatsapp_ai_context_includes_variations_and_asks_for_them(test_db):
 def test_tc496_whatsapp_branch_schedules_closed_notice_and_la_primavera(test_db):
     from types import SimpleNamespace
 
+    from restaurant_os.branch_schedule import upsert_branch_operating_hours
+
     now = datetime.now(timezone.utc)
     legal_id = test_db.execute(models.legal_entities.select()).scalar_one()
     bu_id = test_db.execute(models.business_units.select()).scalar_one()
     primavera_id = "6bf77697-8270-4cbc-b5a5-b389ba26e3af"
 
-    test_db.execute(
-        models.branches.update()
-        .where(models.branches.c.id == BRANCH_ID)
-        .values(timezone="America/Mazatlan")
-    )
+    # Keep BRANCH_ID with table default timezone (must default to America/Mazatlan UTC-7)
     test_db.execute(
         models.branches.insert().values(
             id=primavera_id,
@@ -1082,48 +1080,52 @@ def test_tc496_whatsapp_branch_schedules_closed_notice_and_la_primavera(test_db)
             business_unit_id=bu_id,
             name="La Primavera",
             code="SUC06",
-            timezone="America/Mazatlan",
             status="active",
             created_at=now,
             updated_at=now,
         )
     )
+    primavera_hours = [
+        {"day_of_week": day, "is_open": True, "open_time": "08:00", "close_time": "16:00"}
+        for day in range(7)
+    ]
+    upsert_branch_operating_hours(
+        test_db,
+        organization_id=ORGANIZATION_ID,
+        branch_id=primavera_id,
+        hours=primavera_hours,
+        now=now,
+    )
     test_db.commit()
 
     adapter = WhatsAppAdapter()
-
-    # Sunday 2026-11-29 10:00 America/Mazatlan (UTC-7) -> 17:00 UTC
-    # Sucursal Principal (default) is closed on Sunday; La Primavera is open 08:00-16:00
-    sunday_morning_utc = datetime(2026, 11, 29, 17, 0, tzinfo=timezone.utc)
-    ctx_sun = adapter.build_runtime_context(
-        test_db,
-        ORGANIZATION_ID,
-        "6671234567",
-        now_utc=sunday_morning_utc,
-    )
-    branches_sun = ctx_sun["branches"]
-    assert "La Primavera" in branches_sun
-    assert "08:00" in branches_sun and "16:00" in branches_sun
-    assert "ABIERTA" in branches_sun
-    assert "CERRADA" in branches_sun
-
-    # Fallback reply for schedule inquiry returns real branch statuses & schedules
     dummy_settings = SimpleNamespace(
         openrouter_api_key=None,
         openrouter_base_url="https://openrouter.ai/api/v1",
         openrouter_model="google/gemini-3.1-flash-lite",
     )
-    reply = adapter.generate_ai_reply(
-        incoming_text="¿Cuáles son sus horarios?",
-        system_prompt="",
-        customer_name=ctx_sun["customer_name"],
-        menu_items=ctx_sun["menu_items"],
-        settings=dummy_settings,
-        context=ctx_sun,
+
+    # Boundary check UTC-7 (America/Mazatlan) vs UTC-6 (America/Chihuahua):
+    # 2026-12-03 00:30 UTC is Wednesday 17:30 in America/Mazatlan (18:30 in America/Chihuahua).
+    # Sucursal Principal (07:00-18:00) must be ABIERTA at 17:30, La Primavera (08:00-16:00) CERRADA.
+    wed_1730_mazatlan_utc = datetime(2026, 12, 3, 0, 30, tzinfo=timezone.utc)
+    ctx_boundary = adapter.build_runtime_context(
+        test_db,
+        ORGANIZATION_ID,
+        "6671234567",
+        now_utc=wed_1730_mazatlan_utc,
     )
-    assert "La Primavera" in reply
-    assert "08:00" in reply and "16:00" in reply
-    assert "CERRADA" in reply or "Cerrado" in reply
+    branches_boundary = ctx_boundary["branches"]
+    principal_boundary_line = next(
+        line for line in branches_boundary.splitlines() if "Sucursal Principal (SUC01)" in line
+    )
+    primavera_boundary_line = next(
+        line for line in branches_boundary.splitlines() if "La Primavera (SUC06)" in line
+    )
+    assert "Estado: ABIERTA ahora (Miércoles 17:30)" in principal_boundary_line
+    assert (
+        "Estado: CERRADA en este momento (Miércoles 17:30, abre mañana a las 08:00)"
+    ) in primavera_boundary_line
 
     # Wednesday 2026-12-02 20:00 America/Mazatlan (UTC-7) -> 2026-12-03 03:00 UTC
     # Both branches are closed
@@ -1143,6 +1145,84 @@ def test_tc496_whatsapp_branch_schedules_closed_notice_and_la_primavera(test_db)
     assert "CERRADA" in rendered_wed
     assert "en cuanto abran" in rendered_wed.lower()
     assert "08:00" in rendered_wed and "16:00" in rendered_wed
+
+    # Fallback precedence & singular verb checks (while one branch is CERRADA and one ABIERTA)
+    sunday_morning_utc = datetime(2026, 11, 29, 17, 0, tzinfo=timezone.utc)
+    ctx_sun_default = adapter.build_runtime_context(
+        test_db,
+        ORGANIZATION_ID,
+        "6671234567",
+        now_utc=sunday_morning_utc,
+    )
+    for query in (
+        "Hola, ¿cuáles son sus horarios?",
+        "Buenas tardes, ¿a qué hora cierra la sucursal Centro?",
+        "¿A qué hora abre hoy?",
+    ):
+        reply = adapter.generate_ai_reply(
+            incoming_text=query,
+            system_prompt="",
+            customer_name=ctx_sun_default["customer_name"],
+            menu_items=ctx_sun_default["menu_items"],
+            settings=dummy_settings,
+            context=ctx_sun_default,
+        )
+        assert "⏰ *Horarios de Atención Kiwi:*" in reply
+        assert "Sucursal Principal" in reply
+        assert "La Primavera" in reply
+        assert "08:00 - 16:00" in reply
+        assert "en cuanto abran" in reply
+
+    pure_greeting = adapter.generate_ai_reply(
+        incoming_text="Hola, buenas tardes",
+        system_prompt="",
+        customer_name=ctx_sun_default["customer_name"],
+        menu_items=ctx_sun_default["menu_items"],
+        settings=dummy_settings,
+        context=ctx_sun_default,
+    )
+    assert "⏰ *Horarios de Atención Kiwi:*" not in pure_greeting
+    assert "Kiwi - Comida Saludable" in pure_greeting
+
+    pure_menu = adapter.generate_ai_reply(
+        incoming_text="Hola, qué opciones tienen?",
+        system_prompt="",
+        customer_name=ctx_sun_default["customer_name"],
+        menu_items=ctx_sun_default["menu_items"],
+        settings=dummy_settings,
+        context=ctx_sun_default,
+    )
+    assert "⏰ *Horarios de Atención Kiwi:*" not in pure_menu
+    assert "Menú Saludable de Kiwi" in pure_menu
+
+    # Single source of truth check: updating La Primavera in DB updates WhatsApp context
+    updated_primavera_hours = [
+        {"day_of_week": day, "is_open": True, "open_time": "09:00", "close_time": "15:00"}
+        for day in range(6)
+    ] + [{"day_of_week": 6, "is_open": False, "open_time": None, "close_time": None}]
+    upsert_branch_operating_hours(
+        test_db,
+        organization_id=ORGANIZATION_ID,
+        branch_id=primavera_id,
+        hours=updated_primavera_hours,
+        now=now,
+    )
+    test_db.commit()
+
+    ctx_sun_updated = adapter.build_runtime_context(
+        test_db,
+        ORGANIZATION_ID,
+        "6671234567",
+        now_utc=sunday_morning_utc,
+    )
+    branches_sun_updated = ctx_sun_updated["branches"]
+    primavera_line = next(
+        line for line in branches_sun_updated.splitlines() if "La Primavera" in line
+    )
+    assert "CERRADA en este momento (Domingo 10:00" in primavera_line
+    assert "09:00 - 15:00" in primavera_line
+    assert "Domingo: Cerrado" in primavera_line
+    assert "08:00 - 16:00" not in primavera_line
 
 
 def test_tc496b_whatsapp_order_persists_in_pos_even_when_branch_closed(
