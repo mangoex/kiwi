@@ -1146,7 +1146,10 @@ def test_tc496_whatsapp_branch_schedules_closed_notice_and_la_primavera(test_db)
     assert "en cuanto abran" in rendered_wed.lower()
     assert "08:00" in rendered_wed and "16:00" in rendered_wed
 
-    # Fallback precedence & singular verb checks (while one branch is CERRADA and one ABIERTA)
+    # Fallback precedence & singular verb checks:
+    # At sunday_morning_utc, La Primavera is ABIERTA while Sucursal Principal (SOLO CONSULTA)
+    # is CERRADA. The bot must NOT promise pending closed-order capture for Sucursal Principal,
+    # while still clarifying WhatsApp ordering is exclusively for La Primavera.
     sunday_morning_utc = datetime(2026, 11, 29, 17, 0, tzinfo=timezone.utc)
     ctx_sun_default = adapter.build_runtime_context(
         test_db,
@@ -1171,7 +1174,20 @@ def test_tc496_whatsapp_branch_schedules_closed_notice_and_la_primavera(test_db)
         assert "Sucursal Principal" in reply
         assert "La Primavera" in reply
         assert "08:00 - 16:00" in reply
-        assert "en cuanto abran" in reply
+        assert "en cuanto abran" not in reply
+        assert "La Primavera" in reply and "únicamente" in reply.lower()
+
+    # When La Primavera is CERRADA (ctx_boundary: Wed 17:30 Mazatlan), closed-order notice applies
+    reply_closed = adapter.generate_ai_reply(
+        incoming_text="Hola, ¿cuáles son sus horarios?",
+        system_prompt="",
+        customer_name=ctx_boundary["customer_name"],
+        menu_items=ctx_boundary["menu_items"],
+        settings=dummy_settings,
+        context=ctx_boundary,
+    )
+    assert "en cuanto abran" in reply_closed
+    assert "La Primavera" in reply_closed
 
     pure_greeting = adapter.generate_ai_reply(
         incoming_text="Hola, buenas tardes",
@@ -1321,3 +1337,184 @@ def test_tc496b_whatsapp_order_persists_in_pos_even_when_branch_closed(
     )
     assert pos_resp.status_code == 200
     assert any(o["id"] == order_id and o["status"] == "PENDING" for o in pos_resp.json())
+
+
+def test_tc496c_whatsapp_launch_scope_info_all_branches_orders_only_la_primavera(test_db):
+    from types import SimpleNamespace
+
+    from restaurant_os.branch_schedule import upsert_branch_operating_hours
+
+    now = datetime.now(timezone.utc)
+    legal_id = test_db.execute(models.legal_entities.select()).scalar_one()
+    bu_id = test_db.execute(models.business_units.select()).scalar_one()
+    primavera_id = "6bf77697-8270-4cbc-b5a5-b389ba26e3af"
+
+    test_db.execute(
+        models.branches.update()
+        .where(models.branches.c.id == BRANCH_ID)
+        .values(
+            street="Av. Álvaro Obregón",
+            exterior_number="420",
+            interior_number="B",
+            neighborhood="Centro",
+            city="Culiacán",
+            cross_streets="Entre Rosales y Escobedo",
+            phone="6677123456",
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.branches.insert().values(
+            id=primavera_id,
+            organization_id=ORGANIZATION_ID,
+            legal_entity_id=legal_id,
+            business_unit_id=bu_id,
+            name="La Primavera",
+            code="SUC06",
+            street="Paseo de los Olivos",
+            exterior_number="100",
+            neighborhood="La Primavera",
+            city="Culiacán",
+            cross_streets="Junto a plaza",
+            phone=None,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    primavera_hours = [
+        {"day_of_week": day, "is_open": True, "open_time": "08:00", "close_time": "16:00"}
+        for day in range(7)
+    ]
+    upsert_branch_operating_hours(
+        test_db,
+        organization_id=ORGANIZATION_ID,
+        branch_id=primavera_id,
+        hours=primavera_hours,
+        now=now,
+    )
+    test_db.commit()
+
+    adapter = WhatsAppAdapter()
+    dummy_settings = SimpleNamespace(
+        openrouter_api_key=None,
+        openrouter_base_url="https://openrouter.ai/api/v1",
+        openrouter_model="google/gemini-3.1-flash-lite",
+    )
+
+    # Wednesday 2026-12-02 17:30 Mazatlan -> Sucursal Principal ABIERTA, La Primavera CERRADA
+    wed_1730_mazatlan_utc = datetime(2026, 12, 3, 0, 30, tzinfo=timezone.utc)
+    ctx = adapter.build_runtime_context(
+        test_db,
+        ORGANIZATION_ID,
+        "6671234567",
+        now_utc=wed_1730_mazatlan_utc,
+    )
+
+    assert ctx["order_branch_name"] == "La Primavera"
+    assert ctx["order_branch_closed"] is True
+
+    principal_line = next(
+        line for line in ctx["branches"].splitlines() if "Sucursal Principal (SUC01)" in line
+    )
+    primavera_line = next(
+        line for line in ctx["branches"].splitlines() if "La Primavera (SUC06)" in line
+    )
+    assert "Int. B" in principal_line
+    assert "(Entre Rosales y Escobedo)" in principal_line
+    assert "Tel: 6677123456" in principal_line
+    assert "Pedidos por WhatsApp: SOLO CONSULTA" in principal_line
+
+    assert "(Junto a plaza)" in primavera_line
+    assert "Tel: No registrado" in primavera_line
+    assert "Pedidos por WhatsApp: DISPONIBLE" in primavera_line
+
+    rendered = adapter.render_system_prompt(
+        system_prompt="",
+        customer_name=ctx["customer_name"],
+        menu_items=ctx["menu_items"],
+        context=ctx,
+    )
+    assert "REGLAS DE COBERTURA DE PEDIDOS POR WHATSAPP (LANZAMIENTO)" in rendered
+    assert "ubicación" in rendered.lower()
+    assert "teléfono" in rendered.lower()
+    assert "Tel: No registrado" in rendered
+    assert "La Primavera" in rendered
+    assert "SOLO CONSULTA" in rendered
+    assert "REGLAS DE HORARIOS Y SUCURSAL CERRADA" in rendered
+    closed_section = rendered.split("REGLAS DE HORARIOS Y SUCURSAL CERRADA:")[1].split(
+        "REGLAS DE VARIACIONES"
+    )[0]
+    assert "La Primavera" in closed_section
+
+    # 1. Location & phone inquiry
+    location_reply = adapter.generate_ai_reply(
+        incoming_text="¿Cuál es la ubicación y teléfono de la sucursal Principal?",
+        system_prompt="",
+        customer_name=ctx["customer_name"],
+        menu_items=ctx["menu_items"],
+        settings=dummy_settings,
+        context=ctx,
+    )
+    assert "Sucursal Principal (SUC01)" in location_reply
+    assert "Entre Rosales y Escobedo" in location_reply
+    assert "6677123456" in location_reply
+    assert "La Primavera (SUC06)" in location_reply
+    assert "Junto a plaza" in location_reply
+    assert "No registrado" in location_reply
+    assert "08:00 - 16:00" in location_reply
+    assert "únicamente" in location_reply.lower() and "La Primavera" in location_reply
+
+    # 2. Order attempt targeting another branch
+    other_branch_order_reply = adapter.generate_ai_reply(
+        incoming_text="Quiero pedir una ensalada para sucursal Principal",
+        system_prompt="",
+        customer_name=ctx["customer_name"],
+        menu_items=ctx["menu_items"],
+        settings=dummy_settings,
+        context=ctx,
+    )
+    assert "Sucursal Principal (SUC01)" in other_branch_order_reply
+    assert "La Primavera" in other_branch_order_reply
+    assert "únicamente" in other_branch_order_reply.lower()
+
+    # 3. General order intent without branch
+    general_order_reply = adapter.generate_ai_reply(
+        incoming_text="Quiero ordenar una ensalada fresca",
+        system_prompt="",
+        customer_name=ctx["customer_name"],
+        menu_items=ctx["menu_items"],
+        settings=dummy_settings,
+        context=ctx,
+    )
+    assert "La Primavera" in general_order_reply
+    assert "únicamente" in general_order_reply.lower()
+    assert "¿en qué sucursal" not in general_order_reply.lower()
+
+    # 4. Menu inquiry
+    menu_reply = adapter.generate_ai_reply(
+        incoming_text="¿Qué opciones tienen en el menú?",
+        system_prompt="",
+        customer_name=ctx["customer_name"],
+        menu_items=ctx["menu_items"],
+        settings=dummy_settings,
+        context=ctx,
+    )
+    assert "Menú Saludable de Kiwi" in menu_reply
+    assert "La Primavera" in menu_reply
+    assert "únicamente" in menu_reply.lower()
+
+    # 5. Greeting
+    greeting_reply = adapter.generate_ai_reply(
+        incoming_text="Hola, buenas tardes",
+        system_prompt="",
+        customer_name=ctx["customer_name"],
+        menu_items=ctx["menu_items"],
+        settings=dummy_settings,
+        context=ctx,
+    )
+    assert "ubicación" in greeting_reply.lower()
+    assert "teléfono" in greeting_reply.lower()
+    assert "horarios" in greeting_reply.lower()
+    assert "La Primavera" in greeting_reply
+    assert "únicamente" in greeting_reply.lower()

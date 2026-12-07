@@ -42,9 +42,10 @@ Feature: Integración omnicanal con Asistto para atención de clientes y pedidos
     And el bot no interfiere con la conversación humana mientras el estado permanezca pausado
 
   @BDD-SC-825
-  Scenario: Validación de horarios por sucursal, zona horaria local, aviso de sucursal cerrada y precedencia del fallback
+  Scenario: Validación de horarios por sucursal, zona horaria local, aviso de sucursal cerrada, precedencia del fallback y cobertura de pedidos de lanzamiento
     Given sucursales activas cuyos horarios provienen exclusivamente de branch_operating_hours (incluyendo La Primavera SUC06) evaluados en la zona horaria IANA de cada sucursal (America/Mazatlan UTC-7 por defecto para Culiacán/Sinaloa)
-    When un cliente consulta horarios o escribe fuera del horario de atención de una sucursal
-    Then el contexto del agente incluye la hora local actual, el estado ABIERTA o CERRADA de cada sucursal, su próxima apertura y sus horarios exactos sin overrides fijos en prompt
-    And el prompt instruye informar al cliente que la sucursal está cerrada, compartir sus horarios y levantar el pedido como pendiente para considerarlo en cuanto abran
-    And si responde el fallback conversacional ante consultas de horario, las consultas de horario tienen precedencia sobre saludos, sucursales y menú (incluyendo mensajes combinados como "Hola, ¿cuáles son sus horarios?" y formas verbales en singular como "abre" o "cierra"), devolviendo los horarios y el estado real sin inventar datos
+    When un cliente consulta horarios, ubicación, teléfono o solicita levantar un pedido por WhatsApp
+    Then el contexto del agente incluye la ubicación completa (dirección, número interior y entre calles cuando existan), teléfono registrado (o `Tel: No registrado` cuando falte), la hora local actual, el estado ABIERTA o CERRADA de cada sucursal, su próxima apertura, sus horarios exactos sin overrides fijos en prompt y su disponibilidad de pedidos por WhatsApp (`DISPONIBLE` para La Primavera SUC06 y `SOLO CONSULTA` para las demás sucursales activas)
+    And tanto el prompt del sistema como el fallback conversacional comparten ubicación, teléfono y horarios de todas las sucursales activas sin inventar datos, pero aclaran que durante la etapa de lanzamiento el servicio para levantar pedidos por WhatsApp está disponible exclusivamente para la sucursal La Primavera (SUC06)
+    And el aviso y flujo para levantar pedidos cuando la sucursal está cerrada aplica específicamente cuando La Primavera se encuentra CERRADA, instruyendo informar sus horarios y registrar el pedido pendiente para considerarlo en cuanto abran
+    And si responde el fallback conversacional ante consultas de horario, ubicación o teléfono, las consultas de horario mantienen precedencia sobre saludos, sucursales y menú (incluyendo mensajes combinados como "Hola, ¿cuáles son sus horarios?" y formas verbales en singular como "abre" o "cierra")

@@ -39,6 +39,25 @@ _SCHEDULE_INQUIRY_RE = re.compile(
     re.IGNORECASE,
 )
 
+_BRANCH_INFO_INQUIRY_RE = re.compile(
+    r"\b(?:sucursal(?:es)?|d[oó]nde|ubicaci[oó]n|direcci[oó]n|"
+    r"tel[eé]fonos?|tel|contacto|llamar|n[uú]mero\s+de\s+(?:tel[eé]fono|contacto|sucursal))\b",
+    re.IGNORECASE,
+)
+
+_WHATSAPP_ORDER_BRANCH_ID = "6bf77697-8270-4cbc-b5a5-b389ba26e3af"
+_WHATSAPP_ORDER_BRANCH_NAME = "La Primavera"
+_LAUNCH_ORDER_SCOPE_NOTICE = (
+    "Por el momento, en esta etapa de lanzamiento, únicamente contamos con servicio "
+    "para levantar pedidos por WhatsApp para la sucursal *La Primavera*."
+)
+
+
+def _is_whatsapp_order_branch(branch: Mapping[Any, Any]) -> bool:
+    branch_id = str(branch.get("id") or "").strip()
+    branch_name = str(branch.get("name") or "").strip().lower()
+    return branch_id == _WHATSAPP_ORDER_BRANCH_ID or "la primavera" in branch_name
+
 
 def _format_day_entry(entry: Mapping[str, Any]) -> str:
     if not entry.get("is_open"):
@@ -320,6 +339,7 @@ class WhatsAppAdapter(IOrderChannelAdapter):
 
         # Fetch active branches with schedules and current open/closed status
         branches_str = ""
+        order_branch_closed: bool | None = None
         try:
             branch_rows = list(
                 session.execute(
@@ -329,8 +349,10 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                         models.branches.c.code,
                         models.branches.c.street,
                         models.branches.c.exterior_number,
+                        models.branches.c.interior_number,
                         models.branches.c.neighborhood,
                         models.branches.c.city,
+                        models.branches.c.cross_streets,
                         models.branches.c.phone,
                         models.branches.c.timezone,
                     )
@@ -349,18 +371,28 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                 b_lines = []
                 for b in branch_rows:
                     bid = str(b["id"])
+                    street_val = str(b.get("street") or "").strip()
+                    ext_val = str(b.get("exterior_number") or "").strip()
+                    int_val = str(b.get("interior_number") or "").strip()
+                    neighborhood_val = str(b.get("neighborhood") or "").strip()
+                    city_val = str(b.get("city") or "").strip()
+                    cross_val = str(b.get("cross_streets") or "").strip()
+                    phone_val = str(b.get("phone") or "").strip()
+
                     addr_parts = [
                         p
                         for p in (
-                            b.get("street"),
-                            f"#{b['exterior_number']}" if b.get("exterior_number") else None,
-                            b.get("neighborhood"),
-                            b.get("city"),
+                            street_val or None,
+                            f"#{ext_val}" if ext_val else None,
+                            f"Int. {int_val}" if int_val else None,
+                            neighborhood_val or None,
+                            city_val or None,
+                            f"({cross_val})" if cross_val else None,
                         )
                         if p
                     ]
                     addr_txt = f" — Dirección: {', '.join(addr_parts)}" if addr_parts else ""
-                    phone_txt = f" — Tel: {b['phone']}" if b.get("phone") else ""
+                    phone_txt = f" — Tel: {phone_val}" if phone_val else " — Tel: No registrado"
                     branch_hours = hours_by_branch.get(bid, [])
                     sched_status = _evaluate_branch_schedule_status(
                         branch_hours,
@@ -382,9 +414,19 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                             f"CERRADA en este momento ({sched_status['day_name']} "
                             f"{sched_status['local_hhmm']}{next_open})"
                         )
+                    is_order_branch = _is_whatsapp_order_branch(b)
+                    if is_order_branch:
+                        order_branch_closed = not bool(sched_status["is_open_now"])
+                        order_scope_txt = " | Pedidos por WhatsApp: DISPONIBLE"
+                    else:
+                        order_scope_txt = (
+                            " | Pedidos por WhatsApp: SOLO CONSULTA "
+                            "(por lanzamiento no disponible para levantar pedidos)"
+                        )
                     b_lines.append(
                         f"• {b['name']} ({b['code']}){addr_txt}{phone_txt} — "
                         f"Estado: {status_txt} | Horario: {sched_status['schedule_summary']}"
+                        f"{order_scope_txt}"
                     )
                 branches_str = "\n".join(b_lines)
         except Exception as exc:
@@ -752,6 +794,8 @@ class WhatsAppAdapter(IOrderChannelAdapter):
             "menu_items": menu_items_str,
             "branches": branches_str,
             "active_branch": branches_str,
+            "order_branch_name": _WHATSAPP_ORDER_BRANCH_NAME,
+            "order_branch_closed": order_branch_closed,
             "default_prep_time_minutes": str(default_prep_time_minutes),
             "conversation_history": conversation_history,
         }
@@ -786,8 +830,10 @@ class WhatsAppAdapter(IOrderChannelAdapter):
         if not base_prompt:
             base_prompt = (
                 "Eres KiwiBot, el anfitrión y sommelier virtual de Kiwi - Comida Saludable. "
-                "Atiende con calidez, ofrece el menú oficial con sus precios reales, "
-                "identifica al cliente y confirma sucursal y modalidad antes de registrar."
+                "Atiende con calidez, informa ubicación, teléfono y horarios de todas las "
+                "sucursales activas, ofrece el menú oficial con sus precios reales y aclara "
+                "que por el momento el servicio para levantar pedidos por WhatsApp es "
+                "exclusivo para la sucursal La Primavera."
             )
 
         replacements = {
@@ -822,18 +868,35 @@ class WhatsAppAdapter(IOrderChannelAdapter):
             f"- Platillos favoritos del cliente: {fav_str}\n"
             f"- Historial de pedidos recientes: {past_str}\n"
             f"- Tiempo estimado de preparación: {prep_str} minutos\n"
-            f"- Sucursales activas, estado actual y horarios de atención:\n{branches_str}\n\n"
+            "- Sucursales activas (ubicación, teléfono, estado actual, horarios y "
+            f"disponibilidad de pedidos por WhatsApp):\n{branches_str}\n\n"
+            "- REGLAS DE COBERTURA DE PEDIDOS POR WHATSAPP (LANZAMIENTO):\n"
+            "  * Informa con claridad la ubicación (dirección y referencias), teléfono y horarios "
+            "de TODAS las sucursales activas listadas arriba cuando el cliente pregunte; si una "
+            "sucursal muestra 'Tel: No registrado', indícalo tal cual y nunca inventes un "
+            "número telefónico.\n"
+            "  * Aclara explícitamente siempre que el cliente pregunte por pedidos o intente "
+            "ordenar que, en esta etapa de lanzamiento, el servicio para levantar pedidos por "
+            "WhatsApp está disponible EXCLUSIVAMENTE para la sucursal "
+            f"{_WHATSAPP_ORDER_BRANCH_NAME} (SUC06).\n"
+            "  * Si el cliente solicita levantar un pedido para cualquier sucursal marcada como "
+            "'SOLO CONSULTA': infórmale amablemente que por el momento no es posible levantar "
+            "pedidos por WhatsApp para esa sucursal, compártele su ubicación, teléfono y horarios "
+            "para atención directa, y ofrécele tomar su pedido para "
+            f"{_WHATSAPP_ORDER_BRANCH_NAME}. Nunca confirmes un pedido para una sucursal "
+            "'SOLO CONSULTA'.\n\n"
             "- REGLAS DE HORARIOS Y SUCURSAL CERRADA:\n"
             "  * Si el cliente pregunta por horarios de atención, comparte exactamente los "
             "horarios configurados de cada sucursal indicados arriba (nunca inventes horarios).\n"
-            "  * Si el cliente solicita o confirma un pedido para una sucursal que aparece como "
-            "CERRADA en este momento:\n"
-            "    1. Infórmale amablemente que la sucursal se encuentra cerrada en este momento y "
-            "compártele sus horarios de atención (y cuándo vuelve a abrir).\n"
+            f"  * Si el cliente solicita o confirma un pedido para {_WHATSAPP_ORDER_BRANCH_NAME} "
+            "cuando aparece como CERRADA en este momento:\n"
+            f"    1. Infórmale amablemente que {_WHATSAPP_ORDER_BRANCH_NAME} se encuentra cerrada "
+            "en este momento y compártele sus horarios de atención (y cuándo vuelve a abrir).\n"
             "    2. Aclárale que con gusto levantarás y registrarás su pedido de una vez para "
-            "que el equipo lo considere en cuanto abran.\n"
-            "    3. Continúa tomando su pedido normalmente (platillos, variaciones obligatorias, "
-            "sucursal y domicilio/recoger) sin rechazar el pedido.\n\n"
+            f"que el equipo de {_WHATSAPP_ORDER_BRANCH_NAME} lo considere en cuanto abran.\n"
+            "    3. Continúa tomando su pedido normalmente (platillos, variaciones obligatorias "
+            f"y modalidad recoger en {_WHATSAPP_ORDER_BRANCH_NAME} o a domicilio) sin rechazar el "
+            "pedido.\n\n"
             "- REGLAS DE VARIACIONES Y MODIFICADORES:\n"
             "  * Cuando el cliente pida un platillo que tenga '↳ Variaciones:', revisa sus "
             "grupos, extras y comentarios antes de confirmar el platillo.\n"
@@ -923,25 +986,36 @@ class WhatsAppAdapter(IOrderChannelAdapter):
         effective_branches = str(ctx.get("branches") or "").strip()
         effective_favs = str(ctx.get("favorite_dishes") or "").strip()
         effective_addr = str(ctx.get("delivery_address") or "").strip()
+        raw_order_branch_closed = ctx.get("order_branch_closed")
+        if raw_order_branch_closed is None:
+            order_branch_closed = any(
+                "la primavera" in line.lower() and "CERRADA" in line
+                for line in effective_branches.splitlines()
+            )
+        else:
+            order_branch_closed = bool(raw_order_branch_closed)
         text_lower = incoming_text.lower().strip()
         has_known_name = bool(customer_name and customer_name != "Estimado cliente")
         greeting_name = f" {customer_name}" if has_known_name else ""
 
         if _SCHEDULE_INQUIRY_RE.search(text_lower):
             branch_info = (
-                f"\n\n📍 *Sucursales y horarios:*\n{effective_branches}"
+                f"\n\n📍 *Sucursales, ubicación, teléfono y horarios:*\n{effective_branches}"
                 if effective_branches
                 else ""
             )
             closed_note = (
-                "\n\nSi tu sucursal está cerrada en este momento, con gusto puedo levantar "
-                "tu pedido de una vez para que lo consideren en cuanto abran."
-                if "CERRADA" in effective_branches
+                f"\n\nLa sucursal *{_WHATSAPP_ORDER_BRANCH_NAME}* se encuentra cerrada en este "
+                "momento, pero con gusto puedo levantar tu pedido para La Primavera de una vez "
+                "para que lo consideren en cuanto abran."
+                if order_branch_closed
                 else ""
             )
             return (
                 f"⏰ *Horarios de Atención Kiwi:*{branch_info}{closed_note}\n\n"
-                "¿Deseas conocer el menú o levantar tu pedido?"
+                f"ℹ️ {_LAUNCH_ORDER_SCOPE_NOTICE}\n\n"
+                "¿Deseas conocer el menú o levantar un pedido para "
+                f"*{_WHATSAPP_ORDER_BRANCH_NAME}*?"
             )
         if any(
             w in text_lower
@@ -975,28 +1049,20 @@ class WhatsAppAdapter(IOrderChannelAdapter):
             return (
                 f"¡Hola{greeting_name}! 🥑 Aquí tienes nuestro *Menú Saludable de Kiwi*:\n\n"
                 f"{preview}{fav_note}\n\n"
-                "¿Cuál se te antoja ordenar hoy? Dime si prefieres entrega a domicilio "
-                "o pasar a recoger a sucursal."
+                f"ℹ️ {_LAUNCH_ORDER_SCOPE_NOTICE}\n\n"
+                f"¿Cuál se te antoja ordenar hoy para *{_WHATSAPP_ORDER_BRANCH_NAME}*? "
+                "Dime si prefieres entrega a domicilio o pasar a recoger en sucursal."
             )
-        if any(
-            w in text_lower
-            for w in (
-                "sucursal",
-                "sucursales",
-                "donde",
-                "dónde",
-                "ubicacion",
-                "ubicación",
-                "dirección",
-                "direccion",
-            )
-        ):
+        if _BRANCH_INFO_INQUIRY_RE.search(text_lower):
             branch_info = (
                 effective_branches if effective_branches else "• Sucursal Principal Kiwi (Activa)"
             )
             return (
-                f"📍 *Nuestras Sucursales Kiwi:*\n{branch_info}\n\n"
-                "¿En qué sucursal prefieres recoger tu pedido o a qué dirección te lo enviamos?"
+                "📍 *Nuestras Sucursales Kiwi (ubicación, teléfono y horarios):*\n"
+                f"{branch_info}\n\n"
+                f"ℹ️ {_LAUNCH_ORDER_SCOPE_NOTICE}\n\n"
+                f"¿Deseas levantar un pedido para *{_WHATSAPP_ORDER_BRANCH_NAME}* "
+                "(para recoger o a domicilio)?"
             )
         if any(w in text_lower for w in ("hola", "buen", "buenas", "que tal", "qué tal", "inicio")):
             if has_known_name:
@@ -1008,21 +1074,24 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                 return (
                     f"¡Hola {customer_name}! 🥑 Qué gusto saludarte de nuevo en "
                     f"*Kiwi - Comida Saludable* 🥝{addr_hint}\n\n"
-                    "¿Te gustaría ver nuestro menú saludable de hoy o repetir "
-                    "alguno de tus platillos favoritos?"
+                    "Puedo informarte ubicación, teléfono y horarios de todas nuestras sucursales, "
+                    "mostrarte el menú o repetir tus platillos favoritos.\n\n"
+                    f"ℹ️ {_LAUNCH_ORDER_SCOPE_NOTICE}"
                 )
             return (
                 "¡Hola! 🥗 Bienvenido a *Kiwi - Comida Saludable* 🥝\n\n"
-                "¿Con quién tengo el gusto hoy? Puedo mostrarte nuestro menú con precios, "
-                "sucursales disponibles o tomar tu pedido para recoger o a domicilio."
+                "¿Con quién tengo el gusto hoy? Puedo informarte ubicación, teléfono y horarios "
+                "de todas nuestras sucursales o mostrarte nuestro menú con precios.\n\n"
+                f"ℹ️ {_LAUNCH_ORDER_SCOPE_NOTICE}"
             )
 
         menu_snippet = f"\n\n📋 *Menú disponible:*\n{effective_menu}" if effective_menu else ""
         return (
             f"¡Con gusto{greeting_name}! 🥝\n\n"
             f'Recibí tu mensaje: *"{incoming_text}"*.{menu_snippet}\n\n'
-            "¿Qué platillos te gustaría incluir en tu pedido y en qué sucursal "
-            "o domicilio lo prefieres?"
+            f"ℹ️ {_LAUNCH_ORDER_SCOPE_NOTICE}\n\n"
+            f"¿Qué platillos te gustaría incluir en tu pedido para *{_WHATSAPP_ORDER_BRANCH_NAME}* "
+            "y prefieres recoger en sucursal o entrega a domicilio?"
         )
 
     def normalize_order(
