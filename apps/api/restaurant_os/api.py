@@ -9093,6 +9093,7 @@ async def post_whatsapp_webhook(
             return {"status": "ok", "event_type": event_type, "result": result}
         except Exception as e:
             logger.exception("Error procesando orden de WhatsApp")
+            session.rollback()
             channel_service.log_webhook(
                 session,
                 ORGANIZATION_ID,

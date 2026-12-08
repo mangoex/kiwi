@@ -13,7 +13,11 @@ from .base import IOrderChannelAdapter, NormalizedOrder
 from .didi_food import DiDiFoodAdapter
 from .rappi import RappiAdapter
 from .uber_eats import UberEatsAdapter
-from .whatsapp import WhatsAppAdapter
+from .whatsapp import (
+    WhatsAppAdapter,
+    _normalize_match_text,
+    validate_whatsapp_line_modifiers,
+)
 
 ORGANIZATION_ID = "018f6f73-2d0a-74f0-8f1c-000000000001"
 
@@ -477,6 +481,84 @@ class ChannelIntegrationService:
         if isinstance(normalized.raw_payload, dict):
             delivery_address_str = str(normalized.raw_payload.get("delivery_address") or "")
 
+        # Resolve fallback product ID and validate all lines before inserting order rows
+        fallback_prod_id = default_products[0]["id"] if default_products else None
+        if not fallback_prod_id:
+            any_p = session.execute(sa.select(models.products.c.id).limit(1)).scalar_one_or_none()
+            fallback_prod_id = str(any_p) if any_p else str(uuid.uuid4())
+
+        active_org_products_by_norm_name: dict[str, str] = {}
+        active_org_product_ids: set[str] = set()
+        if provider == "WHATSAPP":
+            org_prod_rows = list(
+                session.execute(
+                    sa.select(models.products.c.id, models.products.c.name).where(
+                        models.products.c.organization_id == organization_id,
+                        models.products.c.status == "active",
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            for opr in org_prod_rows:
+                opid = str(opr["id"])
+                active_org_product_ids.add(opid)
+                active_org_products_by_norm_name.setdefault(
+                    _normalize_match_text(str(opr["name"])), opid
+                )
+
+        from restaurant_os.combo import effective_composition
+        from restaurant_os.operations import BusinessError
+
+        raw_payload_items = (
+            payload.get("items") or payload.get("lines") or []
+            if isinstance(payload, dict)
+            else []
+        )
+        prepared_lines: list[tuple[str, Any, str]] = []
+        for idx, line in enumerate(normalized.items):
+            prod_id = str(line.product_id or fallback_prod_id)
+            if provider == "WHATSAPP":
+                raw_item = (
+                    raw_payload_items[idx]
+                    if isinstance(raw_payload_items, list)
+                    and idx < len(raw_payload_items)
+                    and isinstance(raw_payload_items[idx], dict)
+                    else {}
+                )
+                explicit_id = str(
+                    raw_item.get("id") or raw_item.get("product_id") or ""
+                ).strip()
+                if not explicit_id:
+                    item_key = str(raw_item.get("item_id") or "").strip()
+                    mapped_from_item = product_mappings.get(item_key) if item_key else None
+                    if mapped_from_item and mapped_from_item in active_org_product_ids:
+                        prod_id = mapped_from_item
+                    else:
+                        norm_lname = _normalize_match_text(line.product_name)
+                        if norm_lname in active_org_products_by_norm_name:
+                            prod_id = active_org_products_by_norm_name[norm_lname]
+
+            # Fixed combos have no component choices.  Marketplace orders use
+            # the same fail-closed boundary as POS and public intents before a
+            # line or any operational acceptance fact is persisted.
+            is_fixed_combo = effective_composition(session, str(prod_id), target_branch_id)
+            if is_fixed_combo and line.selected_modifiers:
+                raise BusinessError(
+                    "combo_modifiers_not_supported",
+                    "Fixed combo does not accept modifier selections",
+                )
+            if provider == "WHATSAPP" and not is_fixed_combo:
+                validate_whatsapp_line_modifiers(
+                    session,
+                    organization_id,
+                    target_branch_id,
+                    str(prod_id),
+                    line.product_name,
+                    line.selected_modifiers,
+                )
+            prepared_lines.append((str(uuid.uuid4()), line, str(prod_id)))
+
         session.execute(
             models.orders.insert().values(
                 id=order_id,
@@ -509,28 +591,8 @@ class ChannelIntegrationService:
             )
         )
 
-        # Fallback product ID from existing catalog if line.product_id is missing
-        fallback_prod_id = default_products[0]["id"] if default_products else None
-        if not fallback_prod_id:
-            any_p = session.execute(sa.select(models.products.c.id).limit(1)).scalar_one_or_none()
-            fallback_prod_id = str(any_p) if any_p else str(uuid.uuid4())
-
         # Insert lines
-        for line in normalized.items:
-            line_id = str(uuid.uuid4())
-            prod_id = line.product_id or fallback_prod_id
-            # Fixed combos have no component choices.  Marketplace orders use
-            # the same fail-closed boundary as POS and public intents before a
-            # line or any operational acceptance fact is persisted.
-            from restaurant_os.combo import effective_composition
-            from restaurant_os.operations import BusinessError
-
-            is_fixed_combo = effective_composition(session, str(prod_id), target_branch_id)
-            if is_fixed_combo and line.selected_modifiers:
-                raise BusinessError(
-                    "combo_modifiers_not_supported",
-                    "Fixed combo does not accept modifier selections",
-                )
+        for line_id, line, prod_id in prepared_lines:
             persisted_line = {
                 "id": line_id,
                 "product_id": prod_id,

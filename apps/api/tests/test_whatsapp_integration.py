@@ -6,6 +6,7 @@ import uuid
 from datetime import datetime, timezone
 
 import pytest
+import sqlalchemy as sa
 from fastapi.testclient import TestClient
 from restaurant_os import models
 from restaurant_os.auth import create_session_token
@@ -1518,3 +1519,1106 @@ def test_tc496c_whatsapp_launch_scope_info_all_branches_orders_only_la_primavera
     assert "horarios" in greeting_reply.lower()
     assert "La Primavera" in greeting_reply
     assert "únicamente" in greeting_reply.lower()
+
+
+# ---------------------------------------------------------------------------
+# TDD-TC-505: Cobertura completa de modificadores en KiwiBot y validación
+# ---------------------------------------------------------------------------
+
+
+def _seed_primavera_branch(test_db, now: datetime) -> str:
+    legal_id = test_db.execute(models.legal_entities.select()).scalar_one()
+    bu_id = test_db.execute(models.business_units.select()).scalar_one()
+    primavera_id = "6bf77697-8270-4cbc-b5a5-b389ba26e3af"
+    existing = test_db.execute(
+        models.branches.select().where(models.branches.c.id == primavera_id)
+    ).first()
+    if not existing:
+        test_db.execute(
+            models.branches.insert().values(
+                id=primavera_id,
+                organization_id=ORGANIZATION_ID,
+                legal_entity_id=legal_id,
+                business_unit_id=bu_id,
+                name="La Primavera",
+                code="SUC06",
+                timezone="America/Mazatlan",
+                status="active",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    return primavera_id
+
+
+def test_tc505a_whatsapp_context_applies_branch_overrides_excludes_legacy_and_includes_nested_component_modifiers(  # noqa: E501
+    test_db,
+):
+    from decimal import Decimal
+
+    now = datetime.now(timezone.utc)
+    primavera_id = _seed_primavera_branch(test_db, now)
+
+    cat_baguettes_id = str(uuid.uuid4())
+    cat_combos_id = str(uuid.uuid4())
+    baguette_id = str(uuid.uuid4())
+    combo_id = str(uuid.uuid4())
+
+    for cid, cname, order in (
+        (cat_baguettes_id, "Baguettes", 1),
+        (cat_combos_id, "Combos", 2),
+    ):
+        test_db.execute(
+            models.product_categories.insert().values(
+                id=cid,
+                organization_id=ORGANIZATION_ID,
+                name=cname,
+                display_order=order,
+                status="active",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    for pid, cid, pname, sku, price in (
+        (baguette_id, cat_baguettes_id, "Baguette de Pollo", "BAG-POL", 13500),
+        (combo_id, cat_combos_id, "Combo Ejecutivo", "CMB-EJE", 18500),
+    ):
+        test_db.execute(
+            models.products.insert().values(
+                id=pid,
+                organization_id=ORGANIZATION_ID,
+                category_id=cid,
+                name=pname,
+                sku=sku,
+                station="kitchen",
+                catalog_scope="organization",
+                status="active",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        test_db.execute(
+            models.price_versions.insert().values(
+                id=str(uuid.uuid4()),
+                organization_id=ORGANIZATION_ID,
+                product_id=pid,
+                price_cents=price,
+                currency="MXN",
+                valid_from=now,
+                valid_to=None,
+                created_at=now,
+            )
+        )
+
+    # Direct required group: Tipo de pan
+    pan_group_id = str(uuid.uuid4())
+    test_db.execute(
+        models.modifier_groups.insert().values(
+            id=pan_group_id,
+            organization_id=ORGANIZATION_ID,
+            product_id=baguette_id,
+            name="Tipo de pan",
+            is_required=True,
+            minimum_selections=1,
+            maximum_selections=1,
+            included_selections=1,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    opt_integral_id = str(uuid.uuid4())
+    opt_blanco_id = str(uuid.uuid4())
+    opt_ajonjoli_id = str(uuid.uuid4())
+    opt_centeno_id = str(uuid.uuid4())
+    for oid, oname, delta, order in (
+        (opt_integral_id, "Integral", 0, 1),
+        (opt_blanco_id, "Blanco", 0, 2),
+        (opt_ajonjoli_id, "Ajonjolí", 500, 3),
+        (opt_centeno_id, "Centeno", 0, 4),
+    ):
+        test_db.execute(
+            models.modifier_options.insert().values(
+                id=oid,
+                group_id=pan_group_id,
+                name=oname,
+                kitchen_text=oname,
+                effect_type="addon",
+                price_delta_cents=delta,
+                display_order=order,
+                status="active",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    # Branch overrides in La Primavera: disable Centeno, override Ajonjolí to +$12.00
+    test_db.execute(
+        models.branch_modifier_options.insert().values(
+            branch_id=primavera_id,
+            option_id=opt_centeno_id,
+            is_enabled=False,
+            price_delta_cents=None,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.branch_modifier_options.insert().values(
+            branch_id=primavera_id,
+            option_id=opt_ajonjoli_id,
+            is_enabled=True,
+            price_delta_cents=1200,
+            updated_at=now,
+        )
+    )
+
+    # Shared optional group: Tipo de queso
+    queso_set_id = str(uuid.uuid4())
+    queso_group_id = str(uuid.uuid4())
+    test_db.execute(
+        models.modifier_sets.insert().values(
+            id=queso_set_id,
+            organization_id=ORGANIZATION_ID,
+            name="Set Quesos",
+            station="kitchen",
+            updated_by=USER_ID,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_set_products.insert().values(
+            modifier_set_id=queso_set_id,
+            product_id=baguette_id,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_groups.insert().values(
+            id=queso_group_id,
+            organization_id=ORGANIZATION_ID,
+            modifier_set_id=queso_set_id,
+            name="Tipo de queso",
+            is_required=False,
+            minimum_selections=0,
+            maximum_selections=1,
+            included_selections=0,
+            display_order=2,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    for oname, delta, order in (
+        ("Panela", 0, 1),
+        ("Manchego", 1000, 2),
+        ("Gouda", 1500, 3),
+    ):
+        test_db.execute(
+            models.modifier_options.insert().values(
+                id=str(uuid.uuid4()),
+                group_id=queso_group_id,
+                name=oname,
+                kitchen_text=oname,
+                effect_type="addon",
+                price_delta_cents=delta,
+                display_order=order,
+                status="active",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    # Legacy ingredient option (must be excluded from modifier_groups) + variation extra
+    legacy_group_id = str(uuid.uuid4())
+    legacy_opt_id = str(uuid.uuid4())
+    test_db.execute(
+        models.modifier_groups.insert().values(
+            id=legacy_group_id,
+            organization_id=ORGANIZATION_ID,
+            product_id=baguette_id,
+            name="Extras Legacy",
+            is_required=False,
+            minimum_selections=0,
+            maximum_selections=2,
+            included_selections=0,
+            display_order=3,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_options.insert().values(
+            id=legacy_opt_id,
+            group_id=legacy_group_id,
+            name="Extra Aguacate Legacy",
+            kitchen_text="Extra Aguacate Legacy",
+            effect_type="addon",
+            price_delta_cents=2500,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    unit_id = str(uuid.uuid4())
+    inv_item_id = str(uuid.uuid4())
+    variation_id = str(uuid.uuid4())
+    test_db.execute(
+        models.inventory_units.insert().values(
+            id=unit_id,
+            organization_id=ORGANIZATION_ID,
+            code="KG",
+            name="Kilogramo",
+            precision_scale=3,
+            created_at=now,
+        )
+    )
+    test_db.execute(
+        models.inventory_items.insert().values(
+            id=inv_item_id,
+            organization_id=ORGANIZATION_ID,
+            name="Aguacate",
+            sku="INS-AGU-505",
+            item_type="ingredient",
+            base_unit_id=unit_id,
+            catalog_scope="organization",
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.ingredient_variations.insert().values(
+            id=variation_id,
+            organization_id=ORGANIZATION_ID,
+            inventory_item_id=inv_item_id,
+            add_label="Aguacate extra",
+            remove_label="Sin aguacate",
+            portion_quantity=Decimal("0.050000"),
+            sale_price_cents=2500,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.ingredient_variation_products.insert().values(
+            id=str(uuid.uuid4()),
+            variation_id=variation_id,
+            product_id=baguette_id,
+            allow_add=True,
+            allow_remove=False,
+            add_quantity=Decimal("0.050000"),
+            remove_quantity=Decimal("0.000000"),
+            charge_additional=True,
+            add_price_delta_cents=2500,
+            add_option_id=legacy_opt_id,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+
+    # Order comment preset + duplicate preset_instruction modifier option
+    comment_id = str(uuid.uuid4())
+    test_db.execute(
+        models.order_comment_presets.insert().values(
+            id=comment_id,
+            organization_id=ORGANIZATION_ID,
+            text="Sin cebolla",
+            text_normalized="sin cebolla",
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.order_comment_products.insert().values(
+            id=str(uuid.uuid4()),
+            comment_preset_id=comment_id,
+            product_id=baguette_id,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    dup_group_id = str(uuid.uuid4())
+    test_db.execute(
+        models.modifier_groups.insert().values(
+            id=dup_group_id,
+            organization_id=ORGANIZATION_ID,
+            product_id=baguette_id,
+            name="Notas duplicadas",
+            is_required=False,
+            minimum_selections=0,
+            maximum_selections=1,
+            included_selections=0,
+            display_order=4,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_options.insert().values(
+            id=str(uuid.uuid4()),
+            group_id=dup_group_id,
+            name="Sin cebolla",
+            kitchen_text="Sin cebolla",
+            effect_type="preset_instruction",
+            price_delta_cents=0,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+
+    # Combo Ejecutivo with product_component pointing to Baguette de Pollo
+    combo_group_id = str(uuid.uuid4())
+    test_db.execute(
+        models.modifier_groups.insert().values(
+            id=combo_group_id,
+            organization_id=ORGANIZATION_ID,
+            product_id=combo_id,
+            name="Elige tu Baguette",
+            is_required=True,
+            minimum_selections=1,
+            maximum_selections=1,
+            included_selections=1,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_options.insert().values(
+            id=str(uuid.uuid4()),
+            group_id=combo_group_id,
+            name="Baguette de Pollo",
+            kitchen_text="Baguette de Pollo",
+            effect_type="product_component",
+            component_product_id=baguette_id,
+            component_quantity=Decimal("1.000000"),
+            price_delta_cents=0,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.commit()
+
+    adapter = WhatsAppAdapter()
+    ctx = adapter.build_runtime_context(test_db, ORGANIZATION_ID, "6671234567")
+    menu = ctx["menu_items"]
+
+    assert "Centeno" not in menu
+    assert "Ajonjolí (+$12.00)" in menu
+    assert "Ajonjolí (+$5.00)" not in menu
+    assert "Tipo de queso [opcional (máx 1)]: Panela, Manchego (+$10.00), Gouda (+$15.00)" in menu
+    assert "Extra Aguacate Legacy" not in menu
+    assert "+Aguacate extra (+$25.00)" in menu
+    assert "Comentarios: Sin cebolla" in menu
+    assert "Notas duplicadas" not in menu
+
+    combo_section = menu.split("• Combo Ejecutivo")[1]
+    assert "Elige tu Baguette [OBLIGATORIO" in combo_section
+    assert "Tipo de pan" in combo_section
+    assert "Tipo de queso" in combo_section
+
+    catalog_by_name = {item["name"]: item for item in ctx["menu_catalog"]}
+    assert "Baguette de Pollo" in catalog_by_name
+    assert "Combo Ejecutivo" in catalog_by_name
+    combo_opt = catalog_by_name["Combo Ejecutivo"]["modifier_groups"][0]["options"][0]
+    nested_names = [g["name"] for g in combo_opt["component_modifier_groups"]]
+    assert "Tipo de pan" in nested_names
+    assert "Tipo de queso" in nested_names
+
+
+def test_tc505b_whatsapp_prompt_and_fallback_ask_all_groups_and_options_per_product(test_db):
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    from restaurant_os.branch_schedule import upsert_branch_operating_hours
+
+    now = datetime.now(timezone.utc)
+    primavera_id = _seed_primavera_branch(test_db, now)
+    upsert_branch_operating_hours(
+        test_db,
+        organization_id=ORGANIZATION_ID,
+        branch_id=primavera_id,
+        hours=[
+            {"day_of_week": d, "is_open": True, "open_time": "08:00", "close_time": "16:00"}
+            for d in range(7)
+        ],
+        now=now,
+    )
+
+    cat_bag_id = str(uuid.uuid4())
+    cat_ens_id = str(uuid.uuid4())
+    cat_cmb_id = str(uuid.uuid4())
+    bag_id = str(uuid.uuid4())
+    ens_id = str(uuid.uuid4())
+    cmb_id = str(uuid.uuid4())
+    for cid, cname, order in (
+        (cat_bag_id, "Baguettes", 1),
+        (cat_ens_id, "Ensaladas", 2),
+        (cat_cmb_id, "Combos", 3),
+    ):
+        test_db.execute(
+            models.product_categories.insert().values(
+                id=cid,
+                organization_id=ORGANIZATION_ID,
+                name=cname,
+                display_order=order,
+                status="active",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    for pid, cid, pname, sku, price in (
+        (bag_id, cat_bag_id, "Baguette de Pollo", "BAG-505B", 13500),
+        (ens_id, cat_ens_id, "Ensalada Kiwi", "ENS-505B", 14500),
+        (cmb_id, cat_cmb_id, "Combo Ejecutivo", "CMB-505B", 18500),
+    ):
+        test_db.execute(
+            models.products.insert().values(
+                id=pid,
+                organization_id=ORGANIZATION_ID,
+                category_id=cid,
+                name=pname,
+                sku=sku,
+                station="kitchen",
+                catalog_scope="organization",
+                status="active",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        test_db.execute(
+            models.price_versions.insert().values(
+                id=str(uuid.uuid4()),
+                organization_id=ORGANIZATION_ID,
+                product_id=pid,
+                price_cents=price,
+                currency="MXN",
+                valid_from=now,
+                valid_to=None,
+                created_at=now,
+            )
+        )
+
+    def _add_group(pid: str, name: str, required: bool, opts: list[tuple[str, int]], order: int):
+        gid = str(uuid.uuid4())
+        test_db.execute(
+            models.modifier_groups.insert().values(
+                id=gid,
+                organization_id=ORGANIZATION_ID,
+                product_id=pid,
+                name=name,
+                is_required=required,
+                minimum_selections=1 if required else 0,
+                maximum_selections=1,
+                included_selections=1 if required else 0,
+                display_order=order,
+                status="active",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        for idx, (oname, delta) in enumerate(opts, 1):
+            test_db.execute(
+                models.modifier_options.insert().values(
+                    id=str(uuid.uuid4()),
+                    group_id=gid,
+                    name=oname,
+                    kitchen_text=oname,
+                    effect_type="addon",
+                    price_delta_cents=delta,
+                    display_order=idx,
+                    status="active",
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+
+    _add_group(
+        bag_id, "Tipo de pan", True, [("Integral", 0), ("Blanco", 0), ("Ajonjolí", 1000)], 1
+    )
+    _add_group(bag_id, "Tipo de queso", False, [("Panela", 0), ("Manchego", 1200)], 2)
+    _add_group(ens_id, "Aderezo", True, [("César", 0), ("Ranch", 1500)], 1)
+    _add_group(ens_id, "Proteína", True, [("Pollo a la plancha", 0), ("Atún", 0)], 2)
+
+    unit_id = str(uuid.uuid4())
+    inv_id = str(uuid.uuid4())
+    var_id = str(uuid.uuid4())
+    test_db.execute(
+        models.inventory_units.insert().values(
+            id=unit_id,
+            organization_id=ORGANIZATION_ID,
+            code="KG",
+            name="Kilogramo",
+            precision_scale=3,
+            created_at=now,
+        )
+    )
+    test_db.execute(
+        models.inventory_items.insert().values(
+            id=inv_id,
+            organization_id=ORGANIZATION_ID,
+            name="Aguacate",
+            sku="INS-505B",
+            item_type="ingredient",
+            base_unit_id=unit_id,
+            catalog_scope="organization",
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.ingredient_variations.insert().values(
+            id=var_id,
+            organization_id=ORGANIZATION_ID,
+            inventory_item_id=inv_id,
+            add_label="Aguacate extra",
+            remove_label="Sin aguacate",
+            portion_quantity=Decimal("0.050000"),
+            sale_price_cents=2500,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.ingredient_variation_products.insert().values(
+            id=str(uuid.uuid4()),
+            variation_id=var_id,
+            product_id=bag_id,
+            allow_add=True,
+            allow_remove=False,
+            add_quantity=Decimal("0.050000"),
+            remove_quantity=Decimal("0.000000"),
+            charge_additional=True,
+            add_price_delta_cents=2500,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    cmt_id = str(uuid.uuid4())
+    test_db.execute(
+        models.order_comment_presets.insert().values(
+            id=cmt_id,
+            organization_id=ORGANIZATION_ID,
+            text="Pan bien tostado",
+            text_normalized="pan bien tostado",
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.order_comment_products.insert().values(
+            id=str(uuid.uuid4()),
+            comment_preset_id=cmt_id,
+            product_id=bag_id,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    cmb_gid = str(uuid.uuid4())
+    test_db.execute(
+        models.modifier_groups.insert().values(
+            id=cmb_gid,
+            organization_id=ORGANIZATION_ID,
+            product_id=cmb_id,
+            name="Elige tu Baguette",
+            is_required=True,
+            minimum_selections=1,
+            maximum_selections=1,
+            included_selections=1,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_options.insert().values(
+            id=str(uuid.uuid4()),
+            group_id=cmb_gid,
+            name="Baguette de Pollo",
+            kitchen_text="Baguette de Pollo",
+            effect_type="product_component",
+            component_product_id=bag_id,
+            component_quantity=Decimal("1.000000"),
+            price_delta_cents=0,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.commit()
+
+    adapter = WhatsAppAdapter()
+    wed_1000_mazatlan_utc = datetime(2026, 12, 2, 17, 0, tzinfo=timezone.utc)
+    ctx = adapter.build_runtime_context(
+        test_db, ORGANIZATION_ID, "6671234567", now_utc=wed_1000_mazatlan_utc
+    )
+
+    rendered = adapter.render_system_prompt(
+        system_prompt="",
+        customer_name=ctx["customer_name"],
+        menu_items=ctx["menu_items"],
+        context=ctx,
+    )
+    assert "REGLAS DE VARIACIONES Y MODIFICADORES:" in rendered
+    assert "TODOS los grupos" in rendered
+    assert "tipo de pan" in rendered.lower()
+    assert "tipo de queso" in rendered.lower()
+    assert "TODAS las opciones" in rendered
+    assert "CADA platillo" in rendered
+
+    dummy_settings = SimpleNamespace(
+        openrouter_api_key=None,
+        openrouter_base_url="https://openrouter.ai/api/v1",
+        openrouter_model="google/gemini-3.1-flash-lite",
+    )
+
+    multi_reply = adapter.generate_ai_reply(
+        incoming_text="Hola, quiero un Baguette de Pollo y una Ensalada Kiwi",
+        system_prompt="",
+        customer_name=ctx["customer_name"],
+        menu_items=ctx["menu_items"],
+        settings=dummy_settings,
+        context=ctx,
+    )
+    for expected in (
+        "Baguette de Pollo",
+        "Tipo de pan",
+        "Integral",
+        "Blanco",
+        "Ajonjolí (+$10.00)",
+        "Tipo de queso",
+        "Panela",
+        "Manchego (+$12.00)",
+        "Aguacate extra",
+        "Pan bien tostado",
+        "Ensalada Kiwi",
+        "Aderezo",
+        "César",
+        "Ranch (+$15.00)",
+        "Proteína",
+        "Pollo a la plancha",
+        "Atún",
+        "La Primavera",
+    ):
+        assert expected in multi_reply, f"Falta '{expected}' en respuesta: {multi_reply}"
+
+    combo_reply = adapter.generate_ai_reply(
+        incoming_text="Quiero un Combo Ejecutivo",
+        system_prompt="",
+        customer_name=ctx["customer_name"],
+        menu_items=ctx["menu_items"],
+        settings=dummy_settings,
+        context=ctx,
+    )
+    for expected in (
+        "Combo Ejecutivo",
+        "Elige tu Baguette",
+        "Baguette de Pollo",
+        "Tipo de pan",
+        "Integral",
+        "Tipo de queso",
+        "Manchego (+$12.00)",
+    ):
+        assert expected in combo_reply, f"Falta '{expected}' en combo_reply: {combo_reply}"
+
+    greeting = adapter.generate_ai_reply(
+        incoming_text="Hola, buenas tardes",
+        system_prompt="",
+        customer_name=ctx["customer_name"],
+        menu_items=ctx["menu_items"],
+        settings=dummy_settings,
+        context=ctx,
+    )
+    assert "Kiwi - Comida Saludable" in greeting
+
+    schedule = adapter.generate_ai_reply(
+        incoming_text="Hola, ¿cuáles son sus horarios?",
+        system_prompt="",
+        customer_name=ctx["customer_name"],
+        menu_items=ctx["menu_items"],
+        settings=dummy_settings,
+        context=ctx,
+    )
+    assert "⏰ *Horarios de Atención Kiwi:*" in schedule
+
+
+def test_tc505c_whatsapp_order_registration_enforces_required_direct_shared_and_nested_modifiers_atomically(  # noqa: E501
+    client, test_db, auth_headers
+):
+    from decimal import Decimal
+
+    now = datetime.now(timezone.utc)
+    primavera_id = _seed_primavera_branch(test_db, now)
+
+    cat_id = str(uuid.uuid4())
+    bag_id = str(uuid.uuid4())
+    cmb_id = str(uuid.uuid4())
+    test_db.execute(
+        models.product_categories.insert().values(
+            id=cat_id,
+            organization_id=ORGANIZATION_ID,
+            name="Baguettes y Combos",
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    for pid, pname, sku, price in (
+        (bag_id, "Baguette de Pollo", "BAG-505C", 13500),
+        (cmb_id, "Combo Ejecutivo", "CMB-505C", 18500),
+    ):
+        test_db.execute(
+            models.products.insert().values(
+                id=pid,
+                organization_id=ORGANIZATION_ID,
+                category_id=cat_id,
+                name=pname,
+                sku=sku,
+                station="kitchen",
+                catalog_scope="organization",
+                status="active",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        test_db.execute(
+            models.price_versions.insert().values(
+                id=str(uuid.uuid4()),
+                organization_id=ORGANIZATION_ID,
+                product_id=pid,
+                price_cents=price,
+                currency="MXN",
+                valid_from=now,
+                valid_to=None,
+                created_at=now,
+            )
+        )
+
+    pan_gid = str(uuid.uuid4())
+    test_db.execute(
+        models.modifier_groups.insert().values(
+            id=pan_gid,
+            organization_id=ORGANIZATION_ID,
+            product_id=bag_id,
+            name="Tipo de pan",
+            is_required=True,
+            minimum_selections=1,
+            maximum_selections=1,
+            included_selections=1,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    opt_integral_id = str(uuid.uuid4())
+    opt_blanco_id = str(uuid.uuid4())
+    opt_centeno_id = str(uuid.uuid4())
+    for oid, oname, order in (
+        (opt_integral_id, "Integral", 1),
+        (opt_blanco_id, "Blanco", 2),
+        (opt_centeno_id, "Centeno", 3),
+    ):
+        test_db.execute(
+            models.modifier_options.insert().values(
+                id=oid,
+                group_id=pan_gid,
+                name=oname,
+                kitchen_text=oname,
+                effect_type="addon",
+                price_delta_cents=0,
+                display_order=order,
+                status="active",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    test_db.execute(
+        models.branch_modifier_options.insert().values(
+            branch_id=primavera_id,
+            option_id=opt_centeno_id,
+            is_enabled=False,
+            price_delta_cents=None,
+            updated_at=now,
+        )
+    )
+
+    queso_set_id = str(uuid.uuid4())
+    queso_gid = str(uuid.uuid4())
+    test_db.execute(
+        models.modifier_sets.insert().values(
+            id=queso_set_id,
+            organization_id=ORGANIZATION_ID,
+            name="Set Quesos 505C",
+            station="kitchen",
+            updated_by=USER_ID,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_set_products.insert().values(
+            modifier_set_id=queso_set_id,
+            product_id=bag_id,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_groups.insert().values(
+            id=queso_gid,
+            organization_id=ORGANIZATION_ID,
+            modifier_set_id=queso_set_id,
+            name="Tipo de queso",
+            is_required=False,
+            minimum_selections=0,
+            maximum_selections=1,
+            included_selections=0,
+            display_order=2,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    opt_panela_id = str(uuid.uuid4())
+    opt_manchego_id = str(uuid.uuid4())
+    for oid, oname, delta, order in (
+        (opt_panela_id, "Panela", 0, 1),
+        (opt_manchego_id, "Manchego", 1200, 2),
+    ):
+        test_db.execute(
+            models.modifier_options.insert().values(
+                id=oid,
+                group_id=queso_gid,
+                name=oname,
+                kitchen_text=oname,
+                effect_type="addon",
+                price_delta_cents=delta,
+                display_order=order,
+                status="active",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    cmb_gid = str(uuid.uuid4())
+    opt_comp_bag_id = str(uuid.uuid4())
+    test_db.execute(
+        models.modifier_groups.insert().values(
+            id=cmb_gid,
+            organization_id=ORGANIZATION_ID,
+            product_id=cmb_id,
+            name="Elige tu Baguette",
+            is_required=True,
+            minimum_selections=1,
+            maximum_selections=1,
+            included_selections=1,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_options.insert().values(
+            id=opt_comp_bag_id,
+            group_id=cmb_gid,
+            name="Baguette de Pollo",
+            kitchen_text="Baguette de Pollo",
+            effect_type="product_component",
+            component_product_id=bag_id,
+            component_quantity=Decimal("1.000000"),
+            price_delta_cents=0,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.commit()
+
+    client.post(
+        "/api/v1/integrations/whatsapp/stores",
+        json={"branch_id": primavera_id, "external_store_id": "wa_primavera", "is_active": True},
+        headers=auth_headers,
+    )
+    cfg_resp = client.post(
+        "/api/v1/integrations/whatsapp/config",
+        json={"is_enabled": True, "auto_accept": False},
+        headers=auth_headers,
+    )
+    secret = cfg_resp.json()["webhook_secret"]
+
+    def _post_order(ext_id: str, items: list[dict]):
+        return client.post(
+            "/api/v1/integrations/whatsapp/webhook",
+            json={
+                "event_type": "NEW_ORDER",
+                "order_id": ext_id,
+                "display_id": ext_id[-4:].upper(),
+                "external_store_id": "wa_primavera",
+                "customer": {"name": "Carlos Mendoza", "phone": "3312345678"},
+                "delivery_address": "Av. Hidalgo 123",
+                "items": items,
+                "total_cents": 18500,
+                "currency": "MXN",
+            },
+            headers={"Authorization": f"Bearer {secret}"},
+        )
+
+    # 1. Missing required modifier Tipo de pan -> rejected atomically
+    r1 = _post_order(
+        "wa_505c_missing_pan",
+        [{"product_id": bag_id, "name": "Baguette de Pollo", "quantity": 1, "price_cents": 13500}],
+    )
+    assert r1.status_code == 200
+    assert r1.json()["status"] == "error_logged"
+    assert "Tipo de pan" in r1.json()["detail"]
+    assert test_db.execute(sa.select(sa.func.count()).select_from(models.orders)).scalar_one() == 0
+    assert (
+        test_db.execute(sa.select(sa.func.count()).select_from(models.order_lines)).scalar_one()
+        == 0
+    )
+
+    # 2. Disabled branch option Centeno -> rejected (missing valid required selection)
+    r2 = _post_order(
+        "wa_505c_disabled_centeno",
+        [
+            {
+                "product_id": bag_id,
+                "name": "Baguette de Pollo",
+                "quantity": 1,
+                "price_cents": 13500,
+                "modifiers": [{"option_id": opt_centeno_id, "name": "Centeno"}],
+            }
+        ],
+    )
+    assert r2.status_code == 200
+    assert r2.json()["status"] == "error_logged"
+    assert test_db.execute(sa.select(sa.func.count()).select_from(models.orders)).scalar_one() == 0
+
+    # 3. Exceeding max=1 on Tipo de queso -> rejected
+    r3 = _post_order(
+        "wa_505c_max_queso",
+        [
+            {
+                "product_id": bag_id,
+                "name": "Baguette de Pollo",
+                "quantity": 1,
+                "price_cents": 14700,
+                "modifiers": [
+                    {"option_id": opt_integral_id, "name": "Integral"},
+                    {"option_id": opt_panela_id, "name": "Panela"},
+                    {"option_id": opt_manchego_id, "name": "Manchego"},
+                ],
+            }
+        ],
+    )
+    assert r3.status_code == 200
+    assert r3.json()["status"] == "error_logged"
+    assert test_db.execute(sa.select(sa.func.count()).select_from(models.orders)).scalar_one() == 0
+
+    # 4. Combo with component Baguette de Pollo but missing nested Tipo de pan -> rejected
+    r4 = _post_order(
+        "wa_505c_missing_nested_pan",
+        [
+            {
+                "product_id": cmb_id,
+                "name": "Combo Ejecutivo",
+                "quantity": 1,
+                "price_cents": 18500,
+                "modifiers": [
+                    {
+                        "option_id": opt_comp_bag_id,
+                        "name": "Baguette de Pollo",
+                        "component_modifiers": [],
+                    }
+                ],
+            }
+        ],
+    )
+    assert r4.status_code == 200
+    assert r4.json()["status"] == "error_logged"
+    assert "Tipo de pan" in r4.json()["detail"]
+    assert test_db.execute(sa.select(sa.func.count()).select_from(models.orders)).scalar_one() == 0
+
+    # 5. Baguette with required Tipo de pan and omitted optional Tipo de queso -> accepted
+    r5 = _post_order(
+        "wa_505c_valid_baguette",
+        [
+            {
+                "product_id": bag_id,
+                "name": "Baguette de Pollo",
+                "quantity": 1,
+                "price_cents": 13500,
+                "modifiers": [{"option_id": opt_integral_id, "name": "Integral"}],
+            }
+        ],
+    )
+    assert r5.status_code == 200
+    assert r5.json()["result"]["status"] == "created"
+    line5 = (
+        test_db.execute(
+            models.order_lines.select().where(
+                models.order_lines.c.order_id == r5.json()["result"]["order_id"]
+            )
+        )
+        .mappings()
+        .first()
+    )
+    assert line5 is not None
+    assert len(line5["selected_modifiers"]) == 1
+
+    # 6. Combo with component Baguette de Pollo + nested Tipo de pan -> accepted
+    r6 = _post_order(
+        "wa_505c_valid_combo",
+        [
+            {
+                "product_id": cmb_id,
+                "name": "Combo Ejecutivo",
+                "quantity": 1,
+                "price_cents": 18500,
+                "modifiers": [
+                    {
+                        "option_id": opt_comp_bag_id,
+                        "name": "Baguette de Pollo",
+                        "component_modifiers": [{"option_id": opt_integral_id, "name": "Integral"}],
+                    }
+                ],
+            }
+        ],
+    )
+    assert r6.status_code == 200
+    assert r6.json()["result"]["status"] == "created"

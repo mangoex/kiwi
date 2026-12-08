@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import unicodedata
 import uuid
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -142,6 +143,677 @@ def normalize_mexican_phone(raw_phone: str) -> str:
     if len(digits) == 10:
         return digits
     return digits[-10:] if len(digits) > 10 else digits
+
+
+def _normalize_match_text(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", str(text or ""))
+    without_marks = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return re.sub(r"\s+", " ", without_marks.casefold()).strip()
+
+
+def _query_branch_available_product_ids(
+    session: Session,
+    organization_id: str,
+    branch_id: str | None,
+    candidate_ids: list[str],
+) -> set[str]:
+    if not candidate_ids:
+        return set()
+    rows = list(
+        session.execute(
+            sa.select(
+                models.products.c.id,
+                models.products.c.catalog_scope,
+                models.products.c.source_branch_id,
+            ).where(
+                models.products.c.id.in_(candidate_ids),
+                models.products.c.organization_id == organization_id,
+                models.products.c.status == "active",
+            )
+        )
+        .mappings()
+        .all()
+    )
+    active_ids: set[str] = set()
+    for row in rows:
+        pid = str(row["id"])
+        if (
+            branch_id
+            and str(row.get("catalog_scope") or "organization") == "branch"
+            and str(row.get("source_branch_id") or "") != branch_id
+        ):
+            continue
+        active_ids.add(pid)
+    if not branch_id or not active_ids:
+        return active_ids
+    avail_rows = list(
+        session.execute(
+            sa.select(
+                models.branch_product_availability.c.product_id,
+                models.branch_product_availability.c.is_available,
+            ).where(
+                models.branch_product_availability.c.branch_id == branch_id,
+                models.branch_product_availability.c.product_id.in_(list(active_ids)),
+            )
+        )
+        .mappings()
+        .all()
+    )
+    for av in avail_rows:
+        if av.get("is_available") is False:
+            active_ids.discard(str(av["product_id"]))
+    return active_ids
+
+
+def _fetch_group_and_option_rows(
+    session: Session,
+    organization_id: str,
+    branch_id: str | None,
+    target_pids: list[str],
+) -> tuple[
+    dict[str, list[str]],
+    list[dict[str, Any]],
+    dict[str, list[dict[str, Any]]],
+    set[str],
+]:
+    if not target_pids:
+        return {}, [], {}, set()
+
+    set_to_products: dict[str, list[str]] = {}
+    try:
+        msp_rows = list(
+            session.execute(
+                sa.select(
+                    models.modifier_set_products.c.product_id,
+                    models.modifier_set_products.c.modifier_set_id,
+                )
+                .select_from(
+                    models.modifier_set_products.join(
+                        models.modifier_sets,
+                        models.modifier_set_products.c.modifier_set_id
+                        == models.modifier_sets.c.id,
+                    )
+                )
+                .where(
+                    models.modifier_set_products.c.product_id.in_(target_pids),
+                    models.modifier_set_products.c.status == "active",
+                    models.modifier_sets.c.organization_id == organization_id,
+                    models.modifier_sets.c.status == "active",
+                )
+            )
+            .mappings()
+            .all()
+        )
+        for msp in msp_rows:
+            set_to_products.setdefault(str(msp["modifier_set_id"]), []).append(
+                str(msp["product_id"])
+            )
+    except Exception as exc:
+        logger.warning("Error consultando sets de modificadores para WhatsApp: %s", exc)
+
+    group_conds = [models.modifier_groups.c.product_id.in_(target_pids)]
+    if set_to_products:
+        group_conds.append(
+            models.modifier_groups.c.modifier_set_id.in_(list(set_to_products.keys()))
+        )
+
+    group_rows = [
+        dict(r)
+        for r in session.execute(
+            sa.select(models.modifier_groups)
+            .where(
+                models.modifier_groups.c.organization_id == organization_id,
+                models.modifier_groups.c.status == "active",
+                sa.or_(*group_conds),
+            )
+            .order_by(
+                models.modifier_groups.c.display_order.asc(),
+                models.modifier_groups.c.name.asc(),
+            )
+        )
+        .mappings()
+        .all()
+    ]
+    if not group_rows:
+        return set_to_products, [], {}, set()
+
+    group_ids = [str(g["id"]) for g in group_rows]
+    if branch_id:
+        opt_query = sa.select(
+            models.modifier_options,
+            models.branch_modifier_options.c.is_enabled.label("branch_enabled"),
+            models.branch_modifier_options.c.price_delta_cents.label("branch_price_delta_cents"),
+        ).select_from(
+            models.modifier_options.outerjoin(
+                models.branch_modifier_options,
+                sa.and_(
+                    models.branch_modifier_options.c.option_id == models.modifier_options.c.id,
+                    models.branch_modifier_options.c.branch_id == branch_id,
+                ),
+            )
+        )
+    else:
+        opt_query = sa.select(models.modifier_options)
+
+    opt_rows = [
+        dict(r)
+        for r in session.execute(
+            opt_query.where(
+                models.modifier_options.c.group_id.in_(group_ids),
+                models.modifier_options.c.status == "active",
+            ).order_by(
+                models.modifier_options.c.display_order.asc(),
+                models.modifier_options.c.name.asc(),
+            )
+        )
+        .mappings()
+        .all()
+    ]
+
+    option_ids = [str(o["id"]) for o in opt_rows]
+    legacy_ingredient_option_ids: set[str] = set()
+    if option_ids:
+        legacy_rows = list(
+            session.execute(
+                sa.select(
+                    models.ingredient_variation_products.c.add_option_id,
+                    models.ingredient_variation_products.c.remove_option_id,
+                ).where(
+                    sa.or_(
+                        models.ingredient_variation_products.c.add_option_id.in_(option_ids),
+                        models.ingredient_variation_products.c.remove_option_id.in_(option_ids),
+                    )
+                )
+            )
+            .mappings()
+            .all()
+        )
+        for lr in legacy_rows:
+            for col in ("add_option_id", "remove_option_id"):
+                if lr.get(col):
+                    legacy_ingredient_option_ids.add(str(lr[col]))
+
+    options_by_group: dict[str, list[dict[str, Any]]] = {}
+    for opt in opt_rows:
+        options_by_group.setdefault(str(opt["group_id"]), []).append(opt)
+
+    return set_to_products, group_rows, options_by_group, legacy_ingredient_option_ids
+
+
+def load_whatsapp_modifier_catalog(
+    session: Session,
+    organization_id: str,
+    branch_id: str | None,
+    product_ids: list[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Load effective modifier groups, nested component groups, extras, and comments."""
+    if product_ids is None:
+        target_pids = [
+            str(r["id"])
+            for r in session.execute(
+                sa.select(models.products.c.id).where(
+                    models.products.c.organization_id == organization_id,
+                    models.products.c.status == "active",
+                )
+            )
+            .mappings()
+            .all()
+        ]
+    else:
+        target_pids = list(dict.fromkeys(str(p).strip() for p in product_ids if str(p).strip()))
+
+    if not target_pids:
+        return {}
+
+    available_targets = _query_branch_available_product_ids(
+        session, organization_id, branch_id, target_pids
+    )
+    if not available_targets:
+        return {}
+
+    target_list = [p for p in target_pids if p in available_targets]
+    result: dict[str, dict[str, Any]] = {
+        pid: {"modifier_groups": [], "extras": [], "comments": []} for pid in target_list
+    }
+
+    set_to_products: dict[str, list[str]] = {}
+    group_rows: list[dict[str, Any]] = []
+    options_by_group: dict[str, list[dict[str, Any]]] = {}
+    legacy_option_ids: set[str] = set()
+    try:
+        set_to_products, group_rows, options_by_group, legacy_option_ids = (
+            _fetch_group_and_option_rows(session, organization_id, branch_id, target_list)
+        )
+    except Exception as exc:
+        logger.warning("Error consultando modificadores para WhatsApp: %s", exc)
+
+    # Discover referenced component products and fetch their modifier groups if not yet loaded
+    comp_candidate_ids = list(
+        dict.fromkeys(
+            str(opt["component_product_id"])
+            for opts in options_by_group.values()
+            for opt in opts
+            if str(opt.get("effect_type") or "") == "product_component"
+            and opt.get("component_product_id")
+            and str(opt["id"]) not in legacy_option_ids
+            and opt.get("branch_enabled") is not False
+        )
+    )
+    available_comp_ids = _query_branch_available_product_ids(
+        session, organization_id, branch_id, comp_candidate_ids
+    )
+    missing_comp_ids = [
+        cid for cid in comp_candidate_ids if cid in available_comp_ids and cid not in result
+    ]
+    if missing_comp_ids:
+        try:
+            comp_sets, comp_groups, comp_opts_by_group, comp_legacy_ids = (
+                _fetch_group_and_option_rows(session, organization_id, branch_id, missing_comp_ids)
+            )
+            for sid, pids in comp_sets.items():
+                existing = set_to_products.setdefault(sid, [])
+                for p in pids:
+                    if p not in existing:
+                        existing.append(p)
+            seen_gids = {str(g["id"]) for g in group_rows}
+            for cg in comp_groups:
+                if str(cg["id"]) not in seen_gids:
+                    group_rows.append(cg)
+                    seen_gids.add(str(cg["id"]))
+            for gid, opts in comp_opts_by_group.items():
+                options_by_group.setdefault(gid, opts)
+            legacy_option_ids.update(comp_legacy_ids)
+        except Exception as exc:
+            logger.warning("Error consultando modificadores de componentes para WhatsApp: %s", exc)
+
+    all_pids = list(
+        dict.fromkeys(target_list + [c for c in comp_candidate_ids if c in available_comp_ids])
+    )
+
+    extras_by_product: dict[str, list[str]] = {}
+    try:
+        var_rows = list(
+            session.execute(
+                sa.select(
+                    models.ingredient_variation_products.c.product_id,
+                    models.ingredient_variation_products.c.allow_add,
+                    models.ingredient_variation_products.c.allow_remove,
+                    models.ingredient_variation_products.c.charge_additional,
+                    models.ingredient_variation_products.c.add_price_delta_cents,
+                    models.ingredient_variations.c.add_label,
+                    models.ingredient_variations.c.remove_label,
+                )
+                .select_from(
+                    models.ingredient_variation_products.join(
+                        models.ingredient_variations,
+                        models.ingredient_variation_products.c.variation_id
+                        == models.ingredient_variations.c.id,
+                    )
+                )
+                .where(
+                    models.ingredient_variation_products.c.product_id.in_(all_pids),
+                    models.ingredient_variation_products.c.status == "active",
+                    models.ingredient_variations.c.organization_id == organization_id,
+                    models.ingredient_variations.c.status == "active",
+                )
+                .order_by(
+                    models.ingredient_variations.c.display_order.asc(),
+                    models.ingredient_variations.c.add_label.asc(),
+                )
+            )
+            .mappings()
+            .all()
+        )
+        for vr in var_rows:
+            vpid = str(vr["product_id"])
+            if vr.get("allow_add"):
+                add_lbl = str(vr["add_label"]).strip()
+                add_delta = int(vr.get("add_price_delta_cents") or 0)
+                if vr.get("charge_additional") and add_delta > 0:
+                    extras_by_product.setdefault(vpid, []).append(
+                        f"+{add_lbl} (+${add_delta / 100:,.2f})"
+                    )
+                else:
+                    extras_by_product.setdefault(vpid, []).append(f"+{add_lbl} (sin costo)")
+            if vr.get("allow_remove"):
+                rem_lbl = str(vr["remove_label"]).strip()
+                extras_by_product.setdefault(vpid, []).append(rem_lbl)
+    except Exception as exc:
+        logger.warning("Error consultando variaciones de ingredientes para WhatsApp: %s", exc)
+
+    comments_by_product: dict[str, list[str]] = {}
+    comment_norms_by_product: dict[str, set[str]] = {}
+    try:
+        cmt_rows = list(
+            session.execute(
+                sa.select(
+                    models.order_comment_products.c.product_id,
+                    models.order_comment_presets.c.text,
+                )
+                .select_from(
+                    models.order_comment_products.join(
+                        models.order_comment_presets,
+                        models.order_comment_products.c.comment_preset_id
+                        == models.order_comment_presets.c.id,
+                    )
+                )
+                .where(
+                    models.order_comment_products.c.product_id.in_(all_pids),
+                    models.order_comment_products.c.status == "active",
+                    models.order_comment_presets.c.organization_id == organization_id,
+                    models.order_comment_presets.c.status == "active",
+                )
+                .order_by(
+                    models.order_comment_presets.c.display_order.asc(),
+                    models.order_comment_presets.c.text.asc(),
+                )
+            )
+            .mappings()
+            .all()
+        )
+        for cr in cmt_rows:
+            cpid = str(cr["product_id"])
+            ctext = str(cr["text"]).strip()
+            comments_by_product.setdefault(cpid, []).append(ctext)
+            comment_norms_by_product.setdefault(cpid, set()).add(_normalize_match_text(ctext))
+    except Exception as exc:
+        logger.warning("Error consultando comentarios de pedido para WhatsApp: %s", exc)
+
+    def _build_groups_for_product(
+        pid: str,
+        *,
+        include_nested: bool,
+        nested_source: dict[str, list[dict[str, Any]]] | None = None,
+    ) -> list[dict[str, Any]]:
+        built: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        comment_norms = comment_norms_by_product.get(pid, set())
+        for g in group_rows:
+            gid = str(g["id"])
+            if gid in seen_ids:
+                continue
+            target_for_group: set[str] = set()
+            if g.get("product_id"):
+                target_for_group.add(str(g["product_id"]))
+            if g.get("modifier_set_id"):
+                target_for_group.update(set_to_products.get(str(g["modifier_set_id"]), []))
+            if pid not in target_for_group:
+                continue
+
+            raw_opts = options_by_group.get(gid) or []
+            resolved_opts: list[dict[str, Any]] = []
+            for opt in raw_opts:
+                oid = str(opt["id"])
+                if oid in legacy_option_ids:
+                    continue
+                if opt.get("branch_enabled") is False:
+                    continue
+                effect_type = str(opt.get("effect_type") or "addon")
+                opt_name = str(opt["name"])
+                if (
+                    effect_type == "preset_instruction"
+                    and _normalize_match_text(opt_name) in comment_norms
+                ):
+                    continue
+                comp_pid = (
+                    str(opt["component_product_id"]) if opt.get("component_product_id") else None
+                )
+                if effect_type == "product_component":
+                    if not include_nested:
+                        continue
+                    if not comp_pid or comp_pid not in available_comp_ids:
+                        continue
+
+                if effect_type == "preset_instruction":
+                    delta = 0
+                elif opt.get("branch_price_delta_cents") is not None:
+                    delta = int(opt["branch_price_delta_cents"])
+                else:
+                    delta = int(opt.get("price_delta_cents") or 0)
+
+                opt_txt = f"{opt_name} (+${delta / 100:,.2f})" if delta > 0 else opt_name
+                nested_groups: list[dict[str, Any]] = []
+                if effect_type == "product_component" and comp_pid and nested_source is not None:
+                    nested_groups = nested_source.get(comp_pid, [])
+                    if nested_groups:
+                        nested_summary = "; ".join(ng["formatted"] for ng in nested_groups)
+                        opt_txt += f" [al elegir también preguntar: {nested_summary}]"
+
+                resolved_opts.append(
+                    {
+                        "id": oid,
+                        "name": opt_name,
+                        "effect_type": effect_type,
+                        "price_delta_cents": delta,
+                        "component_product_id": comp_pid,
+                        "component_modifier_groups": nested_groups,
+                        "formatted": opt_txt,
+                    }
+                )
+
+            if not resolved_opts:
+                continue
+
+            min_sel = int(g.get("minimum_selections") or 0)
+            max_sel = max(1, int(g.get("maximum_selections") or 1))
+            incl_sel = int(g.get("included_selections") or 0)
+            is_req = bool(g.get("is_required")) or min_sel > 0
+            effective_min = max(1, min_sel) if is_req else min_sel
+            req_txt = (
+                f"OBLIGATORIO (mín {effective_min}, máx {max_sel})"
+                if is_req
+                else f"opcional (máx {max_sel})"
+            )
+            incl_txt = f", {incl_sel} incluida(s)" if incl_sel > 0 else ""
+            formatted_group = (
+                f"{g['name']} [{req_txt}{incl_txt}]: "
+                f"{', '.join(o['formatted'] for o in resolved_opts)}"
+            )
+            seen_ids.add(gid)
+            built.append(
+                {
+                    "id": gid,
+                    "name": str(g["name"]),
+                    "is_required": is_req,
+                    "minimum_selections": effective_min,
+                    "maximum_selections": max_sel,
+                    "included_selections": incl_sel,
+                    "display_order": int(g.get("display_order") or 0),
+                    "options": resolved_opts,
+                    "formatted": formatted_group,
+                }
+            )
+
+        built.sort(key=lambda item: (item["display_order"], item["name"]))
+        return built
+
+    base_groups_by_comp = {
+        cid: _build_groups_for_product(cid, include_nested=False)
+        for cid in available_comp_ids
+    }
+    for pid in target_list:
+        result[pid] = {
+            "modifier_groups": _build_groups_for_product(
+                pid, include_nested=True, nested_source=base_groups_by_comp
+            ),
+            "extras": extras_by_product.get(pid, []),
+            "comments": comments_by_product.get(pid, []),
+        }
+    return result
+
+
+def _match_catalog_products_in_text(
+    incoming_text: str,
+    menu_catalog: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    norm_text = _normalize_match_text(incoming_text)
+    if not norm_text or not menu_catalog:
+        return []
+
+    candidates: list[tuple[str, dict[str, Any]]] = []
+    for prod in menu_catalog:
+        pname = _normalize_match_text(str(prod.get("name") or ""))
+        if pname:
+            candidates.append((pname, prod))
+    candidates.sort(key=lambda item: (-len(item[0]), item[0]))
+
+    occupied: list[tuple[int, int]] = []
+    matched: list[tuple[int, dict[str, Any]]] = []
+    seen_ids: set[str] = set()
+
+    for norm_name, prod in candidates:
+        pid = str(prod.get("id") or norm_name)
+        if pid in seen_ids:
+            continue
+        tokens = norm_name.split()
+        if not tokens:
+            continue
+        first_pat = re.escape(tokens[0]) + (r"(?:s|es)?" if len(tokens[0]) >= 4 else "")
+        rest_pats = [re.escape(tok) for tok in tokens[1:]]
+        full_pat = r"\s+".join([first_pat, *rest_pats])
+        regex = re.compile(rf"(?<!\w){full_pat}(?!\w)")
+        for m in regex.finditer(norm_text):
+            start, end = m.span()
+            if any(not (end <= o_start or start >= o_end) for o_start, o_end in occupied):
+                continue
+            occupied.append((start, end))
+            matched.append((start, prod))
+            seen_ids.add(pid)
+            break
+
+    matched.sort(key=lambda item: item[0])
+    return [prod for _, prod in matched]
+
+
+def validate_whatsapp_line_modifiers(
+    session: Session,
+    organization_id: str,
+    branch_id: str | None,
+    product_id: str,
+    product_name: str,
+    selected_modifiers: list[Any] | None,
+    *,
+    allow_product_components: bool = True,
+) -> None:
+    """Enforce required modifier groups and max selection limits for a WhatsApp order line."""
+    from ..operations import BusinessError
+
+    catalog = load_whatsapp_modifier_catalog(
+        session, organization_id, branch_id, [str(product_id)]
+    )
+    prod_entry = catalog.get(str(product_id))
+    if not prod_entry:
+        return
+    groups: list[dict[str, Any]] = prod_entry.get("modifier_groups") or []
+    if not groups:
+        return
+
+    group_by_id: dict[str, dict[str, Any]] = {g["id"]: g for g in groups}
+    group_by_norm_name: dict[str, dict[str, Any]] = {
+        _normalize_match_text(g["name"]): g for g in groups
+    }
+    option_by_id: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    options_by_group_and_name: dict[tuple[str, str], dict[str, Any]] = {}
+    options_by_norm_name: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+
+    for g in groups:
+        for opt in g["options"]:
+            option_by_id[opt["id"]] = (g, opt)
+            norm_opt = _normalize_match_text(opt["name"])
+            options_by_group_and_name[(g["id"], norm_opt)] = opt
+            options_by_norm_name.setdefault(norm_opt, []).append((g, opt))
+
+    counts: dict[str, int] = {g["id"]: 0 for g in groups}
+    component_checks: list[tuple[dict[str, Any], list[Any]]] = []
+
+    for sel in selected_modifiers or []:
+        if isinstance(sel, str):
+            sel_opt_id = ""
+            sel_group_id = ""
+            sel_group_name = ""
+            sel_opt_name = sel.strip()
+            raw_comp_mods: list[Any] = []
+        elif isinstance(sel, Mapping):
+            sel_opt_id = str(sel.get("option_id") or sel.get("id") or "").strip()
+            sel_group_id = str(sel.get("group_id") or "").strip()
+            sel_group_name = str(sel.get("group_name") or sel.get("group") or "").strip()
+            sel_opt_name = str(
+                sel.get("name") or sel.get("option_name") or sel.get("option") or ""
+            ).strip()
+            comp_val = sel.get("component_modifiers")
+            raw_comp_mods = comp_val if isinstance(comp_val, list) else []
+        else:
+            continue
+
+        matched_group: dict[str, Any] | None = None
+        matched_opt: dict[str, Any] | None = None
+
+        if sel_opt_id and sel_opt_id in option_by_id:
+            cand_group, cand_opt = option_by_id[sel_opt_id]
+            if not sel_group_id or cand_group["id"] == sel_group_id:
+                matched_group, matched_opt = cand_group, cand_opt
+        elif sel_opt_name:
+            norm_opt = _normalize_match_text(sel_opt_name)
+            target_gid: str | None = None
+            if sel_group_id and sel_group_id in group_by_id:
+                target_gid = sel_group_id
+            elif sel_group_name:
+                norm_gname = _normalize_match_text(sel_group_name)
+                if norm_gname in group_by_norm_name:
+                    target_gid = group_by_norm_name[norm_gname]["id"]
+
+            if target_gid is not None:
+                cand_opt_opt = options_by_group_and_name.get((target_gid, norm_opt))
+                if cand_opt_opt is not None:
+                    matched_group, matched_opt = group_by_id[target_gid], cand_opt_opt
+            else:
+                cands = options_by_norm_name.get(norm_opt, [])
+                if cands:
+                    matched_group, matched_opt = cands[0]
+
+        if matched_group is not None and matched_opt is not None:
+            counts[matched_group["id"]] += 1
+            if (
+                matched_opt.get("effect_type") == "product_component"
+                and matched_opt.get("component_product_id")
+                and allow_product_components
+            ):
+                component_checks.append((matched_opt, raw_comp_mods))
+
+    missing_groups: list[str] = []
+    for g in groups:
+        cnt = counts[g["id"]]
+        max_sel = int(g["maximum_selections"])
+        min_sel = int(g["minimum_selections"])
+        if cnt > max_sel:
+            raise BusinessError(
+                "modifier_group_maximum_exceeded",
+                f"El grupo '{g['name']}' de '{product_name}' permite máximo {max_sel} "
+                "selección(es).",
+            )
+        if g["is_required"] and cnt < min_sel:
+            opts_preview = ", ".join(o["formatted"] for o in g["options"])
+            missing_groups.append(f"{g['name']} (opciones: {opts_preview})")
+
+    if missing_groups:
+        raise BusinessError(
+            "whatsapp_required_modifiers_missing",
+            f"Faltan modificadores obligatorios para '{product_name}': "
+            f"{'; '.join(missing_groups)}",
+        )
+
+    for comp_opt, raw_comp_mods in component_checks:
+        comp_pid = str(comp_opt["component_product_id"])
+        comp_name = str(comp_opt["name"])
+        validate_whatsapp_line_modifiers(
+            session,
+            organization_id,
+            branch_id,
+            comp_pid,
+            comp_name,
+            raw_comp_mods,
+            allow_product_components=False,
+        )
 
 
 class WhatsAppAdapter(IOrderChannelAdapter):
@@ -340,6 +1012,7 @@ class WhatsAppAdapter(IOrderChannelAdapter):
         # Fetch active branches with schedules and current open/closed status
         branches_str = ""
         order_branch_closed: bool | None = None
+        order_branch_id: str | None = None
         try:
             branch_rows = list(
                 session.execute(
@@ -416,6 +1089,7 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                         )
                     is_order_branch = _is_whatsapp_order_branch(b)
                     if is_order_branch:
+                        order_branch_id = bid
                         order_branch_closed = not bool(sched_status["is_open_now"])
                         order_scope_txt = " | Pedidos por WhatsApp: DISPONIBLE"
                     else:
@@ -428,6 +1102,8 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                         f"Estado: {status_txt} | Horario: {sched_status['schedule_summary']}"
                         f"{order_scope_txt}"
                     )
+                if order_branch_id is None:
+                    order_branch_id = str(branch_rows[0]["id"])
                 branches_str = "\n".join(b_lines)
         except Exception as exc:
             logger.warning("Error consultando sucursales para WhatsApp: %s", exc)
@@ -436,6 +1112,7 @@ class WhatsAppAdapter(IOrderChannelAdapter):
 
         # Fetch full active menu with categories and official prices
         menu_items_str = ""
+        menu_catalog: list[dict[str, Any]] = []
         try:
             prod_rows = list(
                 session.execute(
@@ -443,6 +1120,8 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                         models.products.c.id,
                         models.products.c.name,
                         models.products.c.description,
+                        models.products.c.catalog_scope,
+                        models.products.c.source_branch_id,
                         models.product_categories.c.name.label("category_name"),
                         models.product_categories.c.display_order.label("cat_order"),
                     )
@@ -465,6 +1144,14 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                 .mappings()
                 .all()
             )
+            if prod_rows and order_branch_id:
+                avail_ids = _query_branch_available_product_ids(
+                    session,
+                    organization_id,
+                    order_branch_id,
+                    [str(r["id"]) for r in prod_rows],
+                )
+                prod_rows = [r for r in prod_rows if str(r["id"]) in avail_ids]
 
             price_map: dict[str, int] = {}
             if prod_rows:
@@ -491,210 +1178,9 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                     if pid not in price_map and pr["price_cents"] is not None:
                         price_map[pid] = int(pr["price_cents"])
 
-                # Load modifier groups (direct + shared modifier sets), options,
-                # ingredient variations, and order comment presets in batch.
-                set_to_products: dict[str, list[str]] = {}
-                try:
-                    msp_rows = list(
-                        session.execute(
-                            sa.select(
-                                models.modifier_set_products.c.product_id,
-                                models.modifier_set_products.c.modifier_set_id,
-                            )
-                            .select_from(
-                                models.modifier_set_products.join(
-                                    models.modifier_sets,
-                                    models.modifier_set_products.c.modifier_set_id
-                                    == models.modifier_sets.c.id,
-                                )
-                            )
-                            .where(
-                                models.modifier_set_products.c.product_id.in_(prod_ids),
-                                models.modifier_set_products.c.status == "active",
-                                models.modifier_sets.c.organization_id == organization_id,
-                                models.modifier_sets.c.status == "active",
-                            )
-                        )
-                        .mappings()
-                        .all()
-                    )
-                    for msp in msp_rows:
-                        set_to_products.setdefault(str(msp["modifier_set_id"]), []).append(
-                            str(msp["product_id"])
-                        )
-                except Exception as exc:
-                    logger.warning("Error consultando sets de modificadores para WhatsApp: %s", exc)
-
-                groups_by_product: dict[str, list[str]] = {}
-                try:
-                    group_conds = [models.modifier_groups.c.product_id.in_(prod_ids)]
-                    if set_to_products:
-                        group_conds.append(
-                            models.modifier_groups.c.modifier_set_id.in_(
-                                list(set_to_products.keys())
-                            )
-                        )
-                    group_rows = list(
-                        session.execute(
-                            sa.select(models.modifier_groups)
-                            .where(
-                                models.modifier_groups.c.organization_id == organization_id,
-                                models.modifier_groups.c.status == "active",
-                                sa.or_(*group_conds),
-                            )
-                            .order_by(
-                                models.modifier_groups.c.display_order.asc(),
-                                models.modifier_groups.c.name.asc(),
-                            )
-                        )
-                        .mappings()
-                        .all()
-                    )
-                    options_by_group: dict[str, list[str]] = {}
-                    if group_rows:
-                        group_ids = [str(g["id"]) for g in group_rows]
-                        opt_rows = list(
-                            session.execute(
-                                sa.select(models.modifier_options)
-                                .where(
-                                    models.modifier_options.c.group_id.in_(group_ids),
-                                    models.modifier_options.c.status == "active",
-                                )
-                                .order_by(
-                                    models.modifier_options.c.display_order.asc(),
-                                    models.modifier_options.c.name.asc(),
-                                )
-                            )
-                            .mappings()
-                            .all()
-                        )
-                        for opt in opt_rows:
-                            delta = int(opt.get("price_delta_cents") or 0)
-                            opt_txt = str(opt["name"])
-                            if delta > 0:
-                                opt_txt += f" (+${delta / 100:,.2f})"
-                            options_by_group.setdefault(str(opt["group_id"]), []).append(opt_txt)
-
-                    for g in group_rows:
-                        gid = str(g["id"])
-                        opts = options_by_group.get(gid) or []
-                        if not opts:
-                            continue
-                        min_sel = int(g.get("minimum_selections") or 0)
-                        max_sel = int(g.get("maximum_selections") or 1)
-                        incl_sel = int(g.get("included_selections") or 0)
-                        is_req = bool(g.get("is_required")) or min_sel > 0
-                        req_txt = (
-                            f"OBLIGATORIO (mín {max(1, min_sel)}, máx {max(1, max_sel)})"
-                            if is_req
-                            else f"opcional (máx {max(1, max_sel)})"
-                        )
-                        incl_txt = f", {incl_sel} incluida(s)" if incl_sel > 0 else ""
-                        formatted_group = f"{g['name']} [{req_txt}{incl_txt}]: {', '.join(opts)}"
-                        target_pids: list[str] = []
-                        if g.get("product_id"):
-                            target_pids.append(str(g["product_id"]))
-                        if g.get("modifier_set_id"):
-                            target_pids.extend(
-                                set_to_products.get(str(g["modifier_set_id"]), [])
-                            )
-                        for tpid in target_pids:
-                            groups_by_product.setdefault(tpid, []).append(formatted_group)
-                except Exception as exc:
-                    logger.warning("Error consultando modificadores para WhatsApp: %s", exc)
-
-                extras_by_product: dict[str, list[str]] = {}
-                try:
-                    var_rows = list(
-                        session.execute(
-                            sa.select(
-                                models.ingredient_variation_products.c.product_id,
-                                models.ingredient_variation_products.c.allow_add,
-                                models.ingredient_variation_products.c.allow_remove,
-                                models.ingredient_variation_products.c.charge_additional,
-                                models.ingredient_variation_products.c.add_price_delta_cents,
-                                models.ingredient_variations.c.add_label,
-                                models.ingredient_variations.c.remove_label,
-                            )
-                            .select_from(
-                                models.ingredient_variation_products.join(
-                                    models.ingredient_variations,
-                                    models.ingredient_variation_products.c.variation_id
-                                    == models.ingredient_variations.c.id,
-                                )
-                            )
-                            .where(
-                                models.ingredient_variation_products.c.product_id.in_(prod_ids),
-                                models.ingredient_variation_products.c.status == "active",
-                                models.ingredient_variations.c.organization_id == organization_id,
-                                models.ingredient_variations.c.status == "active",
-                            )
-                            .order_by(
-                                models.ingredient_variations.c.display_order.asc(),
-                                models.ingredient_variations.c.add_label.asc(),
-                            )
-                        )
-                        .mappings()
-                        .all()
-                    )
-                    for vr in var_rows:
-                        vpid = str(vr["product_id"])
-                        if vr.get("allow_add"):
-                            add_lbl = str(vr["add_label"]).strip()
-                            add_delta = int(vr.get("add_price_delta_cents") or 0)
-                            if vr.get("charge_additional") and add_delta > 0:
-                                extras_by_product.setdefault(vpid, []).append(
-                                    f"+{add_lbl} (+${add_delta / 100:,.2f})"
-                                )
-                            else:
-                                extras_by_product.setdefault(vpid, []).append(
-                                    f"+{add_lbl} (sin costo)"
-                                )
-                        if vr.get("allow_remove"):
-                            rem_lbl = str(vr["remove_label"]).strip()
-                            extras_by_product.setdefault(vpid, []).append(rem_lbl)
-                except Exception as exc:
-                    logger.warning(
-                        "Error consultando variaciones de ingredientes para WhatsApp: %s", exc
-                    )
-
-                comments_by_product: dict[str, list[str]] = {}
-                try:
-                    cmt_rows = list(
-                        session.execute(
-                            sa.select(
-                                models.order_comment_products.c.product_id,
-                                models.order_comment_presets.c.text,
-                            )
-                            .select_from(
-                                models.order_comment_products.join(
-                                    models.order_comment_presets,
-                                    models.order_comment_products.c.comment_preset_id
-                                    == models.order_comment_presets.c.id,
-                                )
-                            )
-                            .where(
-                                models.order_comment_products.c.product_id.in_(prod_ids),
-                                models.order_comment_products.c.status == "active",
-                                models.order_comment_presets.c.organization_id == organization_id,
-                                models.order_comment_presets.c.status == "active",
-                            )
-                            .order_by(
-                                models.order_comment_presets.c.display_order.asc(),
-                                models.order_comment_presets.c.text.asc(),
-                            )
-                        )
-                        .mappings()
-                        .all()
-                    )
-                    for cr in cmt_rows:
-                        comments_by_product.setdefault(str(cr["product_id"]), []).append(
-                            str(cr["text"]).strip()
-                        )
-                except Exception as exc:
-                    logger.warning(
-                        "Error consultando comentarios de pedido para WhatsApp: %s", exc
-                    )
+                catalog_mods = load_whatsapp_modifier_catalog(
+                    session, organization_id, order_branch_id, prod_ids
+                )
 
                 by_category: dict[str, list[str]] = {}
                 for r in prod_rows:
@@ -707,18 +1193,33 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                         f" — ${price_cents / 100:,.2f} MXN" if price_cents is not None else ""
                     )
                     desc_txt = f" ({pdesc})" if pdesc else ""
-                    var_parts: list[str] = []
-                    if pid in groups_by_product:
-                        var_parts.extend(groups_by_product[pid])
-                    if pid in extras_by_product:
-                        var_parts.append(
-                            f"Extras/Ingredientes: {', '.join(extras_by_product[pid])}"
-                        )
-                    if pid in comments_by_product:
-                        var_parts.append(f"Comentarios: {', '.join(comments_by_product[pid])}")
+                    mods_entry = catalog_mods.get(
+                        pid, {"modifier_groups": [], "extras": [], "comments": []}
+                    )
+                    mod_groups = mods_entry["modifier_groups"]
+                    extras = mods_entry["extras"]
+                    comments = mods_entry["comments"]
+
+                    var_parts: list[str] = [g["formatted"] for g in mod_groups]
+                    if extras:
+                        var_parts.append(f"Extras/Ingredientes: {', '.join(extras)}")
+                    if comments:
+                        var_parts.append(f"Comentarios: {', '.join(comments)}")
                     var_txt = f"\n  ↳ Variaciones: {' | '.join(var_parts)}" if var_parts else ""
                     by_category.setdefault(cat, []).append(
                         f"• {pname}{price_txt}{desc_txt}{var_txt}"
+                    )
+                    menu_catalog.append(
+                        {
+                            "id": pid,
+                            "name": pname,
+                            "category": cat,
+                            "description": pdesc,
+                            "price_cents": price_cents,
+                            "modifier_groups": mod_groups,
+                            "extras": extras,
+                            "comments": comments,
+                        }
                     )
 
                 cat_blocks = []
@@ -745,7 +1246,7 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                             models.integration_webhook_logs.c.provider == "WHATSAPP",
                         )
                         .order_by(models.integration_webhook_logs.c.created_at.desc())
-                        .limit(40)
+                        .limit(60)
                     )
                     .mappings()
                     .all()
@@ -770,7 +1271,7 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                                 skipped_current = True
                                 continue
                             turns.append({"role": "user", "content": msg_text})
-                    if len(turns) >= 10:
+                    if len(turns) >= 16:
                         break
                 conversation_history = list(reversed(turns))
             except Exception as exc:
@@ -792,8 +1293,10 @@ class WhatsAppAdapter(IOrderChannelAdapter):
             "favorite_dishes": favorite_dishes_str,
             "past_orders": past_orders_str,
             "menu_items": menu_items_str,
+            "menu_catalog": menu_catalog,
             "branches": branches_str,
             "active_branch": branches_str,
+            "order_branch_id": order_branch_id,
             "order_branch_name": _WHATSAPP_ORDER_BRANCH_NAME,
             "order_branch_closed": order_branch_closed,
             "default_prep_time_minutes": str(default_prep_time_minutes),
@@ -898,15 +1401,27 @@ class WhatsAppAdapter(IOrderChannelAdapter):
             f"y modalidad recoger en {_WHATSAPP_ORDER_BRANCH_NAME} o a domicilio) sin rechazar el "
             "pedido.\n\n"
             "- REGLAS DE VARIACIONES Y MODIFICADORES:\n"
-            "  * Cuando el cliente pida un platillo que tenga '↳ Variaciones:', revisa sus "
-            "grupos, extras y comentarios antes de confirmar el platillo.\n"
-            "  * SIEMPRE debes preguntar al cliente todas las selecciones OBLIGATORIAS que aún "
-            "no haya especificado (por ejemplo: aderezo, proteína, tamaño, tipo de leche o "
-            "guarnición), indicándole las opciones disponibles y su costo extra si aplica.\n"
-            "  * Ofrece de forma amable los extras/ingredientes o comentarios disponibles "
-            "cuando sean relevantes para personalizar su platillo.\n"
-            "  * No des por cerrado ni confirmado un platillo mientras falte elegir alguna "
-            "variación OBLIGATORIA.\n\n"
+            "  * Cuando el cliente pida uno o más platillos que tengan '↳ Variaciones:', "
+            "revisa TODOS sus grupos de modificadores, extras/ingredientes y comentarios "
+            "antes de confirmar el pedido.\n"
+            "  * SIEMPRE debes preguntar al cliente por TODOS los grupos de modificadores "
+            "configurados para CADA platillo que aún no haya elegido —tanto las selecciones "
+            "OBLIGATORIAS como los grupos opcionales de personalización (por ejemplo: tipo de "
+            "pan, tipo de queso, aderezo, proteína, tamaño, tipo de leche o guarnición).\n"
+            "  * Para cada grupo, enumera TODAS las opciones disponibles exactamente como "
+            "aparecen en el menú (indicando mínimo/máximo y su costo extra cuando aplique), "
+            "sin omitir ni resumir opciones.\n"
+            "  * Si una opción elegida o disponible incluye modificadores anidados "
+            "('al elegir también preguntar'), pregunta también TODOS sus grupos y opciones "
+            "antes de confirmar.\n"
+            "  * Pregunta también de forma amable por los Extras/Ingredientes y Comentarios "
+            "disponibles cuando existan para el platillo.\n"
+            "  * En pedidos con varios platillos o varias piezas de un mismo platillo, "
+            "pregunta y confirma los modificadores de CADA platillo/pieza por separado.\n"
+            "  * Respeta si el cliente indica explícitamente que no desea un grupo opcional "
+            "(por ejemplo 'sin queso'), y nunca des por cerrado ni confirmado un platillo "
+            "mientras falte elegir alguna variación OBLIGATORIA o quede un grupo configurado "
+            "sin preguntar.\n\n"
             f"- MENÚ OFICIAL ACTIVO CON PRECIOS Y VARIACIONES:\n{menu_str}\n"
             "============================================================"
         )
@@ -947,7 +1462,7 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                     settings, "openrouter_base_url", "https://openrouter.ai/api/v1"
                 ).rstrip("/")
                 messages: list[dict[str, str]] = [{"role": "system", "content": rendered_prompt}]
-                for turn in history[-10:]:
+                for turn in history[-16:]:
                     if (
                         isinstance(turn, dict)
                         and turn.get("role") in ("user", "assistant")
@@ -960,7 +1475,7 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                     "model": getattr(settings, "openrouter_model", "google/gemini-3.1-flash-lite"),
                     "messages": messages,
                     "temperature": 0.3,
-                    "max_tokens": 700,
+                    "max_tokens": 1200,
                 }
                 req = Request(
                     f"{base_url}/chat/completions",
@@ -1063,6 +1578,73 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                 f"ℹ️ {_LAUNCH_ORDER_SCOPE_NOTICE}\n\n"
                 f"¿Deseas levantar un pedido para *{_WHATSAPP_ORDER_BRANCH_NAME}* "
                 "(para recoger o a domicilio)?"
+            )
+        raw_catalog = ctx.get("menu_catalog")
+        menu_catalog = raw_catalog if isinstance(raw_catalog, list) else []
+        matched_products = _match_catalog_products_in_text(incoming_text, menu_catalog)
+        matched_with_mods = [
+            prod
+            for prod in matched_products
+            if prod.get("modifier_groups") or prod.get("extras") or prod.get("comments")
+        ]
+        if matched_with_mods:
+            prod_blocks: list[str] = []
+            for prod in matched_with_mods:
+                lines = [f"*{prod['name']}:*"]
+                for grp in prod.get("modifier_groups", []):
+                    req_label = (
+                        f"OBLIGATORIO (mín {grp['minimum_selections']}, "
+                        f"máx {grp['maximum_selections']})"
+                        if grp.get("is_required")
+                        else f"Opcional (máx {grp['maximum_selections']})"
+                    )
+                    opts_str = ", ".join(
+                        f"{opt['name']} (+${int(opt.get('price_delta_cents') or 0) / 100:,.2f})"
+                        if int(opt.get("price_delta_cents") or 0) > 0
+                        else str(opt["name"])
+                        for opt in grp.get("options", [])
+                    )
+                    lines.append(f"  • *{grp['name']}* [{req_label}]: {opts_str}")
+                    for opt in grp.get("options", []):
+                        for ng in opt.get("component_modifier_groups") or []:
+                            ng_req = (
+                                f"OBLIGATORIO (mín {ng['minimum_selections']}, "
+                                f"máx {ng['maximum_selections']})"
+                                if ng.get("is_required")
+                                else f"Opcional (máx {ng['maximum_selections']})"
+                            )
+                            ng_opts = ", ".join(
+                                no["formatted"] for no in ng.get("options", [])
+                            )
+                            lines.append(
+                                f"    ↳ Si eliges *{opt['name']}*, elige *{ng['name']}* "
+                                f"[{ng_req}]: {ng_opts}"
+                            )
+                if prod.get("extras"):
+                    lines.append(
+                        f"  • *Extras/Ingredientes opcionales:* {', '.join(prod['extras'])}"
+                    )
+                if prod.get("comments"):
+                    lines.append(
+                        f"  • *Comentarios disponibles:* {', '.join(prod['comments'])}"
+                    )
+                prod_blocks.append("\n".join(lines))
+
+            closed_note = (
+                f"\n\n⏰ La sucursal *{_WHATSAPP_ORDER_BRANCH_NAME}* se encuentra cerrada en este "
+                "momento, pero con gusto levanto y registro tu pedido de una vez para que lo "
+                "consideren en cuanto abran."
+                if order_branch_closed
+                else ""
+            )
+            details_block = "\n\n".join(prod_blocks)
+            return (
+                f"¡Con gusto{greeting_name}! 🥑 Para preparar tu pedido tal como lo quieres, "
+                "por favor confírmame estas opciones para cada platillo:\n\n"
+                f"{details_block}{closed_note}\n\n"
+                f"ℹ️ {_LAUNCH_ORDER_SCOPE_NOTICE}\n\n"
+                f"Indícame tus selecciones y si prefieres recoger en "
+                f"*{_WHATSAPP_ORDER_BRANCH_NAME}* o entrega a domicilio."
             )
         if any(w in text_lower for w in ("hola", "buen", "buenas", "que tal", "qué tal", "inicio")):
             if has_known_name:
