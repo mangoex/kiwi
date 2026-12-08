@@ -66,7 +66,7 @@ export default function OperationalHistory({access}:{access:BranchFinancialAcces
     </section><section className="orders-history-detail" aria-label="Pedido atendido">
       {selected ? <><h2>{selected.folio}</h2><p>{selected.status} · {selected.payment_status==='CONFIRMED'?'Pagado':'Pago pendiente'}</p>
         <ul>{selected.lines.map(line=><li key={line.id}>{line.quantity} × {line.product_name} · {formatMxnCents(line.line_total_cents)}
-          {line.line_notes && <p>{line.line_notes}</p>}{line.selected_modifiers.map((modifier,index)=><p key={index}>{String(modifier.kitchen_text || modifier.option_name || modifier.text || '')}</p>)}</li>)}</ul>
+          {line.line_notes && <p>{line.line_notes}</p>}{line.selected_modifiers.flatMap((modifier,index)=>[<p key={index}>{String(modifier.kitchen_text || modifier.option_name || modifier.text || '')}</p>, ...(Array.isArray(modifier.component_modifiers) ? (modifier.component_modifiers as Array<Record<string, unknown>>).map((child, childIndex) => <p key={`${index}-${childIndex}`} style={{ paddingLeft: '12px' }}>↳ {String(child.kitchen_text || child.option_name || child.text || '')}</p>) : [])])}</li>)}</ul>
         <p>Total de este pedido: {formatMxnCents(selected.total_cents)}</p>
         {selected.editable && hasPermission('orders.amend') && <Button onClick={()=>navigate(`/pos/orders/${encodeURIComponent(selected.id)}/edit?version=${selected.version}`)}>Editar pedido</Button>}
         {selected.payment_status==='PENDING' && hasPermission('payments.confirm') && <Button disabled={!register} onClick={()=>setPay(true)}>Cobrar pedido</Button>}

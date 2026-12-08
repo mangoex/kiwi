@@ -116,14 +116,23 @@ export function buildTicketPrintData(
     const name = l.product_name || l.productName || 'PRODUCTO';
     const total = l.line_total_cents ?? l.total_cents ?? 0;
     const modifiers: string[] = [];
+    const appendModifier = (mod: Record<string, unknown> | string, depth = 0): void => {
+      if (typeof mod === 'string') {
+        if (mod) modifiers.push(depth > 0 ? `- ${mod}` : mod);
+        return;
+      }
+      if (!mod || typeof mod !== 'object') return;
+      const text = (mod.kitchen_text || mod.text || mod.name || mod.option_name || '') as string;
+      if (text) modifiers.push(depth > 0 ? `- ${text}` : text);
+      if (Array.isArray(mod.component_modifiers)) {
+        for (const child of mod.component_modifiers as Array<Record<string, unknown> | string>) {
+          appendModifier(child, depth + 1);
+        }
+      }
+    };
     if (Array.isArray(l.selected_modifiers)) {
       for (const mod of l.selected_modifiers) {
-        if (typeof mod === 'string') {
-          modifiers.push(mod);
-        } else if (mod && typeof mod === 'object') {
-          const text = (mod.kitchen_text || mod.text || mod.name || mod.option_name || '') as string;
-          if (text) modifiers.push(text);
-        }
+        appendModifier(mod, 0);
       }
     }
     return {

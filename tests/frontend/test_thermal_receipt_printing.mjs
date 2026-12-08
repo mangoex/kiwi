@@ -308,6 +308,64 @@ try {
   const adminPrintAreasContent = readFileSync(join(root, 'apps/admin-web/src/features/printing/PrintAreasManager.tsx'), 'utf8');
   assert.ok(adminPrintAreasContent.includes('/print-routing'), 'PrintAreasManager.tsx debe sincronizar con /api/v1/print-routing');
 
+  console.log('6. Probando sub-modificadores anidados (component_modifiers) en comanda y ticket...');
+  const nestedComboOrder = {
+    folio: 'SUC06-000130',
+    order_number: 30,
+    service_type: 'takeout',
+    total_cents: 30500,
+    created_at: '2026-12-07T16:35:00Z',
+    lines: [
+      {
+        product_id: 'combo-kyoto',
+        product_name: 'COMBO KYOTO',
+        category_name: 'COMBOS',
+        station: 'kitchen',
+        quantity: 1,
+        unit_price_cents: 12000,
+        line_total_cents: 12000,
+        selected_modifiers: [
+          {
+            option_name: 'KYOTO SANDO',
+            kitchen_text: 'KYOTO SANDO',
+            component_modifiers: [
+              { option_name: 'CHIPOTLE', kitchen_text: 'CHIPOTLE' },
+              { option_name: 'MANCHEGUITO', kitchen_text: 'MANCHEGUITO' },
+            ],
+          },
+          { option_name: 'JUGO NARANJA MINI', kitchen_text: 'JUGO NARANJA MINI' },
+        ],
+      },
+      {
+        product_id: 'combo-premium',
+        product_name: 'COMBO PREMIUM',
+        category_name: 'COMBOS',
+        station: 'kitchen',
+        quantity: 1,
+        unit_price_cents: 18500,
+        line_total_cents: 18500,
+        selected_modifiers: [
+          {
+            option_name: 'MEDIO BAGUETTE CHAMPIÑON',
+            kitchen_text: 'MEDIO BAGUETTE CHAMPIÑON',
+            component_modifiers: [{ option_name: 'INTEGRAL', kitchen_text: 'INTEGRAL' }],
+          },
+        ],
+      },
+    ],
+  };
+
+  const nestedKitchen = buildKitchenPrintData(nestedComboOrder);
+  const nestedKitchenText = formatKitchenText(nestedKitchen, 42);
+  assert.ok(nestedKitchenText.includes('KYOTO SANDO'), 'La comanda debe incluir el componente KYOTO SANDO');
+  assert.ok(nestedKitchenText.includes('CHIPOTLE'), 'La comanda debe incluir el sub-modificador anidado CHIPOTLE');
+  assert.ok(nestedKitchenText.includes('MANCHEGUITO'), 'La comanda debe incluir el sub-modificador anidado MANCHEGUITO');
+  assert.ok(nestedKitchenText.includes('INTEGRAL'), 'La comanda debe incluir el sub-modificador anidado INTEGRAL');
+
+  const nestedTicketText = formatTicketText(buildTicketPrintData(nestedComboOrder), 42);
+  assert.ok(nestedTicketText.includes('MANCHEGUITO'), 'El ticket debe incluir el sub-modificador anidado MANCHEGUITO');
+  assert.ok(nestedTicketText.includes('INTEGRAL'), 'El ticket debe incluir el sub-modificador anidado INTEGRAL');
+
   console.log('Todas las pruebas de impresión térmica y comanda pasaron exitosamente!');
 } finally {
   rmSync(temporaryDirectory, { recursive: true, force: true });

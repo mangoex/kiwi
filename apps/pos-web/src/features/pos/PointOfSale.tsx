@@ -1807,11 +1807,25 @@ const PointOfSale = () => {
         ...(paymentsVal?.length ? { payments: paymentsVal } : {}),
         lines: cart.map((item, idx) => {
           const quoteLine = orderQuote?.lines?.[idx];
-          const modTexts = [
-            ...item.modifiers.map((m) => m.text || m.option_name),
-            ...item.commentPresets.map((c) => c.text),
-            ...item.ingredientExtras.map((e) => `${e.name} x${e.portions}`),
-          ].filter(Boolean);
+          const selectedModifiers: Array<Record<string, unknown>> = [
+            ...item.modifiers.map((m) => ({
+              text: m.text || m.option_name,
+              kitchen_text: m.text || m.option_name,
+              ...(m.component_modifiers?.length
+                ? {
+                    component_modifiers: m.component_modifiers.map((child) => ({
+                      text: child.text || child.option_name,
+                      kitchen_text: child.text || child.option_name,
+                    })),
+                  }
+                : {}),
+            })),
+            ...item.commentPresets.map((c) => ({ text: c.text, kitchen_text: c.text })),
+            ...item.ingredientExtras.map((e) => ({
+              text: `${e.name} x${e.portions}`,
+              kitchen_text: `${e.name} x${e.portions}`,
+            })),
+          ].filter((m) => Boolean(m.text));
           return {
             product_id: item.id,
             sku: item.sku || null,
@@ -1822,7 +1836,7 @@ const PointOfSale = () => {
             product_name: item.name,
             unit_price_cents: quoteLine?.unit_price_cents ?? item.price_cents,
             line_total_cents: quoteLine?.line_total_cents ?? item.price_cents * item.quantity,
-            selected_modifiers: modTexts.map((t) => ({ text: t, kitchen_text: t })),
+            selected_modifiers: selectedModifiers,
             line_notes: item.notes || null,
           };
         }),
@@ -2500,13 +2514,20 @@ const PointOfSale = () => {
                     <span>Precio base {formatMxnCents(item.price_cents)}</span>
                     {item.commentPresets.map((comment) => <small key={comment.id}>Comentario: {comment.text}</small>)}
                     {item.notes && <small className="pos-cashier-line-note">Nota: {item.notes}</small>}
-                    {item.modifiers.map((modifier) => (
+                    {item.modifiers.flatMap((modifier) => [
                       <small key={modifier.option_id}>
                         + {modifier.text || modifier.option_name} · {modifier.price_delta_cents > 0
                           ? `Recargo +${formatMxnCents(modifier.price_delta_cents)}`
                           : 'Sin recargo'}
-                      </small>
-                    ))}
+                      </small>,
+                      ...(modifier.component_modifiers || []).map((child) => (
+                        <small key={`${modifier.option_id}-${child.option_id}`} style={{ paddingLeft: '12px' }}>
+                          ↳ {child.text || child.option_name} · {child.price_delta_cents > 0
+                            ? `Recargo +${formatMxnCents(child.price_delta_cents)}`
+                            : 'Sin recargo'}
+                        </small>
+                      )),
+                    ])}
                     {item.ingredientExtras.map((extra) => (
                       <small key={extra.extra_id}>
                         + {extra.name} × {extra.portions}

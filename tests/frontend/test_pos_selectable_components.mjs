@@ -22,5 +22,7 @@ assert.doesNotMatch(styles, /\.pos-sale-complement-option button \{[^}]*aspect-r
 assert.doesNotMatch(pos, /type=\{childGroup\.maximum_selections === 1 \? 'radio' : 'checkbox'\}/, 'La personalización hija no debe volver a listas de radio o checkbox');
 assert.match(operations, /def _get_available_component_product/);
 assert.match(operations, /component_product = _get_available_component_product/);
+assert.match(pos, /modifier\.component_modifiers \|\| \[\]/, 'El carrito POS debe renderizar los sub-modificadores anidados de cada componente');
+assert.match(pos, /m\.component_modifiers\?\.length/, 'El snapshot de impresión POS debe conservar los sub-modificadores anidados');
 
 console.log('POS selectable component semantic checks passed');

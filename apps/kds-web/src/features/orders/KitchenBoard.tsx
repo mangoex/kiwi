@@ -388,13 +388,32 @@ const KitchenBoard = () => {
                             {/* Modifiers / Extras */}
                             {modifiers.length > 0 && (
                               <div className="kds-modifiers-list">
-                                {modifiers.map((mod: any, mIdx: number) => {
-                                  const modName = typeof mod === 'string' ? mod : mod?.name || mod?.option_name || JSON.stringify(mod);
-                                  return (
-                                    <span key={mIdx} className="kds-modifier-tag">
+                                {modifiers.flatMap((mod: any, mIdx: number) => {
+                                  const modName =
+                                    typeof mod === 'string'
+                                      ? mod
+                                      : mod?.kitchen_text || mod?.text || mod?.name || mod?.option_name || JSON.stringify(mod);
+                                  const tags = [
+                                    <span key={`${mIdx}`} className="kds-modifier-tag">
                                       + {modName}
-                                    </span>
-                                  );
+                                    </span>,
+                                  ];
+                                  if (mod && typeof mod === 'object' && Array.isArray(mod.component_modifiers)) {
+                                    mod.component_modifiers.forEach((child: any, cIdx: number) => {
+                                      const childName =
+                                        typeof child === 'string'
+                                          ? child
+                                          : child?.kitchen_text || child?.text || child?.name || child?.option_name || '';
+                                      if (childName) {
+                                        tags.push(
+                                          <span key={`${mIdx}-${cIdx}`} className="kds-modifier-tag">
+                                            ↳ {childName}
+                                          </span>
+                                        );
+                                      }
+                                    });
+                                  }
+                                  return tags;
                                 })}
                               </div>
                             )}
