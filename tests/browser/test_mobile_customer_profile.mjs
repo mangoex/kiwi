@@ -31,11 +31,12 @@ try {
     await page.getByRole('button', { name: 'Reintentar acceso' }).click();
     await page.getByRole('heading', { name: 'Bienvenido a Kiwi' }).waitFor();
     await page.getByRole('button', { name: 'Crear cuenta', exact: true }).click();
+    await page.getByText('Usa exactamente 6 dígitos o caracteres (pueden ser números, letras o símbolos).').waitFor();
     assert.ok(!requests.some(url => /\/public\/(catalog|branches\/[^/]+\/catalog)/.test(url)));
     await page.screenshot({ path: join(output, `access-${width}.png`) });
     const phone = '669' + String(randomInt(1000000, 9999999));
     await page.getByLabel('Tu teléfono').fill(phone);
-    const password = 'Mi desayuno favorito 2026!';
+    const password = 'Kw26!a';
     await page.getByLabel('Contraseña', { exact: true }).fill(password);
     await page.getByLabel('Confirmar contraseña', { exact: true }).fill(password);
     await page.getByRole('button', { name: 'Crear mi cuenta' }).click();

@@ -190,7 +190,7 @@ def test_concurrent_password_registration_has_one_owner(pg_engine: Any) -> None:
         with Session(pg_engine) as session:
             barrier.wait(timeout=8)
             try:
-                mobile_passwords.register(session, KEY, "6691234591", "Mi desayuno favorito 2026!")
+                mobile_passwords.register(session, KEY, "6691234591", "Kw26!a")
                 return "created"
             except service.MobileError as exc:
                 return exc.code
@@ -207,24 +207,24 @@ def test_concurrent_password_registration_has_one_owner(pg_engine: Any) -> None:
 def test_concurrent_password_rotations_revoke_the_losing_session(pg_engine: Any) -> None:
     from restaurant_os import mobile_passwords
 
-    password = "Mi desayuno favorito 2026!"
+    password = "Kw26!a"
     with Session(pg_engine) as session:
         _, token = mobile_passwords.register(session, KEY, "6691234592", password)
     barrier = Barrier(2)
 
-    def rotate(suffix: str) -> tuple[str, str]:
+    def rotate(new_password: str) -> tuple[str, str]:
         with Session(pg_engine) as session:
             barrier.wait(timeout=8)
             try:
                 _, fresh = mobile_passwords.change_password(
-                    session, KEY, token, password, password + suffix,
+                    session, KEY, token, password, new_password,
                 )
                 return "changed", fresh
             except service.MobileError as exc:
                 return exc.code, ""
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(rotate, (" primero", " segundo")))
+        results = list(pool.map(rotate, ("Kw26!1", "Kw26!2")))
     assert sorted(result[0] for result in results) == ["changed", "mobile_session_required"]
     with Session(pg_engine) as session:
         with pytest.raises(service.MobileError, match="mobile_session_required"):
@@ -258,6 +258,6 @@ def test_password_throttle_counts_parallel_connections(pg_engine: Any, monkeypat
 
     with ThreadPoolExecutor(max_workers=16) as pool:
         results = list(pool.map(lambda _: attempt(), range(16)))
-    assert sum(results) == 10
+    assert sum(results) == 5
     with Session(pg_engine) as session:
         assert set(session.scalars(sa.select(models.mobile_auth_attempts.c.attempts))) == {16}

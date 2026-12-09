@@ -53,12 +53,12 @@ class PasswordLogin(AccessStart):
 
 
 class PasswordRegister(AccessStart):
-    password: str = Field(min_length=15, max_length=128, repr=False)
+    password: str = Field(min_length=6, max_length=6, repr=False)
 
 
 class PasswordChange(StrictPayload):
     current_password: str = Field(default="", max_length=128, repr=False)
-    new_password: str = Field(min_length=15, max_length=128, repr=False)
+    new_password: str = Field(min_length=6, max_length=6, repr=False)
 
 
 class PasswordPhoneChange(AccessStart):

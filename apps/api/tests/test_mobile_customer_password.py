@@ -10,7 +10,7 @@ from restaurant_os.config import Settings
 from test_mobile_customer_profile import BASE, HEADERS, PROFILE, client_with_mobile
 from test_platform_api import BRANCH_ID, _admin_headers, _test_session_factory
 
-PASSWORD = "Mi desayuno favorito 2026!"
+PASSWORD = "Kw26!a"
 
 
 def register(client: Any, phone: str = "6691234567") -> Any:
@@ -127,7 +127,7 @@ def test_password_rotation_rejects_wrong_password_and_revokes_previous_sessions(
     client = client_with_mobile()
     assert register(client).status_code == 200
     previous = client.cookies.get(COOKIE)
-    updated = PASSWORD + " actualizado"
+    updated = "Ab94#z"
     wrong = client.put(BASE + "/profile/password", headers=HEADERS, json={
         "current_password": "Incorrecta", "new_password": updated,
     })
@@ -193,7 +193,7 @@ def test_password_throttle_survives_a_new_http_client_and_does_not_store_pii() -
     from fastapi.testclient import TestClient
 
     client = client_with_mobile()
-    for _ in range(10):
+    for _ in range(5):
         response = client.post(BASE + "/access/login", headers=HEADERS, json={
             "phone": "6691234567", "password": PASSWORD,
         })
@@ -242,3 +242,176 @@ def test_disabled_access_blocks_registration_and_storage_failure_remains_private
     assert response.status_code == 503
     assert "mobile_storage_unavailable" in response.text
     assert "password" not in response.text and "SELECT" not in response.text
+
+
+def test_tc506_exact_six_char_policy_accepts_free_chars_and_rejects_other_lengths() -> None:
+    import pytest
+    from restaurant_os import mobile_customers, mobile_passwords
+
+    client = client_with_mobile()
+    for bad in ("", "12345", "1234567", "Exactamente15ch"):
+        with pytest.raises(mobile_customers.MobileError, match="mobile_password_policy"):
+            mobile_passwords.require_password(bad)
+        reg = client.post(
+            BASE + "/access/register",
+            headers=HEADERS,
+            json={"phone": "6698887001", "password": bad},
+        )
+        assert reg.status_code == 422, reg.text
+        if bad:
+            assert bad not in reg.text
+
+    for index, valid in enumerate(("123456", "Ab12#9", " a1b2 ")):
+        mobile_passwords.require_password(valid)
+        phone = f"669888701{index}"
+        reg = client.post(
+            BASE + "/access/register",
+            headers=HEADERS,
+            json={"phone": phone, "password": valid},
+        )
+        assert reg.status_code == 200, reg.text
+        assert client.post(BASE + "/logout", headers=HEADERS).status_code == 200
+        login_res = client.post(
+            BASE + "/access/login",
+            headers=HEADERS,
+            json={"phone": phone, "password": valid},
+        )
+        assert login_res.status_code == 200, login_res.text
+
+    # Leading/trailing spaces must not be stripped or truncated.
+    assert (
+        client.post(
+            BASE + "/access/login",
+            headers=HEADERS,
+            json={"phone": "6698887012", "password": "a1b2"},
+        ).status_code
+        == 401
+    )
+
+    # Password change must also enforce exact 6 chars without echoing bad values.
+    for bad in ("", "12345", "1234567", "Exactamente15ch"):
+        res = client.put(
+            BASE + "/profile/password",
+            headers=HEADERS,
+            json={"current_password": " a1b2 ", "new_password": bad},
+        )
+        assert res.status_code == 422, res.text
+        if bad:
+            assert bad not in res.text
+
+
+def test_tc506_legacy_long_password_can_login_change_phone_and_rotate_to_six() -> None:
+    from datetime import datetime, timezone
+
+    from restaurant_os.auth import generate_password_salt, hash_password
+    from restaurant_os.mobile_customers import COOKIE
+
+    client = client_with_mobile()
+    legacy_password = "Legacy-Account-2026-Secure!"
+    salt = generate_password_salt()
+    with _test_session_factory(client)() as session:
+        organization_id = session.scalar(sa.select(models.organizations.c.id).limit(1))
+        session.execute(
+            models.mobile_customer_identities.insert().values(
+                id="legacy-long-pw-id",
+                organization_id=organization_id,
+                phone="+526698887701",
+                customer_id=None,
+                created_at=datetime(2026, 10, 1, tzinfo=timezone.utc),
+            )
+        )
+        session.execute(
+            models.mobile_customer_credentials.insert().values(
+                identity_id="legacy-long-pw-id",
+                password_salt=salt,
+                password_hash=hash_password(legacy_password, salt),
+                updated_at=datetime(2026, 10, 1, tzinfo=timezone.utc),
+            )
+        )
+        session.commit()
+
+    logged_in = client.post(
+        BASE + "/access/login",
+        headers=HEADERS,
+        json={"phone": "6698887701", "password": legacy_password},
+    )
+    assert logged_in.status_code == 200, logged_in.text
+    changed_phone = client.put(
+        BASE + "/profile/phone",
+        headers=HEADERS,
+        json={"phone": "6698887702", "current_password": legacy_password},
+    )
+    assert changed_phone.status_code == 200, changed_phone.text
+    previous_cookie = client.cookies.get(COOKIE)
+    rotated = client.put(
+        BASE + "/profile/password",
+        headers=HEADERS,
+        json={"current_password": legacy_password, "new_password": "Nw26#1"},
+    )
+    assert rotated.status_code == 200, rotated.text
+    assert client.cookies.get(COOKIE) != previous_cookie
+    assert (
+        client.get(BASE + "/profile", headers={"Cookie": f"{COOKIE}={previous_cookie}"}).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            BASE + "/access/login",
+            headers=HEADERS,
+            json={"phone": "6698887702", "password": legacy_password},
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            BASE + "/access/login",
+            headers=HEADERS,
+            json={"phone": "6698887702", "password": "Nw26#1"},
+        ).status_code
+        == 200
+    )
+
+
+def test_tc506_phone_throttle_blocks_after_five_attempts_for_fifteen_minutes(
+    monkeypatch: Any,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from fastapi.testclient import TestClient
+    from restaurant_os import mobile_customers
+
+    current = datetime(2026, 10, 21, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(mobile_customers, "now", lambda: current)
+    client = client_with_mobile()
+
+    for _ in range(5):
+        res = client.post(
+            BASE + "/access/login",
+            headers=HEADERS,
+            json={"phone": "6698887703", "password": "Kw26!a"},
+        )
+        assert res.status_code == 401, res.text
+
+    other = TestClient(client.app)
+    blocked = other.post(
+        BASE + "/access/login",
+        headers=HEADERS,
+        json={"phone": "+526698887703", "password": "Kw26!a"},
+    )
+    assert blocked.status_code == 429
+
+    current = current + timedelta(minutes=14)
+    still_blocked = other.post(
+        BASE + "/access/login",
+        headers=HEADERS,
+        json={"phone": "+526698887703", "password": "Kw26!a"},
+    )
+    assert still_blocked.status_code == 429
+
+    current = current + timedelta(minutes=1)
+    allowed_again = other.post(
+        BASE + "/access/login",
+        headers=HEADERS,
+        json={"phone": "+526698887703", "password": "Kw26!a"},
+    )
+    assert allowed_again.status_code == 401

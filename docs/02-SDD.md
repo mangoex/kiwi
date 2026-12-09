@@ -7291,7 +7291,9 @@ Los escritores de domicilios CRM y móvil comparten bloqueo de cliente para el p
 
 La revisión CRM-MOBILE-002 sustituye el acceso habitual OTP por teléfono/contraseña.
 Se reutilizan PBKDF2-SHA256 y sales aleatorias del módulo auth; nunca se almacena la contraseña.
-Registro: 15..128 caracteres, sin truncar ni recortar espacios; login acepta hasta 128 caracteres.
+Registro y cambio/creación de contraseña: exactamente 6 caracteres libres, sin truncar ni
+recortar espacios; login y confirmación de contraseña actual aceptan 1..128 caracteres para
+compatibilidad con cuentas previas.
 Las credenciales viven en mobile_customer_credentials, separadas de usuarios empleados.
 La cuenta nueva no reutiliza datos CRM por coincidencia telefónica: crea su propio cliente al
 completar perfil y marca el teléfono como no verificado. No modifica perfiles ni historial ajenos.
@@ -7306,7 +7308,7 @@ cumpleaños ni correo no verificado; requiere un proceso asistido externo a este
 RESTAURANTOS_MOBILE_CUSTOMER_ACCESS_ENABLED pasa a true por defecto; false es apagado explícito.
 No exige Twilio, Redis ni activar pedidos para consultar/perfilarse. Pedidos conservan su propio gate.
 El throttle de credenciales usa incrementos atómicos PostgreSQL/SQLite en mobile_auth_attempts:
-300 solicitudes/organización/minuto, 60/peer/10 minutos y 10/teléfono/10 minutos; claves HMAC,
+300 solicitudes/organización/minuto, 60/peer/10 minutos y 5/teléfono/15 minutos (ventana fija de 900 s); claves HMAC,
 ventanas fijas, caducidad y limpieza sin PII. Se confirma antes de comprobar la contraseña para
 que errores y reintentos no reviertan intentos. Error de almacenamiento falla cerrado.
 
@@ -7341,10 +7343,11 @@ Migración 0098 aditiva; downgrade bloqueado si hay perfiles/identidades/intenci
 para evitar pérdida de PII/historia. No se migra producción durante desarrollo.
 
 Migración 0099 aditiva: credenciales y contadores; downgrade bloqueado si hay credenciales.
+La enmienda de contraseña exacta de 6 caracteres y throttle 5/15 min no requiere nueva migración Alembic.
 Las sesiones OTP y los clientes existentes se conservan sin generar contraseñas automáticas.
 
-Operación: ¿se completan registros/logins?, ¿hay límites o error de almacenamiento?, ¿se revocan
-sesiones al cambiar credenciales? Auditoría por acción/IDs sin contraseñas, teléfono ni tokens.
+Operación: ¿se completan registros/logins/cambios bajo la política de 6 caracteres?, ¿el límite de 5 intentos/15 min bloquea ataques o hay error de almacenamiento?, ¿se revocan
+sesiones al cambiar credenciales? Auditoría por acción/IDs sin contraseñas, teléfono ni tokens; códigos estables `mobile_password_policy`, `mobile_schema_invalid` y `mobile_rate_limited` sin eco de credenciales.
 Auditoría mobile.access_verified, mobile.profile_updated, mobile.phone_changed y mobile.logout
 sólo con IDs/campos modificados; errores SQL móviles devuelven 503 sin parámetros ni traceback;
 requests móviles se limitan a 64 KiB antes del parseo; logs de proveedor sólo resultado estable, sin teléfono/código/token.

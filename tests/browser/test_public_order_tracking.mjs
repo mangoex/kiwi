@@ -23,7 +23,7 @@ async function authenticateCustomer(context) {
     });
     assert.ok(response.ok(), await response.text()); return response.json();
   };
-  const credentials = { phone: '6141234567', password: 'Seguimiento de pedidos seguro 2026!' };
+  const credentials = { phone: '6141234567', password: 'Tr26!9' };
   if (!authenticateCustomer.registered) {
     await customerRequest('/access/register', credentials); authenticateCustomer.registered = true;
   } else await customerRequest('/access/login', credentials);

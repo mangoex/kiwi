@@ -42,4 +42,14 @@ Feature: Consultar y pedir con identidad propia
     And cambiar teléfono o contraseña requiere la contraseña actual sin tomar otra identidad
     And revoca las sesiones anteriores y conserva el historial
     And un servicio indisponible impide mostrar el formulario como si estuviera operativo
+
+  @BDD-SC-835
+  Scenario: Contraseña exacta de 6 caracteres, compatibilidad previa y límite endurecido
+    Given un visitante en el registro móvil del menú digital
+    When captura una contraseña de menos o más de 6 caracteres
+    Then el sistema la rechaza indicando que debe tener exactamente 6 dígitos o caracteres sin exponer el valor
+    When se registra con exactamente 6 caracteres libres (letras, números o símbolos) y confirma la contraseña
+    Then crea su cuenta y puede cambiar después su contraseña únicamente por otra de exactamente 6 caracteres
+    And una cuenta previa con contraseña de 15 o más caracteres sigue pudiendo iniciar sesión y rotarla a 6 caracteres
+    And tras 5 intentos en 15 minutos sobre el mismo teléfono el sexto intento se rechaza con límite alcanzado
 ```

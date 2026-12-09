@@ -1817,6 +1817,10 @@ La versión 1 podrá declararse operativa cuando una sucursal piloto pueda:
 - `PRD-FR-281`: Sólo la web app móvil del menú digital exige acceso antes de consultar
   el menú o pedir. El alta mínima solicita nombre, teléfono mexicano y cumpleaños (día y mes;
   año opcional) y contraseña. El acceso habitual usa teléfono y contraseña sin proveedor de SMS.
+  El alta y la creación o cambio de contraseña exigen exactamente 6 caracteres libres (sin truncar
+  ni recortar espacios) indicando en pantalla que son 6 dígitos o caracteres; el inicio de sesión
+  y la validación de contraseña actual conservan compatibilidad con contraseñas previas de hasta
+  128 caracteres, y el límite por teléfono se endurece a 5 intentos cada 15 minutos.
   El teléfono capturado no acredita posesión ni permite reclamar datos de clientes existentes.
   El perfil permite completar y editar nombre, cumpleaños, correo y domicilios; cambiar teléfono
   exige la contraseña actual y no admite otro teléfono con cuenta. No cambia el acceso de Admin, POS, KDS ni integraciones existentes.

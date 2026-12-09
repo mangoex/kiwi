@@ -42,3 +42,17 @@ atómico entre conexiones; migración 0099
 SQLite/PG conserva identidades/sesiones y bloquea downgrade con credenciales.
 El recorrido de navegador y semántica cambian al alta/login por contraseña sin proveedor;
 prueban formulario bloqueado en 503, reintento, error de contraseña y carrito conservado.
+
+## TDD-TC-506 Política exacta de 6 caracteres, compatibilidad histórica y límite 5/15 min
+
+`apps/api/tests/test_mobile_customer_password.py` verifica rechazo 422 sin eco de credenciales para longitudes
+distintas de 6 (`0`, `5`, `7`, `15`) en registro, cambio de contraseña y dominio (`require_password`);
+aceptación exacta de 6 caracteres libres (dígitos, alfanumérico con símbolos y espacios preservados);
+compatibilidad histórica en `POST /access/login`, `PUT /profile/phone` y rotación desde contraseña de 26 caracteres;
+y throttle persistente de 5 intentos/15 minutos (900 s) por teléfono con rechazo 429 hasta cruzar la ventana.
+`apps/api/tests/test_mobile_customer_postgres.py` verifica registro/rotación concurrentes con 6 caracteres y
+exactamente 5 aceptados / 11 limitados sobre 16 conexiones paralelas en PostgreSQL.
+`tests/frontend/test_mobile_customer_profile.mjs` verifica atributos `minLength="6"` / `maxLength="6"`, mensajes y
+ayudas de exactamente 6 dígitos o caracteres en registro y cambio de contraseña manteniendo `maxLength="128"` en login.
+`tests/browser/test_mobile_customer_profile.mjs` y `tests/browser/test_public_order_tracking.mjs` usan contraseñas
+sintéticas de 6 caracteres y validan el aviso visible de 6 dígitos o caracteres sin overflow horizontal.

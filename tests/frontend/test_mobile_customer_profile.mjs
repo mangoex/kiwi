@@ -90,4 +90,31 @@ test('Credential errors distinguish invalid password, expired session and thrott
   assert.match(client.accessErrorMessage(new client.CustomerAccessError(401, 'mobile_credentials_invalid')), /contraseña no son correctos/);
   assert.match(client.accessErrorMessage(new client.CustomerAccessError(401, 'mobile_session_required')), /sesión venció/);
   assert.match(client.accessErrorMessage(new client.CustomerAccessError(429, 'mobile_rate_limited')), /límite de intentos/);
+  assert.match(client.accessErrorMessage(new client.CustomerAccessError(422, 'mobile_password_policy')), /exactamente 6 dígitos o caracteres/);
+});
+
+test('Registration and password change enforce exact 6-char controls while login stays compatible', () => {
+  const loginHtml = renderToStaticMarkup(React.createElement(profileModule.CustomerAccess, {
+    publicKey: 'key', profile: null, onSaved() {},
+  }));
+  assert.match(loginHtml, /maxLength="128"/);
+  assert.doesNotMatch(loginHtml, /Usa exactamente 6 dígitos o caracteres/);
+
+  const registerHtml = renderToStaticMarkup(React.createElement(profileModule.CustomerAccess, {
+    publicKey: 'key', profile: null, initialRegister: true, onSaved() {},
+  }));
+  assert.match(registerHtml, /minLength="6"/);
+  assert.match(registerHtml, /maxLength="6"/);
+  assert.match(registerHtml, /placeholder="6 dígitos o caracteres"/);
+  assert.match(registerHtml, /Usa exactamente 6 dígitos o caracteres/);
+  assert.match(registerHtml, /Confirmar contraseña/);
+  assert.match(registerHtml, /Mostrar contraseña/);
+
+  const changeHtml = renderToStaticMarkup(React.createElement(profileModule.PasswordChange, {
+    publicKey: 'key', hasPassword: true, onSaved() {},
+  }));
+  assert.match(changeHtml, /maxLength="128"/);
+  assert.match(changeHtml, /minLength="6"/);
+  assert.match(changeHtml, /maxLength="6"/);
+  assert.match(changeHtml, /Usa exactamente 6 dígitos o caracteres/);
 });

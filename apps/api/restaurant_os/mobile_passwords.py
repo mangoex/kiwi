@@ -21,7 +21,7 @@ from restaurant_os.operations import _audit, normalize_mexican_phone
 
 
 def require_password(password: str) -> None:
-    if not 15 <= len(password) <= 128:
+    if len(password) != 6:
         raise customers.MobileError("mobile_password_policy", 422)
 
 
@@ -34,7 +34,7 @@ def throttle(session: Session, organization: str, peer: str, phone: str, secret:
     insert = pg_insert if dialect == "postgresql" else sqlite_insert
     allowed = True
     for kind, signal, seconds, limit in (
-        ("organization", "", 60, 300), ("peer", peer, 600, 60), ("phone", phone, 600, 10),
+        ("organization", "", 60, 300), ("peer", peer, 600, 60), ("phone", phone, 900, 5),
     ):
         window = int(timestamp.timestamp()) // seconds
         bucket = hmac.new(secret.encode(),

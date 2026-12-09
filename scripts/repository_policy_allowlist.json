@@ -217,27 +217,27 @@
     },
     {
       "path": "apps/mobile-web/src/components/CustomerProfile.tsx",
-      "sha256": "3c248c2ee4fda8875f48fafad7d43294b491606682897139a20f587af657ddef",
+      "sha256": "459133b4245ac1d3fd62df2c0dd5ef3bfea771c2b6f8e7ce5436eded88f245e0",
       "provenance": "restaurantos-mobile-password-autocomplete-v1"
     },
     {
       "path": "apps/api/tests/test_mobile_customer_password.py",
-      "sha256": "c5e6a39e2e482225e2cedac86a65f001479e95d6fcea1e86e5a7817e2eb24c61",
+      "sha256": "00e10916ee8e0ebc524929c7710d641c6cc062df4b2188acb9c8fc4ba1ff1070",
       "provenance": "restaurantos-mobile-password-tests-v1"
     },
     {
       "path": "apps/api/tests/test_mobile_customer_postgres.py",
-      "sha256": "1971a3f33402d0a26051cc7021b68bfb3fe49eb21200b34427ddac89ebb007e1",
+      "sha256": "574c0dbc4131099d9f4236106329eb1b2902bb3355de65180d5c980c37fc573e",
       "provenance": "restaurantos-mobile-password-postgres-tests-v1"
     },
     {
       "path": "tests/browser/test_mobile_customer_profile.mjs",
-      "sha256": "1604e5bcbfbabb7f87420d3129dd4724e6e0427877327174734d87dcb257caf7",
+      "sha256": "35ca569d1f960958a871351e34940b3e3996315d74c0cf8e0c874fc9e6661da2",
       "provenance": "restaurantos-mobile-password-browser-v1"
     },
     {
       "path": "tests/browser/test_public_order_tracking.mjs",
-      "sha256": "8358ba3b503206a6f64ad353485ef2fa7d2cb46c48c232141ad713b893a0db36",
+      "sha256": "c1a7ab64c9774828eac5b25d95548f598699fe978b8d9eab0cd4170d182c23ff",
       "provenance": "restaurantos-tracking-password-browser-v1"
     }
   ]

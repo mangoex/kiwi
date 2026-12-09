@@ -52,7 +52,7 @@ export function accessErrorMessage(error: unknown): string {
   if (error instanceof CustomerAccessError) {
     if (error.code === 'mobile_credentials_invalid') return 'El teléfono o la contraseña no son correctos.';
     if (error.code === 'mobile_registration_unavailable') return 'No pudimos crear la cuenta con este teléfono. Si ya tienes cuenta, inicia sesión.';
-    if (error.code === 'mobile_password_policy') return 'Usa una contraseña de 15 a 128 caracteres.';
+    if (error.code === 'mobile_password_policy') return 'Usa una contraseña de exactamente 6 dígitos o caracteres.';
     if (error.status === 401) return 'Tu sesión venció. Inicia sesión de nuevo.';
     if (error.status === 429) return 'Se alcanzó el límite de intentos. Espera unos minutos antes de volver a intentar.';
     if (error.code === 'mobile_customer_ambiguous' || error.code === 'mobile_phone_in_use') {

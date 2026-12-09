@@ -84,11 +84,11 @@ export function ProfileEditor({ publicKey, profile, onSaved, onSessionExpired }:
   </form>;
 }
 
-export function CustomerAccess({ publicKey, profile, onSaved, onSessionExpired }: {
+export function CustomerAccess({ publicKey, profile, onSaved, onSessionExpired, initialRegister = false }: {
   publicKey: string; profile: CustomerProfile | null; onSaved: (profile: CustomerProfile) => void;
-  onSessionExpired?: () => void;
+  onSessionExpired?: () => void; initialRegister?: boolean;
 }) {
-  const [register, setRegister] = useState(false);
+  const [register, setRegister] = useState(initialRegister);
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [confirmation, setConfirmation] = useState('');
@@ -97,6 +97,7 @@ export function CustomerAccess({ publicKey, profile, onSaved, onSessionExpired }
   const [busy, setBusy] = useState(false);
   const submit = async (event: React.FormEvent) => {
     event.preventDefault(); setError('');
+    if (register && password.length !== 6) { setError('Usa una contraseña de exactamente 6 dígitos o caracteres.'); return; }
     if (register && password !== confirmation) { setError('Las contraseñas no coinciden.'); return; }
     setBusy(true);
     try {
@@ -110,9 +111,9 @@ export function CustomerAccess({ publicKey, profile, onSaved, onSessionExpired }
     {profile ? <ProfileEditor publicKey={publicKey} profile={profile} onSaved={onSaved} onSessionExpired={onSessionExpired} /> : <form className="customer-profile-form" onSubmit={submit}>
       <h1>Bienvenido a Kiwi</h1><p>{register ? 'Crea tu cuenta para conocer el menú y hacer pedidos.' : 'Entra con tu teléfono y contraseña para continuar.'}</p>
       <label>Tu teléfono<input type="tel" autoComplete="username" inputMode="tel" pattern="(?:\+?52)?[0-9]{10}" maxLength={13} required value={phone} placeholder="10 dígitos" onChange={e => setPhone(e.target.value)} /></label>
-      <label>Contraseña<input type={showPassword ? 'text' : 'password'} autoComplete={register ? 'new-password' : 'current-password'} minLength={register ? 15 : 1} maxLength={128} required value={password} onChange={e => setPassword(e.target.value)} /></label>
-      {register && <><p>Usa al menos 15 caracteres. Puedes escribir una frase fácil de recordar.</p>
-        <label>Confirmar contraseña<input type={showPassword ? 'text' : 'password'} autoComplete="new-password" minLength={15} maxLength={128} required value={confirmation} onChange={e => setConfirmation(e.target.value)} /></label></>}
+      <label>Contraseña<input type={showPassword ? 'text' : 'password'} autoComplete={register ? 'new-password' : 'current-password'} minLength={register ? 6 : 1} maxLength={register ? 6 : 128} placeholder={register ? '6 dígitos o caracteres' : undefined} required value={password} onChange={e => setPassword(e.target.value)} /></label>
+      {register && <><p>Usa exactamente 6 dígitos o caracteres (pueden ser números, letras o símbolos).</p>
+        <label>Confirmar contraseña<input type={showPassword ? 'text' : 'password'} autoComplete="new-password" minLength={6} maxLength={6} placeholder="Repite tu contraseña" required value={confirmation} onChange={e => setConfirmation(e.target.value)} /></label></>}
       <label className="customer-check"><input type="checkbox" checked={showPassword} onChange={e => setShowPassword(e.target.checked)} />Mostrar contraseña</label>
       {error && <p className="customer-error" role="alert">{error}</p>}
       <button className="customer-primary" disabled={busy}>{busy ? 'Espera…' : register ? 'Crear mi cuenta' : 'Entrar'}</button>
@@ -140,6 +141,7 @@ export function PasswordChange({ publicKey, hasPassword, onSaved, onSessionExpir
   const [busy, setBusy] = useState(false);
   return <form className="customer-profile-form" onSubmit={async event => {
     event.preventDefault(); setError(''); setSaved(false);
+    if (newPassword.length !== 6) { setError('Usa una contraseña de exactamente 6 dígitos o caracteres.'); return; }
     if (newPassword !== confirmation) { setError('Las contraseñas no coinciden.'); return; }
     setBusy(true);
     try {
@@ -151,9 +153,9 @@ export function PasswordChange({ publicKey, hasPassword, onSaved, onSessionExpir
     <h3>{hasPassword ? 'Cambiar contraseña' : 'Crear contraseña'}</h3>
     {!hasPassword && <p>Crea una contraseña para volver a entrar con tu teléfono.</p>}
     {hasPassword && <label>Contraseña actual<input type="password" autoComplete="current-password" required maxLength={128} value={currentPassword} onChange={e => setCurrentPassword(e.target.value)} /></label>}
-    <label>Nueva contraseña<input type="password" autoComplete="new-password" required minLength={15} maxLength={128} value={newPassword} onChange={e => setNewPassword(e.target.value)} /></label>
-    <p>Usa al menos 15 caracteres, por ejemplo una frase fácil de recordar.</p>
-    <label>Confirmar nueva contraseña<input type="password" autoComplete="new-password" required minLength={15} maxLength={128} value={confirmation} onChange={e => setConfirmation(e.target.value)} /></label>
+    <label>Nueva contraseña<input type="password" autoComplete="new-password" required minLength={6} maxLength={6} placeholder="6 dígitos o caracteres" value={newPassword} onChange={e => setNewPassword(e.target.value)} /></label>
+    <p>Usa exactamente 6 dígitos o caracteres (pueden ser números, letras o símbolos).</p>
+    <label>Confirmar nueva contraseña<input type="password" autoComplete="new-password" required minLength={6} maxLength={6} placeholder="Repite tu contraseña" value={confirmation} onChange={e => setConfirmation(e.target.value)} /></label>
     {error && <p role="alert" className="customer-error">{error}</p>}
     {saved && <p role="status">Contraseña guardada. Cerramos tus otras sesiones.</p>}
     <button className="customer-primary" disabled={busy}>{busy ? 'Guardando…' : 'Guardar contraseña'}</button>
