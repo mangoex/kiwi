@@ -4,8 +4,20 @@ import { Button, Modal, Input } from '@restaurantos/ui';
 import { fetchApi } from '@restaurantos/api-client';
 import {
   Users, Search, Plus, MapPin, ReceiptText, Phone, Mail,
-  Store, ShoppingBag, MessageCircle, ChevronLeft, ChevronRight
+  Store, ShoppingBag, MessageCircle, ChevronLeft, ChevronRight,
+  KeyRound, Trash2, GitMerge, Eye, EyeOff
 } from 'lucide-react';
+import { useAdminSession } from '../../lib/adminSession';
+import {
+  buildUpdateCustomerPayload,
+  canDeleteCustomerRow,
+  canEditSpecificCustomer,
+  canManageSpecificCustomer,
+  canSubmitPasswordReset,
+  formatTenDigitPhone,
+  mapCustomerAdminError,
+  phoneLast4,
+} from './customerAdminState';
 
 interface CustomerPhone {
   id?: string;
@@ -13,7 +25,11 @@ interface CustomerPhone {
   normalized_number?: string;
   is_primary: boolean;
   type?: string;
+  status?: string;
 }
+
+const activeCustomerPhones = (phones: CustomerPhone[]): CustomerPhone[] =>
+  phones.filter((p) => p.status !== 'inactive');
 
 interface CustomerAddress {
   id: string;
@@ -40,10 +56,36 @@ interface TaxProfile {
   billing_email?: string;
 }
 
+interface CustomerMobileAccess {
+  has_identity: boolean;
+  has_password: boolean;
+  linked_to_other: boolean;
+  phone_last4: string | null;
+}
+
+interface MergePreviewResult {
+  target_id: string;
+  target_name: string;
+  dry_run: boolean;
+  moved: {
+    orders: number;
+    public_order_intents: number;
+    delivery_assignments: number;
+    phones: number;
+    addresses: number;
+    tax_profiles: number;
+    mobile_identities_transferred: number;
+    mobile_identities_deactivated: number;
+  };
+  filled_fields: string[];
+  sources: { id: string; name: string }[];
+}
+
 interface Customer {
   id: string;
   name: string;
   email?: string | null;
+  status?: string;
   birthday_day?: number | null;
   birthday_month?: number | null;
   birthday_year?: number | null;
@@ -51,6 +93,8 @@ interface Customer {
   phones: CustomerPhone[];
   addresses: CustomerAddress[];
   tax_profile?: TaxProfile | null;
+  has_operational_history?: boolean;
+  mobile_access?: CustomerMobileAccess;
   order_summary: {
     order_count: number;
     average_ticket_cents: number;
@@ -109,6 +153,7 @@ const emptyTaxForm = {
 };
 
 export const CustomersList: React.FC = () => {
+  const { session } = useAdminSession();
   const queryClient = useQueryClient();
   const [selectedBranchId, setSelectedBranchId] = useState<string>('');
   const [search, setSearch] = useState<string>('');
@@ -119,6 +164,23 @@ export const CustomersList: React.FC = () => {
   const [isCustomerModalOpen, setIsCustomerModalOpen] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
   const [customerForm, setCustomerForm] = useState(emptyCustomerForm);
+  const [initialEditPhone, setInitialEditPhone] = useState<string>('');
+
+  const [resetPasswordValue, setResetPasswordValue] = useState('');
+  const [showResetPassword, setShowResetPassword] = useState(false);
+  const [resetConfirmLast4, setResetConfirmLast4] = useState('');
+  const [resetStatusMsg, setResetStatusMsg] = useState('');
+  const [resetErrorMsg, setResetErrorMsg] = useState('');
+
+  const [deletingCustomer, setDeletingCustomer] = useState<Customer | null>(null);
+  const [deleteError, setDeleteError] = useState('');
+
+  const [mergingTarget, setMergingTarget] = useState<Customer | null>(null);
+  const [mergeSearch, setMergeSearch] = useState('');
+  const [selectedSourceIds, setSelectedSourceIds] = useState<string[]>([]);
+  const [mergePreview, setMergePreview] = useState<MergePreviewResult | null>(null);
+  const [mergePreviewKey, setMergePreviewKey] = useState('');
+  const [mergeError, setMergeError] = useState('');
 
   const [activeAddressCustomer, setActiveAddressCustomer] = useState<Customer | null>(null);
   const [addressForm, setAddressForm] = useState(emptyAddressForm);
@@ -127,11 +189,15 @@ export const CustomersList: React.FC = () => {
   const [taxForm, setTaxForm] = useState(emptyTaxForm);
 
   const [formError, setFormError] = useState<string>('');
+  const [directoryNotice, setDirectoryNotice] = useState<string>('');
 
-  const { data: branches = [] } = useQuery<Branch[]>({
+  const canFetchAllBranches = session.admin_capabilities?.['admin.manage'] === true;
+  const { data: fetchedBranches } = useQuery<Branch[]>({
     queryKey: ['branches'],
     queryFn: () => fetchApi('/branches'),
+    enabled: canFetchAllBranches,
   });
+  const branches: Branch[] = fetchedBranches ?? session.allowed_branches ?? [];
 
   const { data: crmData } = useQuery<{
     vip_customers: any[];
@@ -169,8 +235,26 @@ export const CustomersList: React.FC = () => {
     },
   });
 
+  const { data: mergeCandidatesPage, isFetching: isSearchingMergeCandidates } = useQuery<CustomerPage>({
+    queryKey: ['admin_customers_merge_candidates', mergingTarget?.id, mergeSearch],
+    enabled: Boolean(mergingTarget),
+    queryFn: async () => {
+      const params = new URLSearchParams({
+        limit: '25',
+        offset: '0',
+      });
+      if (mergeSearch.trim()) params.set('q', mergeSearch.trim());
+      return fetchApi<CustomerPage>(`/customers?${params.toString()}`);
+    },
+  });
+
   const rawCustomers = customerPage?.items || [];
   const totalCount = customerPage?.total || 0;
+  const mergeCandidates = useMemo(
+    () => (mergeCandidatesPage?.items || []).filter((c) => c.id !== mergingTarget?.id),
+    [mergeCandidatesPage, mergingTarget],
+  );
+  const currentMergeKey = useMemo(() => selectedSourceIds.slice().sort().join(','), [selectedSourceIds]);
 
   const filteredCustomers = useMemo(() => {
     if (filterTab === 'vip') {
@@ -221,14 +305,13 @@ export const CustomersList: React.FC = () => {
       if (editingCustomer) {
         return fetchApi(`/customers/${editingCustomer.id}`, {
           method: 'PUT',
-          body: JSON.stringify({
-            name: customerForm.name.trim(),
-            birthday_day: customerForm.birthday_day ? Number(customerForm.birthday_day) : null,
-            birthday_month: customerForm.birthday_month ? Number(customerForm.birthday_month) : null,
-            birthday_year: customerForm.birthday_year ? Number(customerForm.birthday_year) : null,
-            email: customerForm.email.trim() || null,
-            branch_id: customerForm.branch_id || selectedBranchId || branches[0]?.id || undefined,
-          }),
+          body: JSON.stringify(
+            buildUpdateCustomerPayload(customerForm, selectedBranchId || branches[0]?.id, {
+              initialPhone: initialEditPhone,
+              canEditPhone: canManageSpecificCustomer(session, editingCustomer.origin_branch_id),
+              isGlobalCustomer: !editingCustomer.origin_branch_id,
+            }),
+          ),
         });
       } else {
         return fetchApi('/customers', {
@@ -241,7 +324,7 @@ export const CustomersList: React.FC = () => {
             email: customerForm.email.trim() || undefined,
             branch_id: customerForm.branch_id || selectedBranchId || branches[0]?.id || undefined,
             phones: customerForm.phone.trim()
-              ? [{ number: customerForm.phone.trim(), is_primary: true, whatsapp_enabled: true }]
+              ? [{ number: formatTenDigitPhone(customerForm.phone), is_primary: true, whatsapp_enabled: true }]
               : [],
           }),
         });
@@ -250,12 +333,127 @@ export const CustomersList: React.FC = () => {
     onSuccess: () => {
       setIsCustomerModalOpen(false);
       setCustomerForm(emptyCustomerForm);
+      setInitialEditPhone('');
       setEditingCustomer(null);
       setFormError('');
       void queryClient.invalidateQueries({ queryKey: ['admin_customers'] });
     },
-    onError: (err: any) => {
-      setFormError(err?.message || 'Error al guardar el cliente');
+    onError: (err: unknown) => {
+      setFormError(mapCustomerAdminError(err));
+    },
+  });
+
+  const resetMobilePasswordMutation = useMutation({
+    mutationFn: async () => {
+      if (!editingCustomer) return;
+      return fetchApi(`/customers/${editingCustomer.id}/mobile-password`, {
+        method: 'POST',
+        body: JSON.stringify({
+          branch_id: editingCustomer.origin_branch_id || undefined,
+          password: resetPasswordValue,
+          confirm_phone_last4: resetConfirmLast4.trim(),
+        }),
+      });
+    },
+    onSuccess: () => {
+      const updatedLast4 =
+        editingCustomer?.mobile_access?.phone_last4 || phoneLast4(customerForm.phone);
+      setResetPasswordValue('');
+      setResetConfirmLast4('');
+      setShowResetPassword(false);
+      setResetErrorMsg('');
+      setResetStatusMsg('Contraseña móvil restablecida. Las sesiones anteriores del cliente fueron cerradas.');
+      if (editingCustomer) {
+        setEditingCustomer({
+          ...editingCustomer,
+          mobile_access: {
+            has_identity: true,
+            has_password: true,
+            linked_to_other: false,
+            phone_last4: updatedLast4 || null,
+          },
+        });
+      }
+      void queryClient.invalidateQueries({ queryKey: ['admin_customers'] });
+    },
+    onError: (err: unknown) => {
+      setResetStatusMsg('');
+      setResetErrorMsg(mapCustomerAdminError(err));
+    },
+  });
+
+  const deleteCustomerMutation = useMutation({
+    mutationFn: async () => {
+      if (!deletingCustomer) return;
+      const query = deletingCustomer.origin_branch_id
+        ? `?branch_id=${encodeURIComponent(deletingCustomer.origin_branch_id)}`
+        : '';
+      return fetchApi(`/customers/${deletingCustomer.id}${query}`, {
+        method: 'DELETE',
+      });
+    },
+    onSuccess: () => {
+      const removedName = deletingCustomer?.name || 'Cliente';
+      setDeletingCustomer(null);
+      setDeleteError('');
+      setDirectoryNotice(`Cliente eliminado: ${removedName}.`);
+      void queryClient.invalidateQueries({ queryKey: ['admin_customers'] });
+    },
+    onError: (err: unknown) => {
+      setDeleteError(mapCustomerAdminError(err));
+    },
+  });
+
+  const previewMergeMutation = useMutation({
+    mutationFn: async () => {
+      if (!mergingTarget) return null;
+      return fetchApi<MergePreviewResult>(`/customers/${mergingTarget.id}/merge`, {
+        method: 'POST',
+        body: JSON.stringify({
+          branch_id: mergingTarget.origin_branch_id || undefined,
+          source_customer_ids: selectedSourceIds,
+          dry_run: true,
+        }),
+      });
+    },
+    onSuccess: (result) => {
+      if (!result) return;
+      setMergeError('');
+      setMergePreview(result);
+      setMergePreviewKey(currentMergeKey);
+    },
+    onError: (err: unknown) => {
+      setMergePreview(null);
+      setMergePreviewKey('');
+      setMergeError(mapCustomerAdminError(err));
+    },
+  });
+
+  const confirmMergeMutation = useMutation({
+    mutationFn: async () => {
+      if (!mergingTarget) return null;
+      return fetchApi<MergePreviewResult>(`/customers/${mergingTarget.id}/merge`, {
+        method: 'POST',
+        body: JSON.stringify({
+          branch_id: mergingTarget.origin_branch_id || undefined,
+          source_customer_ids: selectedSourceIds,
+          dry_run: false,
+        }),
+      });
+    },
+    onSuccess: (result) => {
+      const targetName = mergingTarget?.name || 'cliente destino';
+      const mergedCount = result?.sources?.length || selectedSourceIds.length;
+      setMergingTarget(null);
+      setSelectedSourceIds([]);
+      setMergePreview(null);
+      setMergePreviewKey('');
+      setMergeError('');
+      setDirectoryNotice(`Fusión completada: ${mergedCount} duplicado(s) consolidado(s) en ${targetName}.`);
+      void queryClient.invalidateQueries({ queryKey: ['admin_customers'] });
+    },
+    onError: (err: unknown) => {
+      setMergeError(mapCustomerAdminError(err));
     },
   });
 
@@ -305,28 +503,69 @@ export const CustomersList: React.FC = () => {
 
   const openNewCustomerModal = () => {
     setEditingCustomer(null);
+    setInitialEditPhone('');
     setCustomerForm({
       ...emptyCustomerForm,
       branch_id: selectedBranchId || branches[0]?.id || '',
     });
+    setResetPasswordValue('');
+    setResetConfirmLast4('');
+    setShowResetPassword(false);
+    setResetStatusMsg('');
+    setResetErrorMsg('');
     setFormError('');
     setIsCustomerModalOpen(true);
   };
 
   const openEditCustomerModal = (customer: Customer) => {
     setEditingCustomer(customer);
-    const primaryPhone = customer.phones.find((p) => p.is_primary)?.captured_number || customer.phones[0]?.captured_number || '';
+    const phones = activeCustomerPhones(customer.phones);
+    const primaryPhone = phones.find((p) => p.is_primary)?.captured_number || phones[0]?.captured_number || '';
+    const normalizedPhone = formatTenDigitPhone(primaryPhone);
+    setInitialEditPhone(normalizedPhone);
     setCustomerForm({
       name: customer.name,
       email: customer.email || '',
-      phone: primaryPhone,
+      phone: normalizedPhone,
       birthday_day: String(customer.birthday_day || ''),
       birthday_month: String(customer.birthday_month || ''),
       birthday_year: String(customer.birthday_year || ''),
       branch_id: customer.origin_branch_id || '',
     });
+    setResetPasswordValue('');
+    setResetConfirmLast4('');
+    setShowResetPassword(false);
+    setResetStatusMsg('');
+    setResetErrorMsg('');
     setFormError('');
     setIsCustomerModalOpen(true);
+  };
+
+  const openDeleteModal = (customer: Customer) => {
+    setDeletingCustomer(customer);
+    setDeleteError('');
+  };
+
+  const openMergeModal = (customer: Customer) => {
+    const phones = activeCustomerPhones(customer.phones);
+    const targetPhone = formatTenDigitPhone(
+      phones.find((p) => p.is_primary)?.captured_number || phones[0]?.captured_number,
+    );
+    setMergingTarget(customer);
+    setMergeSearch(targetPhone || '');
+    setSelectedSourceIds([]);
+    setMergePreview(null);
+    setMergePreviewKey('');
+    setMergeError('');
+  };
+
+  const toggleMergeSource = (sourceId: string, checked: boolean) => {
+    setSelectedSourceIds((prev) =>
+      checked ? (prev.includes(sourceId) ? prev : [...prev, sourceId]) : prev.filter((id) => id !== sourceId),
+    );
+    setMergePreview(null);
+    setMergePreviewKey('');
+    setMergeError('');
   };
 
   const openAddressModal = (customer: Customer) => {
@@ -384,6 +623,19 @@ export const CustomersList: React.FC = () => {
           <span>+ Nuevo Cliente</span>
         </Button>
       </div>
+
+      {directoryNotice && (
+        <div role="status" style={{ background: '#ecfdf5', border: '1px solid #a7f3d0', color: '#065f46', padding: '10px 16px', borderRadius: '12px', fontSize: '0.88rem', marginBottom: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <span>{directoryNotice}</span>
+          <button
+            type="button"
+            onClick={() => setDirectoryNotice('')}
+            style={{ background: 'transparent', border: 'none', color: '#065f46', fontWeight: 700, cursor: 'pointer' }}
+          >
+            Cerrar
+          </button>
+        </div>
+      )}
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '16px', marginBottom: '24px' }}>
         <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '16px', padding: '16px 20px', boxShadow: '0 2px 4px rgba(0,0,0,0.02)' }}>
@@ -482,7 +734,7 @@ export const CustomersList: React.FC = () => {
           </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', background: '#f1f5f9', padding: '4px', borderRadius: '12px' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px', background: '#f1f5f9', padding: '4px', borderRadius: '12px' }}>
           {[
             { key: 'all', label: 'Todos' },
             { key: 'vip', label: `⭐ VIPs (${crmData?.summary?.vip_count ?? 0})` },
@@ -544,24 +796,31 @@ export const CustomersList: React.FC = () => {
           </div>
         ) : (
           <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', minWidth: '950px' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', minWidth: '820px' }}>
               <thead>
                 <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0', color: '#475569', fontSize: '0.85rem', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                  <th style={{ padding: '16px 20px', fontWeight: 700 }}>Cliente</th>
-                  <th style={{ padding: '16px 20px', fontWeight: 700 }}>Contacto</th>
-                  <th style={{ padding: '16px 20px', fontWeight: 700 }}>Sucursal Origen</th>
-                  <th style={{ padding: '16px 20px', fontWeight: 700 }}>Domicilios</th>
-                  <th style={{ padding: '16px 20px', fontWeight: 700 }}>Historial Pedidos</th>
-                  <th style={{ padding: '16px 20px', fontWeight: 700 }}>Fiscal (CFDI)</th>
-                  <th style={{ padding: '16px 20px', fontWeight: 700, textAlign: 'right' }}>Acciones</th>
+                  <th style={{ padding: '14px 12px', fontWeight: 700 }}>Cliente</th>
+                  <th style={{ padding: '14px 12px', fontWeight: 700 }}>Contacto</th>
+                  <th style={{ padding: '14px 12px', fontWeight: 700 }}>Sucursal Origen</th>
+                  <th style={{ padding: '14px 12px', fontWeight: 700 }}>Domicilios</th>
+                  <th style={{ padding: '14px 12px', fontWeight: 700 }}>Historial Pedidos</th>
+                  <th style={{ padding: '14px 12px', fontWeight: 700 }}>Fiscal (CFDI)</th>
+                  <th style={{ padding: '14px 12px', fontWeight: 700, textAlign: 'right' }}>Acciones</th>
                 </tr>
               </thead>
               <tbody>
                 {filteredCustomers.map((customer) => {
-                  const primaryPhone = customer.phones.find((p) => p.is_primary) || customer.phones[0];
-                  const cleanPhoneDigits = primaryPhone?.captured_number?.replace(/[^\d]/g, '') || '';
+                  const rowPhones = activeCustomerPhones(customer.phones);
+                  const primaryPhone = rowPhones.find((p) => p.is_primary) || rowPhones[0];
+                  const displayPhone = primaryPhone
+                    ? formatTenDigitPhone(primaryPhone.captured_number || primaryPhone.normalized_number)
+                    : '';
+                  const cleanPhoneDigits = displayPhone.replace(/[^\d]/g, '');
                   const branchName = customer.origin_branch_id ? branchNameMap.get(customer.origin_branch_id) || 'Sucursal Registrada' : 'Corporativo / Todas';
                   const defaultAddress = customer.addresses.find((a) => a.is_default) || customer.addresses[0];
+                  const canManageRow = canManageSpecificCustomer(session, customer.origin_branch_id);
+                  const canEditRow = canEditSpecificCustomer(session, customer.origin_branch_id);
+                  const canDeleteRow = canDeleteCustomerRow(customer);
 
                   return (
                     <tr
@@ -570,7 +829,7 @@ export const CustomersList: React.FC = () => {
                       onMouseEnter={(e) => (e.currentTarget.style.background = '#f8fafc')}
                       onMouseLeave={(e) => (e.currentTarget.style.background = '#ffffff')}
                     >
-                      <td style={{ padding: '16px 20px' }}>
+                      <td style={{ padding: '14px 12px' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
                           <div
                             style={{
@@ -603,13 +862,13 @@ export const CustomersList: React.FC = () => {
                         </div>
                       </td>
 
-                      <td style={{ padding: '16px 20px' }}>
+                      <td style={{ padding: '14px 12px' }}>
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
                           {primaryPhone ? (
                             <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                               <Phone size={14} style={{ color: '#10b981' }} />
                               <span style={{ fontWeight: 600, color: '#334155', fontSize: '0.88rem' }}>
-                                {primaryPhone.captured_number}
+                                {displayPhone}
                               </span>
                               {cleanPhoneDigits.length >= 10 && (
                                 <a
@@ -636,7 +895,7 @@ export const CustomersList: React.FC = () => {
                         </div>
                       </td>
 
-                      <td style={{ padding: '16px 20px' }}>
+                      <td style={{ padding: '14px 12px' }}>
                         <span
                           style={{
                             display: 'inline-flex',
@@ -656,7 +915,7 @@ export const CustomersList: React.FC = () => {
                         </span>
                       </td>
 
-                      <td style={{ padding: '16px 20px' }}>
+                      <td style={{ padding: '14px 12px' }}>
                         {customer.addresses.length > 0 ? (
                           <div>
                             <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '2px' }}>
@@ -677,7 +936,7 @@ export const CustomersList: React.FC = () => {
                         )}
                       </td>
 
-                      <td style={{ padding: '16px 20px' }}>
+                      <td style={{ padding: '14px 12px' }}>
                         {customer.order_summary?.order_count > 0 ? (
                           <div>
                             <div style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', background: '#ecfdf5', color: '#065f46', border: '1px solid #a7f3d0', padding: '3px 9px', borderRadius: '8px', fontSize: '0.82rem', fontWeight: 700 }}>
@@ -693,7 +952,7 @@ export const CustomersList: React.FC = () => {
                         )}
                       </td>
 
-                      <td style={{ padding: '16px 20px' }}>
+                      <td style={{ padding: '14px 12px' }}>
                         {customer.tax_profile?.tax_id ? (
                           <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                             <span style={{ background: '#fdf4ff', color: '#86198f', border: '1px solid #f5d0fe', padding: '3px 8px', borderRadius: '6px', fontSize: '0.8rem', fontWeight: 700 }}>
@@ -705,8 +964,8 @@ export const CustomersList: React.FC = () => {
                         )}
                       </td>
 
-                      <td style={{ padding: '16px 20px', textAlign: 'right' }}>
-                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '6px' }}>
+                      <td style={{ padding: '14px 12px', textAlign: 'right' }}>
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '6px', flexWrap: 'wrap' }}>
                           <button
                             onClick={() => openAddressModal(customer)}
                             title="Gestionar domicilios"
@@ -714,7 +973,7 @@ export const CustomersList: React.FC = () => {
                               background: '#f1f5f9',
                               border: 'none',
                               color: '#334155',
-                              padding: '6px 10px',
+                              padding: '5px 8px',
                               borderRadius: '8px',
                               fontSize: '0.8rem',
                               fontWeight: 600,
@@ -735,7 +994,7 @@ export const CustomersList: React.FC = () => {
                               background: '#f1f5f9',
                               border: 'none',
                               color: '#334155',
-                              padding: '6px 10px',
+                              padding: '5px 8px',
                               borderRadius: '8px',
                               fontSize: '0.8rem',
                               fontWeight: 600,
@@ -751,20 +1010,78 @@ export const CustomersList: React.FC = () => {
 
                           <button
                             onClick={() => openEditCustomerModal(customer)}
-                            title="Editar cliente"
+                            disabled={!canEditRow}
+                            title={
+                              canEditRow
+                                ? 'Editar cliente'
+                                : 'Sin permiso para editar clientes globales o de otra sucursal'
+                            }
                             style={{
                               background: '#f8fafc',
                               border: '1px solid #cbd5e1',
-                              color: '#0f172a',
-                              padding: '6px 10px',
+                              color: canEditRow ? '#0f172a' : '#94a3b8',
+                              padding: '5px 8px',
                               borderRadius: '8px',
                               fontSize: '0.8rem',
                               fontWeight: 700,
-                              cursor: 'pointer',
+                              cursor: canEditRow ? 'pointer' : 'not-allowed',
+                              opacity: canEditRow ? 1 : 0.6,
                             }}
                           >
                             Editar
                           </button>
+
+                          {canManageRow && (
+                            <>
+                              <button
+                                onClick={() => openMergeModal(customer)}
+                                title="Fusionar duplicados hacia este cliente"
+                                style={{
+                                  background: '#eff6ff',
+                                  border: '1px solid #bfdbfe',
+                                  color: '#1d4ed8',
+                                  padding: '5px 8px',
+                                  borderRadius: '8px',
+                                  fontSize: '0.8rem',
+                                  fontWeight: 600,
+                                  cursor: 'pointer',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                }}
+                              >
+                                <GitMerge size={13} />
+                                <span>Fusionar</span>
+                              </button>
+
+                              <button
+                                onClick={() => openDeleteModal(customer)}
+                                disabled={!canDeleteRow}
+                                title={
+                                  canDeleteRow
+                                    ? 'Eliminar cliente sin historial'
+                                    : 'No se puede eliminar: tiene pedidos o historial operativo'
+                                }
+                                style={{
+                                  background: canDeleteRow ? '#fef2f2' : '#f8fafc',
+                                  border: `1px solid ${canDeleteRow ? '#fecaca' : '#e2e8f0'}`,
+                                  color: canDeleteRow ? '#b91c1c' : '#94a3b8',
+                                  padding: '5px 8px',
+                                  borderRadius: '8px',
+                                  fontSize: '0.8rem',
+                                  fontWeight: 600,
+                                  cursor: canDeleteRow ? 'pointer' : 'not-allowed',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  opacity: canDeleteRow ? 1 : 0.7,
+                                }}
+                              >
+                                <Trash2 size={13} />
+                                <span>Eliminar</span>
+                              </button>
+                            </>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -828,9 +1145,15 @@ export const CustomersList: React.FC = () => {
             <span style={{ fontWeight: 600, fontSize: '0.9rem', color: '#334155' }}>Teléfono Móvil (10 dígitos)</span>
             <Input
               value={customerForm.phone}
+              disabled={Boolean(editingCustomer) && !canManageSpecificCustomer(session, editingCustomer?.origin_branch_id)}
               onChange={(e) => setCustomerForm({ ...customerForm, phone: e.target.value })}
               placeholder="Ej. 6691234567"
             />
+            {editingCustomer && !canManageSpecificCustomer(session, editingCustomer.origin_branch_id) && (
+              <span style={{ fontSize: '0.78rem', color: '#64748b' }}>
+                Solo administrador o gerente puede modificar el teléfono.
+              </span>
+            )}
           </label>
 
           <fieldset style={{ border: '1px solid #cbd5e1', borderRadius: 8, padding: 12 }}>
@@ -857,6 +1180,7 @@ export const CustomersList: React.FC = () => {
             <span style={{ fontWeight: 600, fontSize: '0.9rem', color: '#334155' }}>Sucursal de Origen / Asignación</span>
             <select
               value={customerForm.branch_id}
+              disabled={Boolean(editingCustomer)}
               onChange={(e) => setCustomerForm({ ...customerForm, branch_id: e.target.value })}
               style={{
                 height: '40px',
@@ -865,6 +1189,8 @@ export const CustomersList: React.FC = () => {
                 border: '1px solid #cbd5e1',
                 fontSize: '0.9rem',
                 outline: 'none',
+                background: editingCustomer ? '#f8fafc' : '#ffffff',
+                cursor: editingCustomer ? 'not-allowed' : 'pointer',
               }}
             >
               <option value="">🏢 General (Todas las sucursales)</option>
@@ -876,7 +1202,7 @@ export const CustomersList: React.FC = () => {
             </select>
           </label>
 
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '16px' }}>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '8px' }}>
             <Button variant="secondary" onClick={() => setIsCustomerModalOpen(false)}>
               Cancelar
             </Button>
@@ -886,6 +1212,293 @@ export const CustomersList: React.FC = () => {
               onClick={() => createOrUpdateCustomerMutation.mutate()}
             >
               {createOrUpdateCustomerMutation.isPending ? 'Guardando...' : 'Guardar Cliente'}
+            </Button>
+          </div>
+
+          {editingCustomer && canManageSpecificCustomer(session, editingCustomer.origin_branch_id) && (() => {
+            const activePhones = activeCustomerPhones(editingCustomer.phones);
+            const expectedLast4 =
+              editingCustomer.mobile_access?.phone_last4 ||
+              phoneLast4(customerForm.phone) ||
+              phoneLast4(activePhones[0]?.captured_number || activePhones[0]?.normalized_number);
+            const isInactive = editingCustomer.status && editingCustomer.status !== 'active';
+            const canResetHere = !isInactive && !editingCustomer.mobile_access?.linked_to_other && expectedLast4.length === 4;
+
+            return (
+              <div style={{ marginTop: '8px', paddingTop: '14px', borderTop: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 700, fontSize: '0.92rem', color: '#0f172a' }}>
+                    <KeyRound size={15} />
+                    <span>Contraseña de app móvil</span>
+                  </div>
+                  <span style={{ fontSize: '0.76rem', fontWeight: 600, padding: '2px 8px', borderRadius: '9999px', background: editingCustomer.mobile_access?.has_password ? '#ecfdf5' : '#f1f5f9', color: editingCustomer.mobile_access?.has_password ? '#065f46' : '#475569' }}>
+                    {editingCustomer.mobile_access?.linked_to_other
+                      ? 'Teléfono ligado a otro duplicado'
+                      : editingCustomer.mobile_access?.has_password
+                        ? 'Acceso móvil activo'
+                        : 'Sin contraseña móvil'}
+                  </span>
+                </div>
+
+                {editingCustomer.mobile_access?.has_identity &&
+                  editingCustomer.mobile_access.phone_last4 &&
+                  phoneLast4(customerForm.phone) !== editingCustomer.mobile_access.phone_last4 && (
+                    <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', color: '#1e40af', padding: '8px 12px', borderRadius: '8px', fontSize: '0.8rem' }}>
+                      Acceso móvil vinculado al teléfono terminado en ****{editingCustomer.mobile_access.phone_last4}.
+                    </div>
+                  )}
+
+                {resetStatusMsg && (
+                  <div role="status" style={{ background: '#ecfdf5', border: '1px solid #a7f3d0', color: '#065f46', padding: '8px 12px', borderRadius: '8px', fontSize: '0.84rem' }}>
+                    {resetStatusMsg}
+                  </div>
+                )}
+
+                {resetErrorMsg && (
+                  <div role="alert" style={{ background: '#fef2f2', border: '1px solid #fecaca', color: '#b91c1c', padding: '8px 12px', borderRadius: '8px', fontSize: '0.84rem' }}>
+                    {resetErrorMsg}
+                  </div>
+                )}
+
+                {!canResetHere ? (
+                  <p style={{ margin: 0, fontSize: '0.82rem', color: '#64748b' }}>
+                    {isInactive
+                      ? 'Cliente inactivo: no se permite restablecer su contraseña.'
+                      : editingCustomer.mobile_access?.linked_to_other
+                        ? 'El teléfono principal pertenece a la cuenta móvil de otro registro duplicado. Fusiónalos primero.'
+                        : 'Guarda un teléfono móvil de 10 dígitos para habilitar el restablecimiento.'}
+                  </p>
+                ) : (
+                  <>
+                    <label style={{ display: 'grid', gap: '4px' }}>
+                      <span style={{ fontWeight: 600, fontSize: '0.85rem', color: '#334155' }}>
+                        Nueva contraseña móvil (6 caracteres)
+                      </span>
+                      <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                        <Input
+                          type={showResetPassword ? 'text' : 'password'}
+                          minLength={6}
+                          maxLength={6}
+                          autoComplete="new-password"
+                          value={resetPasswordValue}
+                          onChange={(e) => setResetPasswordValue(e.target.value)}
+                          placeholder="Exactamente 6 caracteres"
+                          style={{ flex: 1 }}
+                        />
+                        <Button
+                          variant="secondary"
+                          type="button"
+                          onClick={() => setShowResetPassword((prev) => !prev)}
+                          aria-label={showResetPassword ? 'Ocultar contraseña móvil' : 'Mostrar contraseña móvil'}
+                          style={{ padding: '8px 10px' }}
+                        >
+                          {showResetPassword ? <EyeOff size={15} /> : <Eye size={15} />}
+                        </Button>
+                      </div>
+                    </label>
+
+                    <label style={{ display: 'grid', gap: '4px' }}>
+                      <span style={{ fontWeight: 600, fontSize: '0.85rem', color: '#334155' }}>
+                        Confirmar últimos 4 dígitos del teléfono ({expectedLast4})
+                      </span>
+                      <Input
+                        maxLength={4}
+                        value={resetConfirmLast4}
+                        onChange={(e) => setResetConfirmLast4(e.target.value)}
+                        placeholder={`Escribe ${expectedLast4}`}
+                      />
+                    </label>
+
+                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                      <Button
+                        variant="secondary"
+                        type="button"
+                        disabled={
+                          resetMobilePasswordMutation.isPending ||
+                          !canSubmitPasswordReset(resetPasswordValue, resetConfirmLast4, expectedLast4)
+                        }
+                        onClick={() => resetMobilePasswordMutation.mutate()}
+                      >
+                        {resetMobilePasswordMutation.isPending ? 'Aplicando...' : 'Restablecer contraseña'}
+                      </Button>
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })()}
+        </div>
+      </Modal>
+
+      <Modal
+        isOpen={Boolean(deletingCustomer)}
+        onClose={() => setDeletingCustomer(null)}
+        title={`Eliminar Cliente · ${deletingCustomer?.name || ''}`}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', paddingTop: '8px' }}>
+          {deleteError && (
+            <div role="alert" style={{ background: '#fef2f2', border: '1px solid #fecaca', color: '#b91c1c', padding: '10px 14px', borderRadius: '10px', fontSize: '0.85rem' }}>
+              {deleteError}
+            </div>
+          )}
+          <p style={{ margin: 0, color: '#334155', fontSize: '0.92rem', lineHeight: 1.5 }}>
+            ¿Seguro que deseas eliminar permanentemente a <strong>{deletingCustomer?.name}</strong>?
+            Se eliminarán sus teléfonos, domicilios, datos fiscales y cualquier cuenta móvil vinculada a este registro.
+          </p>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '8px' }}>
+            <Button variant="secondary" onClick={() => setDeletingCustomer(null)}>
+              Cancelar
+            </Button>
+            <Button
+              variant="danger"
+              disabled={deleteCustomerMutation.isPending}
+              onClick={() => deleteCustomerMutation.mutate()}
+            >
+              {deleteCustomerMutation.isPending ? 'Eliminando...' : 'Confirmar eliminación'}
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal
+        isOpen={Boolean(mergingTarget)}
+        onClose={() => setMergingTarget(null)}
+        size="lg"
+        title={`Fusionar Duplicados · ${mergingTarget?.name || ''}`}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', paddingTop: '8px' }}>
+          {mergeError && (
+            <div role="alert" style={{ background: '#fef2f2', border: '1px solid #fecaca', color: '#b91c1c', padding: '10px 14px', borderRadius: '10px', fontSize: '0.85rem' }}>
+              {mergeError}
+            </div>
+          )}
+
+          {mergingTarget && (() => {
+            const activeTargetPhone = activeCustomerPhones(mergingTarget.phones)[0];
+            return (
+              <div style={{ background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: '10px', padding: '12px 14px', fontSize: '0.88rem', color: '#065f46' }}>
+                <strong>Destino que se conserva:</strong> {mergingTarget.name} · Tel:{' '}
+                {formatTenDigitPhone(
+                  activeTargetPhone?.captured_number || activeTargetPhone?.normalized_number,
+                ) || 'Sin teléfono'}{' '}
+                ({mergingTarget.order_summary?.order_count || 0} pedidos)
+              </div>
+            );
+          })()}
+
+          <label style={{ display: 'grid', gap: '4px' }}>
+            <span style={{ fontWeight: 600, fontSize: '0.85rem', color: '#334155' }}>
+              Buscar clientes duplicados a absorber
+            </span>
+            <Input
+              value={mergeSearch}
+              onChange={(e) => setMergeSearch(e.target.value)}
+              placeholder="Buscar por nombre, teléfono o correo..."
+            />
+          </label>
+
+          <div style={{ border: '1px solid #e2e8f0', borderRadius: '10px', maxHeight: '220px', overflowY: 'auto', padding: '6px' }}>
+            {isSearchingMergeCandidates ? (
+              <p style={{ margin: '12px', fontSize: '0.85rem', color: '#64748b' }}>Buscando clientes...</p>
+            ) : mergeCandidates.length === 0 ? (
+              <p style={{ margin: '12px', fontSize: '0.85rem', color: '#64748b' }}>
+                No se encontraron otros clientes con ese criterio.
+              </p>
+            ) : (
+              mergeCandidates.map((candidate) => {
+                const activeCandidatePhone = activeCustomerPhones(candidate.phones)[0];
+                const candidatePhone = formatTenDigitPhone(
+                  activeCandidatePhone?.captured_number || activeCandidatePhone?.normalized_number,
+                );
+                const candidateManageable = canManageSpecificCustomer(session, candidate.origin_branch_id);
+                const checked = selectedSourceIds.includes(candidate.id);
+                return (
+                  <label
+                    key={candidate.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '10px',
+                      padding: '8px 10px',
+                      borderRadius: '8px',
+                      cursor: candidateManageable ? 'pointer' : 'not-allowed',
+                      opacity: candidateManageable ? 1 : 0.55,
+                      background: checked ? '#eff6ff' : 'transparent',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <input
+                        type="checkbox"
+                        disabled={!candidateManageable}
+                        checked={checked}
+                        onChange={(e) => toggleMergeSource(candidate.id, e.target.checked)}
+                      />
+                      <div>
+                        <div style={{ fontWeight: 600, fontSize: '0.88rem', color: '#0f172a' }}>
+                          {candidate.name}
+                        </div>
+                        <div style={{ fontSize: '0.78rem', color: '#64748b' }}>
+                          {candidatePhone || 'Sin tel.'} ·{' '}
+                          {candidate.origin_branch_id
+                            ? branchNameMap.get(candidate.origin_branch_id) || 'Sucursal'
+                            : 'Corporativo'}{' '}
+                          · {candidate.order_summary?.order_count || 0} pedidos
+                          {!candidateManageable ? ' (Sin permiso en esta sucursal)' : ''}
+                        </div>
+                      </div>
+                    </div>
+                  </label>
+                );
+              })
+            )}
+          </div>
+
+          {mergePreview && mergePreviewKey === currentMergeKey && (
+            <div style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '12px 14px', fontSize: '0.84rem', color: '#1e293b' }}>
+              <div style={{ fontWeight: 700, marginBottom: '6px' }}>Vista previa de consolidación</div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '6px' }}>
+                <span>Pedidos a reasignar: <strong>{mergePreview.moved.orders}</strong></span>
+                <span>Entregas a reasignar: <strong>{mergePreview.moved.delivery_assignments}</strong></span>
+                <span>Solicitudes públicas: <strong>{mergePreview.moved.public_order_intents}</strong></span>
+                <span>Teléfonos nuevos: <strong>{mergePreview.moved.phones}</strong></span>
+                <span>Domicilios a mover: <strong>{mergePreview.moved.addresses}</strong></span>
+                <span>Perfil fiscal movido: <strong>{mergePreview.moved.tax_profiles}</strong></span>
+                <span>Accesos móviles transferidos: <strong>{mergePreview.moved.mobile_identities_transferred}</strong></span>
+                <span>Accesos móviles duplicados desactivados: <strong>{mergePreview.moved.mobile_identities_deactivated}</strong></span>
+              </div>
+              {mergePreview.filled_fields.length > 0 && (
+                <div style={{ marginTop: '6px', color: '#475569' }}>
+                  Campos vacíos completados en destino: <strong>{mergePreview.filled_fields.join(', ')}</strong>
+                </div>
+              )}
+              <div style={{ marginTop: '6px', color: '#64748b', fontSize: '0.8rem' }}>
+                Los pedidos históricos conservan intactos el nombre y domicilio originales de captura.
+              </div>
+            </div>
+          )}
+
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '8px', flexWrap: 'wrap' }}>
+            <Button variant="secondary" onClick={() => setMergingTarget(null)}>
+              Cancelar
+            </Button>
+            <Button
+              variant="secondary"
+              disabled={selectedSourceIds.length === 0 || previewMergeMutation.isPending}
+              onClick={() => previewMergeMutation.mutate()}
+            >
+              {previewMergeMutation.isPending ? 'Calculando...' : 'Ver vista previa'}
+            </Button>
+            <Button
+              variant="primary"
+              disabled={
+                !mergePreview ||
+                mergePreviewKey !== currentMergeKey ||
+                confirmMergeMutation.isPending
+              }
+              onClick={() => confirmMergeMutation.mutate()}
+            >
+              {confirmMergeMutation.isPending ? 'Fusionando...' : 'Confirmar fusión'}
             </Button>
           </div>
         </div>

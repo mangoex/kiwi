@@ -12794,7 +12794,7 @@ def require_permission(
     if organization_authority:
         persisted_permission = session.execute(
             sa.select(models.permissions.c.id)
-            .where(models.permissions.c.code == permission_code)
+            .where(models.permissions.c.code.in_(compatible_codes))
             .limit(1)
         ).scalar_one_or_none()
         if persisted_permission:
@@ -12844,6 +12844,10 @@ def _protected_count_authority(
 def _compatible_permission_codes(permission_code: str) -> set[str]:
     if permission_code in {"cash.withdraw", "cash.movement.withdraw"}:
         return {"cash.withdraw", "cash.movement.withdraw"}
+    if permission_code == "customers.manage":
+        return {"customers.manage", "admin.manage", "catalog.manage"}
+    if permission_code == "customers.edit":
+        return {"orders.create", "customers.manage", "admin.manage", "catalog.manage"}
     if permission_code == "purchases.manage":
         return {"catalog.manage", "purchases.manage", "admin.manage"}
     if permission_code == "purchases.read":
@@ -12963,7 +12967,7 @@ def _actor_has_permission(
     return (
         session.execute(
             sa.select(models.permissions.c.id)
-            .where(models.permissions.c.code == permission_code)
+            .where(models.permissions.c.code.in_(compatible_codes))
             .limit(1)
         ).scalar_one_or_none()
         is not None
@@ -13096,7 +13100,9 @@ def _actor_has_organization_scope(
         if (
             session.scalar(
                 sa.select(models.permissions.c.id)
-                .where(models.permissions.c.code == permission_code)
+                .where(
+                    models.permissions.c.code.in_(_compatible_permission_codes(permission_code))
+                )
                 .limit(1)
             )
             is not None
@@ -22396,6 +22402,11 @@ def normalize_mexican_phone(value: str) -> str:
     raise BusinessError("invalid_phone", "Mexican phone must contain 10 digits")
 
 
+def ten_digit_phone(value: str) -> str:
+    """Captured/display form of a Mexican phone: 10 digits without the country code."""
+    return normalize_mexican_phone(value)[-10:]
+
+
 def create_customer(
     session: Session,
     name: str,
@@ -22440,7 +22451,7 @@ def create_customer(
     }
     phone_rows: list[dict[str, Any]] = []
     for index, phone in enumerate(phones):
-        captured = str(phone.get("number", "")).strip()
+        captured = ten_digit_phone(str(phone.get("number", "")).strip())
         phone_rows.append(
             {
                 "id": _id(),
@@ -22573,8 +22584,12 @@ def update_customer(
     branch_id: str | None,
     actor_user_id: str | None = None,
 ) -> dict[str, Any]:
+    from restaurant_os import mobile_customers
+
     actor_id = _actor_user_id(actor_user_id)
-    require_permission(session, actor_id, "orders.create", branch_id)
+    require_permission(session, actor_id, "customers.edit", branch_id)
+    mobile_customers._organization_lock(session, ORGANIZATION_ID)
+
     current = (
         session.execute(
             sa.select(models.customers).where(
@@ -22586,7 +22601,28 @@ def update_customer(
         .first()
     )
     if not current:
-        raise BusinessError("customer_not_found", "Customer was not found")
+        raise NotFoundError("customer_not_found", "Customer was not found")
+
+    has_phone_edit = bool(str(payload.get("phone") or "").strip())
+    required_perm = (
+        "customers.manage" if ("status" in payload or has_phone_edit) else "customers.edit"
+    )
+    origin_branch = current.get("origin_branch_id")
+    if origin_branch is not None:
+        require_permission(session, actor_id, required_perm, str(origin_branch))
+    elif not _actor_has_organization_scope(session, actor_id, required_perm):
+        _record_authorization_denied(
+            session,
+            actor_user_id=actor_id,
+            permission_code=required_perm,
+            branch_id=None,
+            reason="organization_scope_required",
+        )
+        raise AuthorizationError(
+            "permission_denied",
+            "Organization scope is required to update global customers",
+        )
+
     updates: dict[str, Any] = {"updated_at": _now()}
     if "name" in payload:
         name = str(payload["name"]).strip()
@@ -22601,9 +22637,30 @@ def update_customer(
         if customer_type not in {"person", "company"}:
             raise BusinessError("invalid_customer_type", "Customer type must be person or company")
         updates["customer_type"] = customer_type
-    for field in ("customer_segment", "notes", "status"):
+    for field in ("customer_segment", "notes"):
         if field in payload:
             updates[field] = payload[field]
+    if "status" in payload:
+        raw_status = payload["status"]
+        if not isinstance(raw_status, str):
+            raise BusinessError(
+                "invalid_customer_status", "Customer status must be active or inactive"
+            )
+        normalized_status = raw_status.strip().lower()
+        if normalized_status not in {"active", "inactive"}:
+            raise BusinessError(
+                "invalid_customer_status", "Customer status must be active or inactive"
+            )
+        updates["status"] = normalized_status
+
+    phone_update: dict[str, Any] | None = None
+    if has_phone_edit:
+        captured = ten_digit_phone(str(payload["phone"]).strip())
+        phone_update = {
+            "captured_number": captured,
+            "normalized_number": normalize_mexican_phone(captured),
+            "updated_at": _now(),
+        }
     if any(field in payload for field in ("birthday_day", "birthday_month", "birthday_year")):
         from restaurant_os.customer_profile import birthday_values
 
@@ -22611,16 +22668,100 @@ def update_customer(
             updates.update(birthday_values({**dict(current), **payload}))
         except ValueError as exc:
             raise BusinessError("invalid_birthday", str(exc)) from exc
-    session.execute(
-        sa.update(models.customers).where(models.customers.c.id == customer_id).values(**updates)
+
+    linked_identity: dict[str, Any] | None = None
+    sync_identity_phone = False
+    if phone_update:
+        linked_row = (
+            session.execute(
+                sa.select(models.mobile_customer_identities).where(
+                    models.mobile_customer_identities.c.organization_id == ORGANIZATION_ID,
+                    models.mobile_customer_identities.c.customer_id == customer_id,
+                )
+            )
+            .mappings()
+            .first()
+        )
+        if linked_row:
+            linked_identity = dict(linked_row)
+            if linked_identity["phone"] != phone_update["normalized_number"]:
+                collision = session.scalar(
+                    sa.select(models.mobile_customer_identities.c.id).where(
+                        models.mobile_customer_identities.c.organization_id == ORGANIZATION_ID,
+                        models.mobile_customer_identities.c.phone
+                        == phone_update["normalized_number"],
+                        models.mobile_customer_identities.c.id != linked_identity["id"],
+                    )
+                )
+                if collision:
+                    raise BusinessError(
+                        "mobile_phone_in_use",
+                        "Phone is already linked to another mobile account",
+                    )
+                sync_identity_phone = True
+
+    update_result = session.execute(
+        sa.update(models.customers)
+        .where(
+            models.customers.c.id == customer_id,
+            models.customers.c.organization_id == ORGANIZATION_ID,
+        )
+        .values(**updates)
     )
+    if getattr(update_result, "rowcount", None) != 1:
+        raise NotFoundError("customer_not_found", "Customer was not found")
+    if phone_update:
+        primary = session.execute(
+            sa.select(models.customer_phones.c.id)
+            .where(
+                models.customer_phones.c.customer_id == customer_id,
+                models.customer_phones.c.status == "active",
+            )
+            .order_by(
+                models.customer_phones.c.is_primary.desc(),
+                models.customer_phones.c.created_at,
+            )
+            .limit(1)
+        ).scalar()
+        if primary:
+            session.execute(
+                sa.update(models.customer_phones)
+                .where(models.customer_phones.c.id == primary)
+                .values(**phone_update)
+            )
+        else:
+            session.execute(
+                models.customer_phones.insert().values(
+                    id=_id(),
+                    customer_id=customer_id,
+                    phone_type="mobile",
+                    is_primary=True,
+                    whatsapp_enabled=False,
+                    is_verified=False,
+                    status="active",
+                    created_at=_now(),
+                    **phone_update,
+                )
+            )
+        if sync_identity_phone and linked_identity is not None:
+            session.execute(
+                models.mobile_customer_identities.update()
+                .where(models.mobile_customer_identities.c.id == linked_identity["id"])
+                .values(phone=phone_update["normalized_number"])
+            )
+            session.execute(
+                models.mobile_customer_sessions.update()
+                .where(models.mobile_customer_sessions.c.identity_id == linked_identity["id"])
+                .values(revoked=True)
+            )
+        updates["phone"] = phone_update["captured_number"]
     _audit(
         session,
         "customer.updated",
         "customer",
         customer_id,
         updates,
-        branch_id,
+        origin_branch or branch_id,
         actor_user_id=actor_id,
     )
     session.commit()
@@ -22904,12 +23045,27 @@ def list_customers_page(
     normalized_query = str(query_text or "").strip()
     if normalized_query:
         pattern = f"%{normalized_query}%"
-        # Search by name, email, or phone (captured or normalized).
+        # Search by name, email, or phone (captured or normalized, including formatted +52 queries).
+        phone_clauses = [
+            models.customer_phones.c.captured_number.ilike(pattern),
+            models.customer_phones.c.normalized_number.ilike(pattern),
+        ]
+        query_digits = "".join(character for character in normalized_query if character.isdigit())
+        if len(query_digits) >= 4 and set(normalized_query) <= set("0123456789+- ()"):
+            search_digits = (
+                query_digits[2:]
+                if len(query_digits) == 12 and query_digits.startswith("52")
+                else query_digits
+            )
+            digits_pattern = f"%{search_digits}%"
+            phone_clauses.extend(
+                [
+                    models.customer_phones.c.captured_number.ilike(digits_pattern),
+                    models.customer_phones.c.normalized_number.ilike(digits_pattern),
+                ]
+            )
         phone_match_ids = sa.select(models.customer_phones.c.customer_id).where(
-            sa.or_(
-                models.customer_phones.c.captured_number.ilike(pattern),
-                models.customer_phones.c.normalized_number.ilike(pattern),
-            ),
+            sa.or_(*phone_clauses),
             models.customer_phones.c.status == "active",
         )
         criteria.append(
@@ -23077,11 +23233,79 @@ def list_customers_page(
             reference = payload.get("legacy_address") if isinstance(payload, dict) else None
             legacy_by_customer[cid] = str(reference) if reference else None
 
+    history_ids: set[str] = set()
+    history_tables: tuple[sa.Table, ...] = (
+        models.orders,
+        models.public_order_intents,
+        models.delivery_assignments,
+    )
+    for hist_table in history_tables:
+        matched_ids: list[Any] = list(
+            session.scalars(
+                sa.select(hist_table.c.customer_id)
+                .where(hist_table.c.customer_id.in_(customer_ids))
+                .distinct()
+            )
+        )
+        history_ids.update(str(cid) for cid in matched_ids if cid is not None)
+
+    linked_identities = {
+        str(row["customer_id"]): dict(row)
+        for row in session.execute(
+            sa.select(
+                models.mobile_customer_identities.c.id,
+                models.mobile_customer_identities.c.customer_id,
+                models.mobile_customer_identities.c.phone,
+            ).where(
+                models.mobile_customer_identities.c.organization_id == ORGANIZATION_ID,
+                models.mobile_customer_identities.c.customer_id.in_(customer_ids),
+            )
+        ).mappings()
+    }
+    active_normalized_phones = {
+        str(p["normalized_number"])
+        for cphones in phones_by_customer.values()
+        for p in cphones
+        if p.get("status") == "active" and p.get("normalized_number")
+    }
+    identities_by_phone = (
+        {
+            str(row["phone"]): dict(row)
+            for row in session.execute(
+                sa.select(
+                    models.mobile_customer_identities.c.id,
+                    models.mobile_customer_identities.c.customer_id,
+                    models.mobile_customer_identities.c.phone,
+                ).where(
+                    models.mobile_customer_identities.c.organization_id == ORGANIZATION_ID,
+                    models.mobile_customer_identities.c.phone.in_(active_normalized_phones),
+                )
+            ).mappings()
+        }
+        if active_normalized_phones
+        else {}
+    )
+    all_identity_ids = {
+        *(str(row["id"]) for row in linked_identities.values()),
+        *(str(row["id"]) for row in identities_by_phone.values()),
+    }
+    credential_identity_ids: set[str] = set()
+    if all_identity_ids:
+        cred_rows: list[Any] = list(
+            session.scalars(
+                sa.select(models.mobile_customer_credentials.c.identity_id).where(
+                    models.mobile_customer_credentials.c.identity_id.in_(all_identity_ids)
+                )
+            )
+        )
+        credential_identity_ids = {str(iid) for iid in cred_rows if iid is not None}
+
     items = []
     for row in customer_rows:
         customer = dict(row)
         customer_id = str(row["id"])
-        customer["phones"] = phones_by_customer[customer_id]
+        cphones = phones_by_customer[customer_id]
+        customer["phones"] = cphones
         customer["addresses"] = addresses_by_customer[customer_id]
         customer["legacy_address_reference"] = legacy_by_customer.get(customer_id)
         customer["tax_profile"] = tax_by_customer.get(customer_id)
@@ -23095,6 +23319,47 @@ def list_customers_page(
                 "recent_orders": [],
             },
         )
+        customer["has_operational_history"] = customer_id in history_ids
+        linked = linked_identities.get(customer_id)
+        primary_active = next((p for p in cphones if p.get("status") == "active"), None)
+        if linked:
+            customer["mobile_access"] = {
+                "has_identity": True,
+                "has_password": str(linked["id"]) in credential_identity_ids,
+                "linked_to_other": False,
+                "phone_last4": str(linked["phone"])[-4:] if linked.get("phone") else None,
+            }
+        elif primary_active:
+            norm_phone = str(primary_active["normalized_number"])
+            by_phone = identities_by_phone.get(norm_phone)
+            if by_phone and by_phone.get("customer_id") and str(by_phone["customer_id"]) != customer_id:
+                customer["mobile_access"] = {
+                    "has_identity": False,
+                    "has_password": False,
+                    "linked_to_other": True,
+                    "phone_last4": norm_phone[-4:],
+                }
+            elif by_phone:
+                customer["mobile_access"] = {
+                    "has_identity": True,
+                    "has_password": str(by_phone["id"]) in credential_identity_ids,
+                    "linked_to_other": False,
+                    "phone_last4": norm_phone[-4:],
+                }
+            else:
+                customer["mobile_access"] = {
+                    "has_identity": False,
+                    "has_password": False,
+                    "linked_to_other": False,
+                    "phone_last4": norm_phone[-4:],
+                }
+        else:
+            customer["mobile_access"] = {
+                "has_identity": False,
+                "has_password": False,
+                "linked_to_other": False,
+                "phone_last4": None,
+            }
         items.append(customer)
     return {"items": items, "total": total, "limit": bounded_limit, "offset": bounded_offset}
 
@@ -29137,17 +29402,14 @@ def _resolve_order_customer_snapshots(
         if delivery_address_id:
             raise BusinessError("customer_required", "Address cannot be used without a customer")
         return None, None
-    customer = (
-        session.execute(
-            sa.select(models.customers).where(
-                models.customers.c.id == customer_id,
-                models.customers.c.organization_id == ORGANIZATION_ID,
-                models.customers.c.status == "active",
-            )
-        )
-        .mappings()
-        .first()
+    customer_stmt = sa.select(models.customers).where(
+        models.customers.c.id == customer_id,
+        models.customers.c.organization_id == ORGANIZATION_ID,
+        models.customers.c.status == "active",
     )
+    if session.get_bind().dialect.name == "postgresql":
+        customer_stmt = customer_stmt.with_for_update(key_share=True)
+    customer = session.execute(customer_stmt).mappings().first()
     if not customer:
         raise BusinessError("customer_not_found", "Active customer was not found")
     phones = [
@@ -29363,6 +29625,8 @@ def build_session_profile(
         "inventory.count.review",
         "inventory.count.approve",
         "cash.concept.manage",
+        "customers.edit",
+        "customers.manage",
         "orders.read",
         "reports.sales.read",
         "reports.ingredient_sales.read",
@@ -29388,6 +29652,8 @@ def build_session_profile(
         "dashboard.read",
         "reports.ingredient_sales.read",
         "reports.expenses.read",
+        "customers.edit",
+        "customers.manage",
     ):
         admin_capabilities[f"{code}.organization"] = _actor_has_organization_scope(
             session, actor, code
@@ -30583,17 +30849,14 @@ def create_public_order_intent(
     }
     customer_email: str | None = None
     if customer_id is not None:
-        customer = (
-            session.execute(
-                sa.select(models.customers).where(
-                    models.customers.c.id == customer_id,
-                    models.customers.c.organization_id == organization_id,
-                    models.customers.c.status == "active",
-                )
-            )
-            .mappings()
-            .first()
+        customer_stmt = sa.select(models.customers).where(
+            models.customers.c.id == customer_id,
+            models.customers.c.organization_id == organization_id,
+            models.customers.c.status == "active",
         )
+        if session.get_bind().dialect.name == "postgresql":
+            customer_stmt = customer_stmt.with_for_update(key_share=True)
+        customer = session.execute(customer_stmt).mappings().first()
         if not customer:
             raise BusinessError("customer_not_found", "Active mobile customer was not found")
         customer_email = customer["email"]

@@ -7,7 +7,7 @@
     },
     {
       "path": ".github/workflows/ci.yml",
-      "sha256": "612e37b8b83f63f1eb2162fb43915e41bc5385404e6d8aa95b872026f093c801",
+      "sha256": "43b511f65e4c7282ff948b07d9e76d6bfb1a41f5109bdda4b79172a11596dcf9",
       "provenance": "restaurantos-ci-test-services-v1"
     },
     {

@@ -1925,3 +1925,36 @@ Alcance aprobado por el usuario para `R3` (cobro atómico, N métodos, regla SAT
   `/orders/{id}/payments`); el POS congela la intención completa bajo un único `Idempotency-Key`
   para recuperación ante fallos, dispara apertura del cajón únicamente cuando existe algún tramo
   `cash` y sincroniza deterministamente de SQLite local (`edge-gateway`) a PostgreSQL central.
+
+## CRM-ADMIN-001 Administración de clientes, contraseña móvil, eliminación y fusión
+
+- `PRD-FR-309`: Sólo actores con capacidad `customers.manage` (`admin.manage` o `catalog.manage`,
+  cubriendo Dueño/Administrador y Gerente/Supervisor y excluyendo `Líder`, `Cajero Jefe`, `Cajero`
+  y roles de inventario), validada en servidor y acotada por sucursal (`origin_branch_id`,
+  exigiendo alcance organizacional cuando `origin_branch_id` es `null`), pueden ejecutar en el
+  directorio administrativo de clientes:
+  1. **Restablecimiento/creación de contraseña móvil**: establecer una contraseña de exactamente
+     `6` caracteres libres (sin truncar ni recortar espacios) para un cliente `active`, previa
+     confirmación escrita de los últimos 4 dígitos del teléfono. Revoca sesiones móviles activas,
+     limpia el throttle telefónico vigente, nunca expone ni registra la contraseña, rechaza
+     clientes inactivos sin reactivarlos y bloquea la captura si la identidad móvil pertenece a
+     otro cliente duplicado. Si el cliente sólo tiene teléfono registrado y no tiene identidad móvil
+     vinculada ni en uso por otro cliente, crea y vincula dicha identidad móvil.
+  2. **Eliminación exclusiva sin historial**: eliminar permanentemente un cliente únicamente cuando
+     tiene `0` registros de historial operativo (`orders` incluyendo `CANCELLED`,
+     `public_order_intents` y `delivery_assignments`), removiendo sus teléfonos, domicilios, perfil
+     fiscal e identidad/credenciales/sesiones móviles explícitamente vinculadas y registrando
+     auditoría `customer.deleted`; ante cualquier historial rechaza con `409 customer_has_history`.
+  3. **Fusión de duplicados con vista previa**: fusionar uno o más clientes duplicados sobre un
+     cliente destino `active` tras vista previa de sólo lectura (`dry_run: true`). Reasigna
+     `customer_id` en el historial sin modificar snapshots históricos (`customer_snapshot`,
+     `delivery_address_snapshot`, `customer_name_snapshot`), consolida teléfonos sin duplicados,
+     domicilios y perfil fiscal sin sobreescribir el destino, completa sólo campos vacíos (`email`,
+     `notes` y cumpleaños completo de forma atómica sin mezclar año con día/mes ajenos), conserva
+     la identidad móvil del destino desactivando/eliminando duplicadas de origen (o transfiere la
+     de origen cuando el destino carece de identidad) y registra auditoría `customer.merged` con
+     todos los identificadores afectados.
+  4. **Normalización telefónica a 10 dígitos sin `+52`**: almacenar `captured_number` y mostrar en
+     captura/edición administrativa los teléfonos mexicanos como `10` dígitos sin `+52`,
+     conservando `+52XXXXXXXXXX` en `normalized_number` y búsqueda compatible con ambos formatos,
+     signos o espacios, sin alterar registros históricos existentes en producción.

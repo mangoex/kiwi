@@ -115,6 +115,7 @@ from restaurant_os.product_onboarding_ai import (
     execute_canonical_product_onboarding,
     process_onboarding_turn,
 )
+from restaurant_os import customer_admin
 from restaurant_os.integrations import channel_service
 from restaurant_os.invoicing.service import InvoicingService
 from restaurant_os.invoicing.authority import public_config, require_configuration_permission
@@ -4894,6 +4895,11 @@ def _business_response(operation: Callable[[], ResponseT]) -> ResponseT:
         status_code = {
             "category_version_conflict": 409,
             "delivery_selection_invalid": 422,
+            "mobile_password_policy": 422,
+            "confirmation_mismatch": 422,
+            "invalid_merge": 422,
+            "invalid_branch_id": 422,
+            "invalid_customer_status": 422,
             "delivery_quote_stale": 409,
             "delivery_policy_version_conflict": 409,
             "delivery_default_invalid": 409,
@@ -6736,12 +6742,104 @@ def put_customer(
     actor_user_id: ActorUserDep = None,
     authorization: AuthorizationDep = None,
 ) -> dict[str, Any]:
-    branch_id = payload.get("branch_id")
+    raw_branch_id = payload.get("branch_id")
 
     def operation() -> dict[str, Any]:
         actor_id = _required_actor_from_request(actor_user_id, authorization)
-        authorized_branch = authorize_branch_scope(session, actor_id, "orders.create", branch_id)
+        if raw_branch_id is not None and not isinstance(raw_branch_id, str):
+            raise BusinessError("invalid_branch_id", "branch_id must be a string")
+        cleaned_branch = (
+            raw_branch_id.strip() if isinstance(raw_branch_id, str) and raw_branch_id.strip() else None
+        )
+        if cleaned_branch is not None:
+            authorized_branch = authorize_branch_scope(
+                session, actor_id, "customers.edit", cleaned_branch
+            )
+        else:
+            require_permission(session, actor_id, "customers.edit", None)
+            authorized_branch = None
         return update_customer(session, customer_id, payload, authorized_branch, actor_id)
+
+    return _business_response(operation)
+
+
+@router.post("/customers/{customer_id}/mobile-password")
+def post_customer_mobile_password(
+    customer_id: str,
+    payload: dict[str, Any],
+    session: SessionDep,
+    actor_user_id: ActorUserDep = None,
+    authorization: AuthorizationDep = None,
+) -> dict[str, Any]:
+    def operation() -> dict[str, Any]:
+        actor_id = _required_actor_from_request(actor_user_id, authorization)
+        password = payload.get("password")
+        if not isinstance(password, str):
+            raise BusinessError("mobile_password_policy", "Password must be a 6-character string")
+        confirm_last4 = payload.get("confirm_phone_last4")
+        if not isinstance(confirm_last4, str):
+            raise BusinessError(
+                "confirmation_mismatch", "Last 4 digits confirmation must be a string"
+            )
+        branch_id = payload.get("branch_id")
+        if branch_id is not None and not isinstance(branch_id, str):
+            raise BusinessError("invalid_branch_id", "branch_id must be a string")
+        return customer_admin.reset_mobile_password(
+            session,
+            customer_id,
+            password,
+            confirm_last4,
+            branch_id,
+            actor_id,
+        )
+
+    return _business_response(operation)
+
+
+@router.delete("/customers/{customer_id}")
+def delete_customer_route(
+    customer_id: str,
+    session: SessionDep,
+    branch_id: str | None = None,
+    actor_user_id: ActorUserDep = None,
+    authorization: AuthorizationDep = None,
+) -> dict[str, Any]:
+    def operation() -> dict[str, Any]:
+        actor_id = _required_actor_from_request(actor_user_id, authorization)
+        return customer_admin.delete_customer(session, customer_id, branch_id, actor_id)
+
+    return _business_response(operation)
+
+
+@router.post("/customers/{customer_id}/merge")
+def post_customer_merge(
+    customer_id: str,
+    payload: dict[str, Any],
+    session: SessionDep,
+    actor_user_id: ActorUserDep = None,
+    authorization: AuthorizationDep = None,
+) -> dict[str, Any]:
+    def operation() -> dict[str, Any]:
+        actor_id = _required_actor_from_request(actor_user_id, authorization)
+        sources = payload.get("source_customer_ids")
+        if not isinstance(sources, list) or not all(isinstance(item, str) for item in sources):
+            raise BusinessError(
+                "invalid_merge", "source_customer_ids must be a list of strings"
+            )
+        dry_run = payload.get("dry_run", False)
+        if not isinstance(dry_run, bool):
+            raise BusinessError("invalid_merge", "dry_run must be a boolean")
+        branch_id = payload.get("branch_id")
+        if branch_id is not None and not isinstance(branch_id, str):
+            raise BusinessError("invalid_branch_id", "branch_id must be a string")
+        return customer_admin.merge_customers(
+            session,
+            customer_id,
+            list(sources),
+            branch_id,
+            actor_id,
+            dry_run=dry_run,
+        )
 
     return _business_response(operation)
 

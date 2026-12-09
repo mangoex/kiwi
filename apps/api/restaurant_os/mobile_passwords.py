@@ -83,6 +83,20 @@ def _store_password(session: Session, identity_id: str, password: str) -> None:
         session.execute(table.insert().values(identity_id=identity_id, **values))
 
 
+def store_password(session: Session, identity_id: str, password: str) -> None:
+    """Administrative reset entry point; shares the exact-6 policy and hash of user changes."""
+    _store_password(session, identity_id, password)
+
+
+def clear_phone_throttle(session: Session, organization: str, phone: str, secret: str) -> None:
+    """Remove the current phone bucket so a reset customer can log in immediately."""
+    window = int(customers.now().timestamp()) // 900
+    bucket = hmac.new(secret.encode(), f"{organization}|phone|{phone}|{window}".encode(),
+                      hashlib.sha256).hexdigest()
+    session.execute(models.mobile_auth_attempts.delete().where(
+        models.mobile_auth_attempts.c.bucket_key == bucket))
+
+
 def _issue(session: Session, identity: dict[str, Any], key: dict[str, Any],
            action: str, revoke: bool = False) -> tuple[dict[str, Any], str]:
     if revoke:

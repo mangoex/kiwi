@@ -292,7 +292,7 @@ def _insert_phone(session: Session, customer_id: str, phone: str, verified: bool
         models.customer_phones.insert().values(
             id=str(uuid4()),
             customer_id=customer_id,
-            captured_number=phone,
+            captured_number=phone[-10:],
             normalized_number=phone,
             phone_type="mobile",
             is_primary=True,

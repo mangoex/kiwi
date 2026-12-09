@@ -53,3 +53,32 @@ Feature: Consultar y pedir con identidad propia
     And una cuenta previa con contraseña de 15 o más caracteres sigue pudiendo iniciar sesión y rotarla a 6 caracteres
     And tras 5 intentos en 15 minutos sobre el mismo teléfono el sexto intento se rechaza con límite alcanzado
 ```
+
+## BDD-FEAT-162 CRM-ADMIN-001
+
+```gherkin
+@PRD-FR-309 @crm @admin @r3
+Feature: Administración segura de clientes, contraseña móvil, eliminación y fusión
+
+  @BDD-SC-838
+  Scenario: Restablecer o crear contraseña móvil de 6 caracteres con confirmación y alcance
+    Given un cliente activo en el directorio y un actor con permiso de administración o gerencia en su sucursal
+    When restablece la contraseña móvil a exactamente 6 caracteres confirmando los últimos 4 dígitos del teléfono
+    Then se almacena el hash, se crea y vincula identidad móvil si sólo existía teléfono sin duplicar cuentas, se limpia el throttle del teléfono, se revocan sesiones previas y se audita sin registrar la contraseña
+    And se rechaza si la contraseña no tiene 6 caracteres, si los últimos 4 dígitos no coinciden, si el cliente está inactivo, si la identidad móvil pertenece a otro cliente o si el actor es Cajero, Líder, otro gerente de distinta sucursal o carece de alcance organizacional sobre clientes globales
+
+  @BDD-SC-839
+  Scenario: Eliminar cliente únicamente sin historial operativo ni rastro de acceso móvil
+    Given un cliente sin pedidos ni intenciones públicas ni asignaciones de entrega y otro cliente con un pedido incluso cancelado
+    When un actor autorizado solicita eliminar ambos clientes
+    Then el cliente con historial es rechazado con 409 customer_has_history
+    And el cliente sin historial se elimina junto con sus teléfonos, domicilios, perfil fiscal e identidad o sesiones móviles vinculadas generando auditoría customer.deleted
+
+  @BDD-SC-840
+  Scenario: Fusionar duplicados con vista previa, snapshots intactos y teléfonos de 10 dígitos
+    Given dos clientes duplicados donde el teléfono se captura o busca con +52 o a 10 dígitos y existen pedidos históricos y perfiles móviles
+    When el actor autorizado ejecuta la vista previa (dry_run) de fusión y luego confirma la fusión hacia el cliente destino activo
+    Then la vista previa no modifica datos en base de datos
+    And la fusión reasigna customer_id manteniendo intactos customer_snapshot, delivery_address_snapshot y customer_name_snapshot, conserva una única identidad móvil, no sobrescribe datos del destino ni mezcla años de cumpleaños parciales y deja auditoría customer.merged
+    And crear o editar teléfonos guarda captured_number a 10 dígitos sin +52 permitiendo búsqueda por 10 dígitos o +52
+```

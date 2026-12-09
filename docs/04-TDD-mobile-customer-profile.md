@@ -56,3 +56,42 @@ exactamente 5 aceptados / 11 limitados sobre 16 conexiones paralelas en PostgreS
 ayudas de exactamente 6 dígitos o caracteres en registro y cambio de contraseña manteniendo `maxLength="128"` en login.
 `tests/browser/test_mobile_customer_profile.mjs` y `tests/browser/test_public_order_tracking.mjs` usan contraseñas
 sintéticas de 6 caracteres y validan el aviso visible de 6 dígitos o caracteres sin overflow horizontal.
+
+## TDD-TS-165 CRM-ADMIN-001
+
+## TDD-TC-509 Autorización administrativa de clientes y restablecimiento de contraseña móvil
+
+`apps/api/tests/test_customer_admin.py` verifica: capacidad `customers.manage` proyectada en
+`/auth/session` (`admin_capabilities["customers.manage"]`); aceptación para Dueño/Administrador
+organizacional y Gerente de la sucursal de origen; rechazo `403` para Cajero, Líder (`orders.cancel`),
+Gerente de otra sucursal y Gerente de sucursal sobre clientes globales (`origin_branch_id=None`);
+restablecimiento exacto a `6` caracteres libres confirmando últimos `4` dígitos (`422` si falla
+longitud o confirmación), revocación inmediata de sesiones previas, limpieza del throttle telefónico
+tras 5 intentos fallidos, creación/vinculación de identidad cuando el cliente sólo tiene teléfono,
+rechazo `409` ante cliente inactivo o identidad vinculada a otro cliente duplicado, y auditoría
+`customer.mobile_password_reset` sin eco de credenciales.
+
+## TDD-TC-510 Eliminación exclusiva sin historial, fusión de duplicados y teléfonos de 10 dígitos
+
+`apps/api/tests/test_customer_admin.py` verifica: bloqueo `409 customer_has_history` ante pedidos
+activos o `CANCELLED`, `public_order_intents` o `delivery_assignments`; eliminación limpia de cliente
+sin historial con sus teléfonos, domicilios, perfil fiscal e identidad/sesiones móviles vinculadas y
+auditoría `customer.deleted`; fusión con vista previa de sólo lectura (`dry_run=true`), preservación
+estricta de snapshots históricos (`customer_snapshot`, `delivery_address_snapshot`,
+`customer_name_snapshot`), consolidación de teléfonos deduplicados, domicilios y perfil fiscal sin
+sobrescribir el destino, cumpleaños atómico sin mezclar `birthday_year` ajeno, conservación de una
+única identidad móvil (transferida si el destino carece o desactivada en origen) y auditoría
+`customer.merged`; normalización de `captured_number` a `10` dígitos sin `+52`, actualización
+sincronizada de identidad móvil en `PUT /customers/{id}` y búsqueda compatible con `+52`/espacios.
+
+## TDD-TC-511 Concurrencia PostgreSQL R3 y verificación frontend admin-web
+
+`apps/api/tests/test_customer_admin_postgres.py` verifica contra `postgres:16` aislado (0 skips):
+carrera `delete_customer` vs inserción concurrente de orden (FK real), doble fusión concurrente sobre
+el mismo origen (serializada por `_organization_lock`, exactamente un ganador y rechazo limpio del
+segundo), restablecimiento de contraseña concurrente con login móvil revocando sesiones anteriores y
+carrera `update_customer` vs `delete_customer` (`test_concurrent_update_vs_delete_returns_not_found_without_503`,
+verificando `404 customer_not_found` y `0` auditorías fantasma `customer.updated`).
+`tests/frontend/test_admin_customer_management.mjs` verifica los helpers de `customerAdminState.ts`,
+el alcance fail-closed de UI, la normalización a `10` dígitos, la validación previa a enviar y la
+estructura conectada en `apps/admin-web/src/features/customers/CustomersList.tsx`.
