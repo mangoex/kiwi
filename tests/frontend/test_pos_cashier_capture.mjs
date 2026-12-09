@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -23,6 +23,63 @@ try {
   assert.deepEqual(flow.requiredGroupsFirst(groups).map((group) => group.id),
     ['required', 'second-required', 'extra', 'comment']);
   assert.equal(groups[0].id, 'extra', 'ordering must not mutate the server catalog');
+
+  // TDD-TC-507: Cobrar al entregar (takeout, no programado) no exige metodo de pago previsto
+  assert.equal(flow.requiresCheckoutPaymentMethod({
+    orderType: 'takeout', isScheduled: false, editingOrder: false, immediateSplitActive: false,
+  }), false);
+  assert.equal(flow.requiresCheckoutPaymentMethod({
+    orderType: 'dine-in', isScheduled: false, editingOrder: false, immediateSplitActive: false,
+  }), true);
+  assert.equal(flow.requiresCheckoutPaymentMethod({
+    orderType: 'delivery', isScheduled: false, editingOrder: false, immediateSplitActive: false,
+  }), true);
+  assert.equal(flow.requiresCheckoutPaymentMethod({
+    orderType: 'delivery', isScheduled: true, editingOrder: false, immediateSplitActive: false,
+  }), false);
+  assert.equal(flow.requiresCheckoutPaymentMethod({
+    orderType: 'dine-in', isScheduled: false, editingOrder: true, immediateSplitActive: false,
+  }), false);
+  assert.equal(flow.requiresCheckoutPaymentMethod({
+    orderType: 'dine-in', isScheduled: false, editingOrder: false, immediateSplitActive: true,
+  }), false);
+
+  assert.equal(flow.nextCheckoutPaymentMethod(null, 'cash', 'takeout'), 'cash');
+  assert.equal(flow.nextCheckoutPaymentMethod('cash', 'cash', 'takeout'), null);
+  assert.equal(flow.nextCheckoutPaymentMethod('cash', 'transfer', 'takeout'), 'transfer');
+  assert.equal(flow.nextCheckoutPaymentMethod('cash', 'cash', 'dine-in'), 'cash');
+  assert.equal(flow.nextCheckoutPaymentMethod('cash', 'cash', 'delivery'), 'cash');
+
+  assert.equal(flow.checkoutConfirmButtonLabel({
+    checkoutState: 'idle', editingOrder: false, isScheduled: false, immediateSplitActive: false,
+    splitReady: false, paymentMethod: null, orderType: 'takeout', formattedTotal: '$95.00',
+  }), 'Confirmar pedido · $95.00');
+  assert.equal(flow.checkoutConfirmButtonLabel({
+    checkoutState: 'idle', editingOrder: false, isScheduled: false, immediateSplitActive: false,
+    splitReady: false, paymentMethod: 'transfer', orderType: 'takeout', formattedTotal: '$95.00',
+  }), 'Confirmar pedido · $95.00');
+  assert.equal(flow.checkoutConfirmButtonLabel({
+    checkoutState: 'idle', editingOrder: false, isScheduled: false, immediateSplitActive: false,
+    splitReady: false, paymentMethod: null, orderType: 'dine-in', formattedTotal: '$95.00',
+  }), 'Selecciona un método de pago');
+  assert.equal(flow.checkoutConfirmButtonLabel({
+    checkoutState: 'idle', editingOrder: false, isScheduled: false, immediateSplitActive: false,
+    splitReady: false, paymentMethod: 'cash', orderType: 'dine-in', formattedTotal: '$95.00',
+  }), 'Confirmar cobro · $95.00');
+  assert.equal(flow.checkoutConfirmButtonLabel({
+    checkoutState: 'idle', editingOrder: false, isScheduled: false, immediateSplitActive: false,
+    splitReady: false, paymentMethod: null, orderType: 'delivery', formattedTotal: '$95.00',
+  }), 'Selecciona un método de pago');
+  assert.equal(flow.checkoutConfirmButtonLabel({
+    checkoutState: 'idle', editingOrder: false, isScheduled: false, immediateSplitActive: false,
+    splitReady: false, paymentMethod: 'cash', orderType: 'delivery', formattedTotal: '$95.00',
+  }), 'Confirmar pedido · $95.00');
+
+  const posSource = readFileSync(join(root, 'apps/pos-web/src/features/pos/PointOfSale.tsx'), 'utf8');
+  assert.match(posSource, /requiresCheckoutPaymentMethod/);
+  assert.match(posSource, /nextCheckoutPaymentMethod/);
+  assert.match(posSource, /checkoutConfirmButtonLabel/);
+  assert.match(posSource, /Opcional · no confirma pago/);
 } finally {
   assert.equal(dirname(temporaryDirectory), tmpdir());
   rmSync(temporaryDirectory, { recursive: true, force: true });

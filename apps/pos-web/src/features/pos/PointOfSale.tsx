@@ -47,7 +47,13 @@ import {
 import { productCardPresentation } from './productCardPresentation';
 import { appendDictationText, ASSISTED_DICTATION_SILENCE_MS, shouldRestartDictation } from './assistedDictation';
 import { componentDrilldownAfterToggle, modifierSelectionsMeetMinimums, progressiveCatalogStage } from './progressiveCatalogFlow';
-import { parseCartQuantity, requiredGroupsFirst } from './cashierCapture';
+import {
+  checkoutConfirmButtonLabel,
+  nextCheckoutPaymentMethod,
+  parseCartQuantity,
+  requiredGroupsFirst,
+  requiresCheckoutPaymentMethod,
+} from './cashierCapture';
 import { CashTenderFields } from './CashTenderFields';
 import { useCashTenderPreview } from './useCashTenderPreview';
 import {
@@ -1681,7 +1687,14 @@ const PointOfSale = () => {
       }
       setScheduleError('');
     }
-    if (!schedulingNow && !editingOrder && !immediateSplitActive && !paymentMethod) return;
+    if (
+      requiresCheckoutPaymentMethod({
+        orderType,
+        isScheduled: schedulingNow,
+        editingOrder: Boolean(editingOrder),
+        immediateSplitActive,
+      }) && !paymentMethod
+    ) return;
     if (!schedulingNow && !editingOrder && orderType === 'dine-in') {
       if (immediateSplitActive) {
         if (!splitReady) return;
@@ -1707,7 +1720,7 @@ const PointOfSale = () => {
       customer_id: selectedCustomer?.id || undefined,
       customer_phone: schedulingNow ? effectiveScheduledPhone : undefined,
       delivery_address_id: selectedAddressId || undefined,
-      payment_method_intent: schedulingNow || orderType === 'dine-in' ? undefined : paymentMethod,
+      payment_method_intent: schedulingNow || orderType === 'dine-in' ? undefined : (paymentMethod || undefined),
       driver_id: !schedulingNow && orderType === 'delivery' && selectedDriverId ? selectedDriverId : undefined,
       order_type: schedulingNow && orderType === 'dine-in' ? 'takeout' : orderType,
       delivery_selection: orderType === 'delivery' ? deliverySelection : undefined,
@@ -3138,7 +3151,7 @@ const PointOfSale = () => {
         </div>
         {!editingOrder && !isScheduled && <section className="pos-payment-methods" aria-labelledby="payment-method-title">
           <div className="pos-payment-heading">
-            <div><span>{orderType === 'dine-in' ? 'Confirmar cobro' : 'Método previsto; no confirma pago'}</span><strong id="payment-method-title">¿Cómo pagará el cliente?</strong></div>
+            <div><span>{orderType === 'dine-in' ? 'Confirmar cobro' : orderType === 'takeout' ? 'Opcional · no confirma pago' : 'Método previsto; no confirma pago'}</span><strong id="payment-method-title">{orderType === 'takeout' ? '¿Cómo pagará el cliente? (opcional)' : '¿Cómo pagará el cliente?'}</strong></div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               {orderType === 'dine-in' && (
                 <button
@@ -3189,7 +3202,7 @@ const PointOfSale = () => {
                 const Icon = method.icon;
                 const selected = paymentMethod === method.value;
                 return (
-                  <button key={method.value} type="button" className={selected ? 'active' : ''} aria-pressed={selected} onClick={() => setPaymentMethod(method.value)}>
+                  <button key={method.value} type="button" className={selected ? 'active' : ''} aria-pressed={selected} onClick={() => setPaymentMethod((current) => nextCheckoutPaymentMethod(current, method.value, orderType))}>
                     <span><Icon size={21} /></span>
                     <div><strong>{method.label}</strong><small>{method.description}</small></div>
                     {selected && <Check size={17} />}
@@ -3204,22 +3217,19 @@ const PointOfSale = () => {
           error={cashPreview?.error} disabled={checkoutState === 'submitting'} />}
         <button
           onClick={() => void processTransaction()}
-          disabled={checkoutState === 'submitting' || (!editingOrder && !drafts.ready) || !canCheckout || quoteState !== 'ready' || (!isScheduled && !editingOrder && !immediateSplitActive && !paymentMethod) || (!isScheduled && !editingOrder && orderType === 'dine-in' && ((immediateSplitActive && !splitReady) || (!immediateSplitActive && paymentMethod === 'cash' && !cashReady)))}
+          disabled={checkoutState === 'submitting' || (!editingOrder && !drafts.ready) || !canCheckout || quoteState !== 'ready' || (requiresCheckoutPaymentMethod({ orderType, isScheduled, editingOrder: Boolean(editingOrder), immediateSplitActive }) && !paymentMethod) || (!isScheduled && !editingOrder && orderType === 'dine-in' && ((immediateSplitActive && !splitReady) || (!immediateSplitActive && paymentMethod === 'cash' && !cashReady)))}
           className="pos-payment-confirm"
         >
-          {checkoutState === 'submitting'
-            ? 'Procesando…'
-            : editingOrder
-            ? 'Guardar cambios sin confirmar pago'
-            : isScheduled
-            ? `Guardar pedido programado · ${formatMxnCents(totalCents)}`
-            : immediateSplitActive
-              ? (splitReady ? `Confirmar cobro mixto · ${formatMxnCents(totalCents)}` : 'Completa el desglose de pago')
-              : paymentMethod
-                ? orderType === 'dine-in'
-                  ? `Confirmar cobro · ${formatMxnCents(totalCents)}`
-                  : `Confirmar pedido · ${formatMxnCents(totalCents)}`
-                : 'Selecciona un método de pago'}
+          {checkoutConfirmButtonLabel({
+            checkoutState,
+            editingOrder: Boolean(editingOrder),
+            isScheduled,
+            immediateSplitActive,
+            splitReady,
+            paymentMethod,
+            orderType,
+            formattedTotal: formatMxnCents(totalCents),
+          })}
         </button>
       </Modal>
     </div>

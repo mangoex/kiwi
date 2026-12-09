@@ -69,3 +69,25 @@ Si todas las líneas son nuevas, POS envía fuentes null y ninguna reclama linaj
 La proyección histórica conserva el teléfono normalizado con país, sin lookup del cliente.
 PostgreSQL verifica el linaje con 500 caracteres, su límite VARCHAR; SQLite verifica también
 la excepción de texto histórico de 501. No se amplía el esquema para fabricar historia imposible.
+
+## TDD-TC-507 Cobrar al entregar sin método previsto (online, offline y POS)
+
+`apps/api/tests/test_pos_cashier_workflow.py` verifica creación de orden `takeout` sin
+`payment_method_intent` (`200 ACCEPTED`, `payment_status=PENDING`, `payment_method_intent=None`,
+tareas KDS `PENDING`), cumplimiento del JSON Schema `order-account-list-v1`, conservación de
+`payment_method_intent="transfer"`, rechazo de método inválido (`invalid_payment_method`), rechazo
+de `delivery` sin método (`409 payment_method_intent_required`) y cobro posterior en Pedidos.
+`apps/api/tests/test_gateway_order_service.py` verifica paridad offline en gateway (`takeout` sin
+método aceptado y `delivery` sin método rechazado). `tests/frontend/test_pos_cashier_capture.mjs`
+prueba `requiresCheckoutPaymentMethod`, `nextCheckoutPaymentMethod` (toggle a `null` en `takeout`) y
+`checkoutConfirmButtonLabel`.
+
+## TDD-TC-508 Filtro por defecto de hoy en Pedidos
+
+`tests/frontend/test_pos_history_default_day.mjs` verifica los helpers puros de
+`apps/pos-web/src/features/history/historyFilters.ts` y su integración en `History.tsx`: fecha
+inicial de la sucursal en su zona horaria (incluyendo desfase nocturno frente a UTC), sincronización
+sin pisar ediciones manuales, omisión de `from_utc`/`to_utc` en la pestaña `Programados`,
+conservación del día al volver a `Todos` y vaciado de fecha con `Limpiar filtros`.
+Se complementa con verificación en navegador real (Chromium contra API local aislada) del flujo
+completo Cobrar al entregar → Pedidos (hoy) → cobro diferido → Programados → Limpiar filtros.

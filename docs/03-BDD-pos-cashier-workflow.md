@@ -30,6 +30,17 @@ Feature: Captura clara conservando contratos
     And una nota histórica mayor de 500 sólo se conserva con su fuente activa original
     And borrar o reordenar otras líneas conserva esa fuente, sin copiarla ni repetirla
 
+  @BDD-SC-836
+  Scenario: Cobrar al entregar permite confirmar sin método previsto manteniendo domicilio y cobrar ahora
+    Given un Cajero captura un pedido en Recoger en caja con Cobrar al entregar
+    When abre Revisar pedido sin seleccionar método de pago
+    Then el bloque de método de pago aparece como opcional y Confirmar pedido está habilitado
+    When confirma el pedido sin elegir método
+    Then el sistema crea la orden ACCEPTED con pago pendiente y sin método previsto, reservando inventario y creando tareas KDS
+    And aparece en Pedidos como Pago pendiente y permite cobrarse después con Efectivo preseleccionado o cualquier otro método
+    And si elige opcionalmente un método en Cobrar al entregar puede desmarcarlo antes de confirmar
+    And un pedido a Domicilio sin método previsto sigue rechazándose con payment_method_intent_required
+
 ## BDD-FEAT-122 Espera sin efectos operativos
 
 @PRD-FR-255 @pos @recovery
@@ -86,3 +97,13 @@ Feature: Estados independientes y cobro autorizado
     And recuperar no duplica envío a cocina ni confunde impresión en cola con impresa
     And tareas CANCELLED históricas no bloquean READY cuando todas las activas completan tras enmendar
     And ninguna tarea activa pendiente puede omitirse para habilitar entrega
+
+  @BDD-SC-837
+  Scenario: Pedidos inicia filtrado al día de hoy sin ocultar programados ni bloquear historial completo
+    Given un Cajero abre la sección Pedidos en una sucursal con su zona horaria local
+    When carga la pestaña Todos por defecto
+    Then el filtro Día inicia en la fecha actual de la sucursal y consulta sólo el rango UTC de hoy
+    When cambia a la pestaña Programados
+    Then no se envía filtro de fecha de creación de hoy y se muestran todos los pedidos programados pendientes
+    When regresa a Todos y pulsa Limpiar filtros
+    Then el campo Día queda vacío y puede consultar pedidos de cualquier fecha

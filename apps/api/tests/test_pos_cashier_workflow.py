@@ -1,10 +1,14 @@
 # SEC001-SYNTHETIC-FIXTURE provenance=restaurantos-pos-cashier-workflow-v1
+import json
 from copy import deepcopy
+from pathlib import Path
 from typing import Any
 
 import pytest
 from restaurant_os import models
 from test_platform_api import BRANCH_ID, _admin_headers, _client_with_seeded_database, _open_shift
+
+jsonschema = pytest.importorskip("jsonschema")
 
 BURGER_ID = '018f6f73-2d0a-74f0-8f1c-000000000111'
 
@@ -402,3 +406,91 @@ def _assert_amended_order_ready(client: Any) -> None:
     assert delivered.status_code == 200
     assert client.get(path, headers=_admin_headers()).json()['status'] == 'DELIVERED'
     assert len(client.get(path, headers=_admin_headers()).json()['payments']) == 1
+
+
+def test_tc507_takeout_order_can_be_created_without_payment_method_intent_and_paid_later() -> None:
+    client = _client_with_seeded_database()
+    assert _open_shift(client, 10000).status_code == 200
+
+    # Takeout sin método de pago previsto debe aceptarse y quedar como Pago pendiente
+    created = client.post('/api/v1/orders', headers=_admin_headers(), json={
+        'branch_id': BRANCH_ID, 'register_id': 'CAJA-01', 'order_type': 'takeout',
+        'lines': [{'product_id': BURGER_ID, 'quantity': 1}],
+    })
+    assert created.status_code == 200
+    order = created.json()
+    assert order['status'] == 'ACCEPTED'
+    assert order['payment_method_intent'] is None
+
+    detail_before = client.get(f"/api/v1/orders/{order['id']}", headers=_admin_headers()).json()
+    assert detail_before['payment_status'] == 'PENDING'
+    assert detail_before['payment_method_intent'] is None
+    assert len([t for t in detail_before['production_tasks'] if t['status'] == 'PENDING']) >= 1
+
+    accounts = client.get(
+        '/api/v1/orders/accounts',
+        headers=_admin_headers(),
+        params={'branch_id': BRANCH_ID, 'limit': 25},
+    )
+    assert accounts.status_code == 200
+    schema_path = (
+        Path(__file__).resolve().parents[3]
+        / 'packages' / 'contracts' / 'schemas' / 'order-account-list-v1.schema.json'
+    )
+    schema = json.loads(schema_path.read_text(encoding='utf-8'))
+    item_schema = schema['properties']['items']['items']
+    v1_keys = set(item_schema['properties'])
+    projected_accounts = {
+        'items': [
+            {k: v for k, v in item.items() if k in v1_keys}
+            for item in accounts.json()['items']
+        ],
+        'next_cursor': accounts.json()['next_cursor'],
+    }
+    jsonschema.Draft202012Validator(schema).validate(projected_accounts)
+    row = next(item for item in accounts.json()['items'] if item['id'] == order['id'])
+    jsonschema.Draft202012Validator(item_schema['properties']['payment_method_intent']).validate(
+        row['payment_method_intent']
+    )
+    assert row['payment_method_intent'] is None
+    assert row['payment_status'] == 'PENDING'
+
+    # Takeout con método previsto opcional conserva dicho método
+    with_transfer = client.post('/api/v1/orders', headers=_admin_headers(), json={
+        'branch_id': BRANCH_ID, 'register_id': 'CAJA-01', 'order_type': 'takeout',
+        'payment_method_intent': 'transfer', 'lines': [{'product_id': BURGER_ID, 'quantity': 1}],
+    })
+    assert with_transfer.status_code == 200
+    assert with_transfer.json()['payment_method_intent'] == 'transfer'
+
+    # Método inválido se rechaza
+    invalid_method = client.post('/api/v1/orders', headers=_admin_headers(), json={
+        'branch_id': BRANCH_ID, 'register_id': 'CAJA-01', 'order_type': 'takeout',
+        'payment_method_intent': 'crypto', 'lines': [{'product_id': BURGER_ID, 'quantity': 1}],
+    })
+    assert invalid_method.status_code == 409
+    assert invalid_method.json()['detail']['code'] == 'invalid_payment_method'
+
+    # Domicilio sin método previsto sigue exigiéndolo
+    delivery_without_intent = client.post('/api/v1/orders', headers=_admin_headers(), json={
+        'branch_id': BRANCH_ID, 'register_id': 'CAJA-01', 'order_type': 'delivery',
+        'lines': [{'product_id': BURGER_ID, 'quantity': 1}],
+    })
+    assert delivery_without_intent.status_code == 409
+    assert delivery_without_intent.json()['detail']['code'] == 'payment_method_intent_required'
+
+    # Cobro posterior en Pedidos de la orden takeout sin método previsto
+    paid = client.post(
+        f"/api/v1/orders/{order['id']}/payments",
+        headers={**_admin_headers(), 'Idempotency-Key': 'tc507-pay-later-001'},
+        json={
+            'amount_cents': order['total_cents'],
+            'method': 'cash',
+            'register_id': 'CAJA-01',
+            'received_cash': '100.00',
+        },
+    )
+    assert paid.status_code == 200
+    detail_after = client.get(f"/api/v1/orders/{order['id']}", headers=_admin_headers()).json()
+    assert detail_after['payment_status'] == 'CONFIRMED'
+    assert len(detail_after['payments']) == 1

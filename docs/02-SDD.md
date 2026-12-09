@@ -1898,8 +1898,10 @@ devuelve `payment_status=CONFIRMED|PENDING`, `payment_method` confirmado y
 `takeout` o `delivery` y todavía no existe un pago `CONFIRMED`; esto no impide crear tareas de cocina
 ni reservar inventario.
 
-Al confirmar el checkout diferido, `POST /api/v1/orders` recibe `payment_method_intent`, valida uno
-de `cash|debit_card|credit_card|transfer`, crea el pedido `ACCEPTED` y no inserta en `payments`.
+Al confirmar el checkout diferido, `POST /api/v1/orders` (y su homólogo offline en `offline_orders.py`)
+exige `payment_method_intent` (`cash|debit_card|credit_card|transfer`) únicamente para `delivery`
+no programado; para `takeout` (**Cobrar al entregar**), admite `None` u opcional validado sin nueva
+migración Alembic, crea el pedido `ACCEPTED` y no inserta en `payments`.
 Pedidos `dine-in` conservan el flujo inmediato de pedido seguido por pago. Desde **Pedidos**,
 `POST /api/v1/orders/{id}/payments` registra el método realmente recibido, exige el total vigente,
 crea el pago inmutable, eventos y auditoría sin cerrar ni entregar la orden.
@@ -4592,11 +4594,18 @@ sensible. Despliegue y migración productiva requieren autorización separada.
 
 ### 52.1 Contratos conservados y presentación
 
-Recoger agrupa visualmente dine-in/takeout con selector de cobro explícito. Domicilio mantiene
-delivery y método previsto. Nuevo pedido inicia takeout. No mesas ni cambios de permisos.
-Confirmar pedido crea ACCEPTED/tareas/reservas; cobro y fulfillment permanecen comandos
-independientes. La UI no infiere entrega de pago ni preparación de aceptación; usa estado,
-production_tasks y payment_status. Conserva snapshots, auditoría y compensaciones.
+Recoger agrupa visualmente dine-in/takeout con selector de cobro explícito. En **Cobrar al entregar**
+(`takeout` no programado), el método previsto en Revisar pedido es opcional y desmarcable: permite
+confirmar sin seleccionar método (`payment_method_intent: null`). **Domicilio** mantiene `delivery`
+y método previsto obligatorio (`409 payment_method_intent_required`). Nuevo pedido inicia takeout.
+No mesas ni cambios de permisos. Confirmar pedido crea ACCEPTED/tareas/reservas; cobro y
+fulfillment permanecen comandos independientes. **Pedidos** (`History.tsx`) inicializa su filtro Día
+con la fecha actual en `branchTimezone` (sin sobreescribir ediciones manuales del cajero), vacía la
+fecha al pulsar **Limpiar filtros** y omite `from_utc`/`to_utc` en la pestaña **Programados**. La UI
+no infiere entrega de pago ni preparación de aceptación; usa estado, production_tasks y
+payment_status. Conserva snapshots, auditoría y compensaciones. Operación R3: órdenes `takeout` sin
+método previsto emiten `ORDER_ACCEPTED` / `PAYMENT_CONFIRMED` con transición `payment_status=PENDING->CONFIRMED`,
+y rechazos en `delivery` sin método devuelven código estable `payment_method_intent_required`.
 
 KDS conserva tareas CANCELLED de versiones enmendadas como historial. Al completar una tarea,
 la comprobación de trabajo pendiente excluye COMPLETED y CANCELLED; toda tarea activa pendiente

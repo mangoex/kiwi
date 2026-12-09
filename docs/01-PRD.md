@@ -774,15 +774,17 @@ extiende automáticamente a Cajero jefe, Supervisor o Administrador.
   Un turno cerrado no se sustituye silenciosamente por otro: se revisa de nuevo antes de confirmar.
   Guardar y previsualizar no retiran dinero; la confirmación descuenta el total una sola vez a
   través del ledger existente. Transferencia, Tarjeta y Otro no implican crédito ni cuentas por pagar.
-- `PRD-FR-208`: Los pedidos `takeout` y `delivery` deben poder aceptarse con un método de pago
-  previsto sin crear todavía un pago confirmado. En **Pedidos** se muestran como **Pendiente de
-  pago**, pueden abrirse y, mientras cumplan las reglas de `PRD-FR-204`, editarse. Al entregar y
+- `PRD-FR-208`: Los pedidos `takeout` (**Cobrar al entregar**) deben poder aceptarse sin método de pago
+  previsto obligatorio (o con uno opcional) sin crear todavía un pago confirmado, mientras `delivery`
+  conserva método previsto obligatorio. En **Pedidos** se muestran como **Pendiente de pago**,
+  pueden abrirse y, mientras cumplan las reglas de `PRD-FR-204`, editarse. Al entregar y
   verificar el cobro, un actor con `payments.confirm` registra el pago inmutable por el total vigente
-  y el método realmente recibido. La confirmación exige la caja de cobro y se atribuye al turno
-  `OPEN` de esa caja en el momento del pago, aunque el pedido se haya capturado en un turno anterior.
-  Pago, movimientos de efectivo, compras cash y cierre operativo compiten bajo el mismo guard: si el
-  pago gana, queda incluido en el resumen del turno; si el cierre gana, el pago falla sin escritura y
-  debe reintentarse en un turno nuevo. Los pedidos `dine-in` conservan el cobro inmediato del POS.
+  y el método realmente recibido (con Efectivo preseleccionado por defecto y editable en el diálogo
+  de cobro). La confirmación exige la caja de cobro y se atribuye al turno `OPEN` de esa caja en el
+  momento del pago, aunque el pedido se haya capturado en un turno anterior. Pago, movimientos de
+  efectivo, compras cash y cierre operativo compiten bajo el mismo guard: si el pago gana, queda
+  incluido en el resumen del turno; si el cierre gana, el pago falla sin escritura y debe
+  reintentarse en un turno nuevo. Los pedidos `dine-in` conservan el cobro inmediato del POS.
 - `PRD-FR-209`: El Punto de Venta debe concentrar su navegación lateral en la operación de caja:
   no presenta Panel Principal ni Inventario. Inventario permanece disponible dentro de
   Administración de sucursal. La navegación superior del catálogo presenta siempre cinco grupos:
@@ -1281,7 +1283,10 @@ por permisos granulares persistidos y alcance, nunca por comparar nombres en la 
 - `PRD-FR-253`: El POS presenta sólo **Recoger en caja** y **Domicilio**, sin mesas. Recoger
   conserva dos modalidades explícitas: **Cobrar ahora** usa el contrato `dine-in` vigente y
   **Cobrar al entregar** usa `takeout`. El pedido nuevo inicia como recoger con cobro al entregar;
-  cambiar esa modalidad no modifica una orden confirmada. La cuenta, total y siguiente acción
+  en esa modalidad el modal de confirmación muestra los métodos de pago como opcionales (permite
+  confirmar directo sin elegir método, o seleccionar/desmarcar uno si el cliente lo indica),
+  mientras **Domicilio** y **Cobrar ahora** conservan el método requerido. Cambiar esa modalidad no
+  modifica una orden confirmada. La cuenta, total y siguiente acción
   permanecen visibles. Se mantienen los cinco grupos, favoritos y categorías/opciones; la búsqueda
   puede encontrar productos concretos desde cualquier nivel sin eludir sus complementos. Cada
   sugerencia de venta cruzada para el cliente seleccionado puede descartarse individualmente y el
@@ -1301,7 +1306,10 @@ por permisos granulares persistidos y alcance, nunca por comparar nombres en la 
   Cerrar sesión limpia los borradores locales; un contexto distinto no puede recuperarlos. Fallo de
   almacenamiento informa y no muestra un guardado exitoso. Un intento de confirmación incierto
   debe recuperarse antes de permitir tratar esa captura como otra venta.
-- `PRD-FR-256`: Pedidos muestra separadamente estado operativo y pago; `ACCEPTED` con tareas
+- `PRD-FR-256`: Pedidos inicia en la pestaña **Todos** filtrado automáticamente al **día de hoy**
+  en la zona horaria IANA de la sucursal activa; **Limpiar filtros** vacía el campo Día para consultar
+  todo el historial, y la pestaña **Programados** omite el filtro de fecha de creación de hoy para no
+  ocultar programados previos. Muestra separadamente estado operativo y pago; `ACCEPTED` con tareas
   pendientes significa **Cocina pendiente**, no producción iniciada. El detalle muestra teléfono,
   domicilio, referencias, instrucciones y personalizaciones desde los snapshots históricos
   canónicos, con compatibilidad legacy. Método previsto, pago confirmado y entrega son distintos.

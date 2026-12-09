@@ -3725,12 +3725,12 @@ def create_local_order(
         raise BusinessError("invalid_order_type", "Order type is not supported")
     if (
         normalized_scheduled_for is None
-        and order_type in {"takeout", "delivery"}
+        and order_type == "delivery"
         and not normalized_payment_intent
     ):
         raise BusinessError(
             "payment_method_intent_required",
-            "Deferred orders require an intended payment method",
+            "Delivery orders require an intended payment method",
         )
     normalized_driver_id = str(driver_id or "").strip() or None
     if normalized_driver_id and order_type != "delivery":

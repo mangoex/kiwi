@@ -7674,7 +7674,7 @@ def test_takeout_order_stays_pending_until_payment_and_can_be_amended() -> None:
         "/api/v1/orders",
         headers=_admin_headers(),
         json={
-            "order_type": "takeout",
+            "order_type": "delivery",
             "lines": [
                 {
                     "product_id": "018f6f73-2d0a-74f0-8f1c-000000000111",
@@ -7685,6 +7685,29 @@ def test_takeout_order_stays_pending_until_payment_and_can_be_amended() -> None:
     )
     assert invalid.status_code == 409
     assert invalid.json()["detail"]["code"] == "payment_method_intent_required"
+
+    takeout_without_intent = client.post(
+        "/api/v1/orders",
+        headers=_admin_headers(),
+        json={
+            "order_type": "takeout",
+            "lines": [
+                {
+                    "product_id": "018f6f73-2d0a-74f0-8f1c-000000000111",
+                    "quantity": 1,
+                }
+            ],
+        },
+    )
+    assert takeout_without_intent.status_code == 200
+    takeout_no_intent_order = takeout_without_intent.json()
+    assert takeout_no_intent_order["status"] == "ACCEPTED"
+    assert takeout_no_intent_order["payment_method_intent"] is None
+    takeout_no_intent_detail = client.get(
+        f"/api/v1/orders/{takeout_no_intent_order['id']}",
+        headers=_admin_headers(),
+    ).json()
+    assert takeout_no_intent_detail["payment_status"] == "PENDING"
 
     legacy_alias = client.post(
         "/api/v1/orders",
@@ -7723,7 +7746,11 @@ def test_takeout_order_stays_pending_until_payment_and_can_be_amended() -> None:
     assert order["version"] == 1
     assert order["payment_method_intent"] == "cash"
 
-    listed = client.get("/api/v1/orders", headers=_admin_headers()).json()[0]
+    listed = next(
+        row
+        for row in client.get("/api/v1/orders", headers=_admin_headers()).json()
+        if row["id"] == order["id"]
+    )
     assert listed["display_status"] == "PENDING_PAYMENT"
     assert listed["payment_status"] == "PENDING"
     detail = client.get(

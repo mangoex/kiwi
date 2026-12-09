@@ -215,3 +215,140 @@ def test_real_combo_acceptance_is_atomic_and_idempotent(tmp_path, monkeypatch):
             )
             == 1
         )
+
+
+def test_tc507_gateway_accepts_takeout_without_payment_intent_and_rejects_delivery_without_intent(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    outbox = OrderOutbox(tmp_path / "orders.db")
+    models.metadata.create_all(outbox.engine)
+    with Session(outbox.engine) as session:
+        _seed_cash_concept_scope(session)
+        _grant_cash_permissions(
+            session,
+            "cash.movement.withdraw",
+            "cash.movement.deposit",
+            "cash.movement.compensate",
+            "cash.movement.read",
+            "cash.shift.close",
+        )
+        _insert_shift(session)
+        _seed_combo_order_scope(session)
+        for code in ("payments.confirm", "kds.tasks.operate", "orders.fulfill"):
+            permission_id = str(uuid4())
+            session.execute(
+                models.permissions.insert().values(
+                    id=permission_id, code=code, description=code, created_at=ACCEPTED_AT
+                )
+            )
+            session.execute(
+                models.role_permissions.insert().values(
+                    role_id=OWNER_ROLE_ID, permission_id=permission_id
+                )
+            )
+        session.commit()
+    issuer, device = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+    issued = int(ACCEPTED_AT.timestamp())
+    manifest = {
+        "schema_version": "ord-off/v1",
+        "organization_id": ORG_ID,
+        "branch_id": BRANCH_A,
+        "device_id": str(uuid4()),
+        "bundle_id": str(uuid4()),
+        "lease_epoch": 1,
+        "issued_at": issued,
+        "expires_at": issued + 7200,
+    }
+    with Session(outbox.engine) as source:
+        bundle = sign_bundle(
+            {
+                "manifest": manifest,
+                "catalog": build_catalog_snapshot(
+                    source, organization_id=ORG_ID, branch_id=BRANCH_A
+                ),
+                "operational_seed": build_operational_seed(
+                    source, organization_id=ORG_ID, branch_id=BRANCH_A, actor_ids=[ACTOR]
+                ),
+            },
+            issuer,
+            kid="central",
+        )
+    token = _token(
+        issuer,
+        {
+            "schema_version": "ord-off-grant/v3",
+            "organization_id": ORG_ID,
+            "branch_id": BRANCH_A,
+            "device_id": manifest["device_id"],
+            "bundle_id": manifest["bundle_id"],
+            "bundle_hash": bundle["hash"],
+            "actor_id": ACTOR,
+            "lease_epoch": 1,
+            "capabilities": [
+                "orders.create",
+                "orders.read",
+                "payments.confirm",
+                "kds.tasks.operate",
+                "orders.fulfill",
+            ],
+            "iat": issued,
+            "exp": issued + 7200,
+        },
+    )
+    outbox.engine.dispose()
+    outbox = OrderOutbox(tmp_path / "gateway-orders.db")
+    catalog = OrderOutbox(tmp_path / "gateway-catalog.db")
+    hydrate_bundle(outbox.engine, bundle, include_operational_seed=True)
+    hydrate_bundle(catalog.engine, bundle)
+    service = LocalOrderService(
+        outbox, catalog.engine, bundle, {"central": issuer.public_key()}, device
+    )
+
+    takeout = service.execute(
+        token,
+        "create",
+        {
+            "order_type": "takeout",
+            "lines": [{"product_id": COMBO, "quantity": 1}],
+            "register_id": "CAJA-01",
+        },
+        "gateway-takeout-no-intent-001",
+        now=ACCEPTED_AT,
+    )
+    assert takeout["status"] == "ACCEPTED"
+    assert takeout["payment_method_intent"] is None
+    assert len(takeout["production_tasks"]) == 2
+    assert takeout["_offline"]["status"] == "PENDING_SYNC"
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return ACCEPTED_AT
+
+    monkeypatch.setattr("edge_gateway.order_local_api.datetime", FrozenDatetime)
+    monkeypatch.setattr("edge_gateway.order_service.datetime", FrozenDatetime)
+    app = FastAPI()
+    attach_order_routes(app, service)
+    client = TestClient(app)
+    accounts = client.get(
+        PREFIX + "/orders/accounts", headers={"Authorization": f"Offline {token}"}
+    )
+    assert accounts.status_code == 200
+    row = next(item for item in accounts.json()["items"] if item["id"] == takeout["id"])
+    assert row["payment_status"] == "PENDING"
+    assert row["payment_method_intent"] is None
+
+    with pytest.raises(BusinessError) as exc:
+        service.execute(
+            token,
+            "create",
+            {
+                "order_type": "delivery",
+                "lines": [{"product_id": COMBO, "quantity": 1}],
+                "register_id": "CAJA-01",
+            },
+            "gateway-delivery-no-intent-001",
+            now=ACCEPTED_AT,
+        )
+    assert exc.value.code == "payment_method_intent_required"

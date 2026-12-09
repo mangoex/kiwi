@@ -6,6 +6,7 @@ import OperationalHistory from './OperationalHistory';
 import { Bell, Bike, Calendar, CalendarClock, ChefHat, ChevronRight, Clock, CreditCard, Pencil, Printer, ReceiptText, RefreshCcw, Search, X } from 'lucide-react';
 import { usePosSession } from '../../session';
 import { localDayUtcBounds } from '../reports/salesMonitorState';
+import { localTodayIso, resolveSyncedHistoryDay, shouldApplyHistoryDayFilter } from './historyFilters';
 import { CashierPaymentDialog } from '../pos/CashierPaymentDialog';
 import { readPaymentAttempt } from '../pos/cashierPayment';
 import { useCashierOrderRequest } from '../pos/useCashierOrderRequest';
@@ -174,7 +175,21 @@ const History = () => {
   const [orders, setOrders] = useState<OrderAccount[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
-  const [day, setDay] = useState('');
+  const [day, setDay] = useState(() => localTodayIso(branchTimezone));
+  const dayCustomizedRef = useRef(false);
+  const previousTimezoneRef = useRef(branchTimezone);
+  useEffect(() => {
+    const previousTimezone = previousTimezoneRef.current;
+    previousTimezoneRef.current = branchTimezone;
+    setDay((currentDay) =>
+      resolveSyncedHistoryDay({
+        currentDay,
+        previousTimezone,
+        nextTimezone: branchTimezone,
+        customized: dayCustomizedRef.current,
+      }),
+    );
+  }, [branchTimezone]);
   const [cashShiftId, setCashShiftId] = useState('');
   const [registerCode, setRegisterCode] = useState('');
   const [serviceType, setServiceType] = useState('');
@@ -267,21 +282,21 @@ const History = () => {
   const loadAccounts = useCallback(async (cursor: string | null = null, append = false) => {
     const sequence = ++accountRequestSequence.current;
     setLoading(true); setListError('');
-    const params = new URLSearchParams({ limit: '25' });
-    if (branchId) params.set('branch_id', branchId);
-    if (accountTab === 'scheduled') params.set('status', 'SCHEDULED');
-    if (day) {
-      const bounds = localDayUtcBounds(day, branchTimezone);
-      params.set('from_utc', bounds.fromUtc); params.set('to_utc', bounds.toUtc);
-    }
-    if (cashShiftId) params.set('cash_shift_id', cashShiftId);
-    if (registerCode) params.set('register_code', registerCode);
-    if (serviceType) params.set('service_type', serviceType);
-    if (serviceType === 'delivery' && driverId) params.set('driver_id', driverId);
-    const search = searchQuery.trim();
-    if (search.length >= 2) params.set('q', search);
-    if (cursor) params.set('cursor', cursor);
     try {
+      const params = new URLSearchParams({ limit: '25' });
+      if (branchId) params.set('branch_id', branchId);
+      if (accountTab === 'scheduled') params.set('status', 'SCHEDULED');
+      if (shouldApplyHistoryDayFilter(accountTab, day)) {
+        const bounds = localDayUtcBounds(day, branchTimezone);
+        params.set('from_utc', bounds.fromUtc); params.set('to_utc', bounds.toUtc);
+      }
+      if (cashShiftId) params.set('cash_shift_id', cashShiftId);
+      if (registerCode) params.set('register_code', registerCode);
+      if (serviceType) params.set('service_type', serviceType);
+      if (serviceType === 'delivery' && driverId) params.set('driver_id', driverId);
+      const search = searchQuery.trim();
+      if (search.length >= 2) params.set('q', search);
+      if (cursor) params.set('cursor', cursor);
       const [data, pendingCounts] = await Promise.all([
         requestOrder<OrderAccountsResponse>(`/orders/accounts?${params.toString()}`, { headers: { 'Cache-Control': 'no-cache' } }),
         branchId
@@ -743,7 +758,7 @@ const History = () => {
   const selectedStatus = selected ? getStatusConfig(selected.status) : null;
   const availableActions = selected ? cashierOrderActions(selected, new Set(['orders.fulfill', 'orders.cancel'].filter(hasPermission))) : null;
   const selectedSnapshotQuality = selected?.sales_operation_snapshots?.map((snapshot) => snapshot.quality_status || 'sin dato').join(', ') || 'Sin snapshot operativo';
-  const today = useMemo(() => new Date().toLocaleDateString('en-CA', { timeZone: branchTimezone }), [branchTimezone]);
+  const today = useMemo(() => localTodayIso(branchTimezone), [branchTimezone]);
   const selectedAssignmentDriver = assignmentDrivers.find((driver) => driver.id === selectedAssignmentDriverId) || null;
   const canCreateDeliveryAssignment = Boolean(
     selected
@@ -861,12 +876,12 @@ const History = () => {
       </button>
     </div>
     <section className="orders-history-filters" aria-label="Filtros de cuentas">
-      <label>Día<input type="date" value={day} max={today} onChange={(event) => setDay(event.target.value)} /></label>
+      <label>Día<input type="date" value={day} max={today} disabled={accountTab === 'scheduled'} title={accountTab === 'scheduled' ? 'La pestaña Programados muestra todos los programados pendientes sin filtrar por fecha de creación' : undefined} onChange={(event) => { dayCustomizedRef.current = true; setDay(event.target.value); }} /></label>
       <label>Turno<input value={cashShiftId} onChange={(event) => setCashShiftId(event.target.value)} placeholder="ID de turno" /></label>
       <label>Caja<input value={registerCode} onChange={(event) => setRegisterCode(event.target.value)} placeholder="Código de caja" /></label>
       <label>Servicio<select value={serviceType} onChange={(event) => { const value = event.target.value; setServiceType(value); if (value !== 'delivery') { setDriverId(''); setSelectedSettlementOrderIds(new Set()); settlementKeyRef.current = null; } }}><option value="">Todos</option><option value="dine-in">En sucursal</option><option value="takeout">Para llevar</option><option value="delivery">A domicilio</option></select></label>
       {serviceType === 'delivery' && !localOrders ? <label>Repartidor<select value={driverId} disabled={driversLoading} onChange={(event) => { setDriverId(event.target.value); setSelectedSettlementOrderIds(new Set()); setSettlementError(''); setSettlementResult(null); settlementKeyRef.current = null; }}><option value="">{driversLoading ? 'Cargando…' : 'Todos los repartidores'}</option>{driverCandidates.map((driver) => <option key={driver.id} value={driver.id}>{driver.name}{driver.status !== 'active' ? ' · Inactivo' : ''} · {driver.eligible_order_count} pendiente(s)</option>)}</select></label> : null}
-      <Button variant="secondary" onClick={() => { setDay(''); setCashShiftId(''); setRegisterCode(''); setServiceType(''); setDriverId(''); setSelectedSettlementOrderIds(new Set()); setSearchQuery(''); settlementKeyRef.current = null; }}>Limpiar filtros</Button>
+      <Button variant="secondary" onClick={() => { dayCustomizedRef.current = true; setDay(''); setCashShiftId(''); setRegisterCode(''); setServiceType(''); setDriverId(''); setSelectedSettlementOrderIds(new Set()); setSearchQuery(''); settlementKeyRef.current = null; }}>Limpiar filtros</Button>
     </section>
     {driversError ? <p role="alert" className="orders-history-error">{driversError}</p> : null}
     {serviceType === 'delivery' && localOrders ? <p role="status" className="orders-history-offline-notice">La liquidación agrupada requiere conexión central; el gateway local conserva sus comandos operativos sin fallback.</p> : null}
