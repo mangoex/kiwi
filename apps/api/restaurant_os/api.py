@@ -303,6 +303,7 @@ from restaurant_os.operations import (
     save_product_configuration,
     settle_driver_cash_orders,
     submit_physical_count_session,
+    suggested_opening_cash_cents,
     update_branch,
     update_customer,
     update_customer_address,
@@ -2050,6 +2051,13 @@ def get_current_cash_shift(
             {
                 "cash_shift": shift,
                 "closure": dict(closure) if closure else None,
+                "suggested_opening_cash_cents": (
+                    None
+                    if shift
+                    else suggested_opening_cash_cents(
+                        session, authorized_branch_id, register_id.strip()
+                    )
+                ),
             }
         )
 
@@ -2548,6 +2556,22 @@ def get_user_cash_cut_endpoint(
             UserCashCutService(session).detail(
                 cash_cut_id, _required_actor_from_request(actor_user_id, authorization)
             )
+        )
+    )
+
+
+@router.get(
+    "/cash/user-cuts/{cash_cut_id}/print-summary", dependencies=[Depends(cash_legacy_guard)]
+)
+def get_user_cash_cut_print_summary_endpoint(
+    cash_cut_id: str,
+    session: SessionDep,
+    actor_user_id: ActorUserDep = None,
+    authorization: AuthorizationDep = None,
+) -> dict[str, Any]:
+    return _business_response(
+        lambda: UserCashCutService(session).print_summary(
+            cash_cut_id, _required_actor_from_request(actor_user_id, authorization)
         )
     )
 

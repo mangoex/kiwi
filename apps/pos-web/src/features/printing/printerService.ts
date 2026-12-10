@@ -1,11 +1,15 @@
 import {
   DEFAULT_PRINT_AREAS,
+  buildCashCutEscPos,
+  formatCashCutTicket,
   formatTicketText,
   formatKitchenText,
   generateEscPosTicket,
   generateEscPosKitchen,
   normalizePrintAreas,
   splitKitchenDataByArea,
+  type CashCutPrintContext,
+  type CashCutPrintSummary,
   type TicketPrintData,
   type KitchenPrintData,
   type PrintAreaDefinition,
@@ -809,6 +813,35 @@ export async function dispatchPosPrintJob(
     ok: false,
     message: 'No fue posible iniciar la impresión en este dispositivo.',
   };
+}
+
+/**
+ * CASH-HUB-CUT-PRINT-001: imprime el reporte de cierre ya FINALIZED por la impresora de tickets.
+ * Intenta el puente local y recurre al iframe térmico; nunca bloquea el cierre ya confirmado.
+ */
+export async function printCashCutReport(
+  summary: CashCutPrintSummary,
+  context: CashCutPrintContext = {},
+  config: PosPrinterConfig = loadPrinterConfig(),
+): Promise<DispatchPrintResult> {
+  const widthCols = config.paperWidthMm === 58 ? 32 : 42;
+  const host = config.ticketPrinterHost.trim();
+  const printerName = config.ticketPrinterName.trim();
+  if (config.connectionMode === 'network_bridge' && (host || printerName)) {
+    const result = await sendEscPosToBridge(
+      config.bridgeUrl,
+      host,
+      config.ticketPrinterPort || 9100,
+      buildCashCutEscPos(summary, widthCols, context),
+      'cash_cut',
+      printerName,
+    );
+    if (result.ok) return { method: 'network_escpos', ok: true, message: 'Reporte de cierre enviado a la impresora.' };
+  }
+  const printed = printThermalIframe([formatCashCutTicket(summary, widthCols, context)], config.paperWidthMm);
+  return printed
+    ? { method: 'browser_iframe', ok: true, message: `Reporte de cierre enviado a impresión térmica (${config.paperWidthMm}mm).` }
+    : { method: 'none', ok: false, message: 'No fue posible iniciar la impresión del reporte de cierre.' };
 }
 
 /**

@@ -2846,6 +2846,7 @@ user_cash_cuts = sa.Table(
     sa.Column("withdrawal_cents", sa.Integer(), nullable=True),
     sa.Column("expected_cash_cents", sa.Integer(), nullable=True),
     sa.Column("counted_cash_cents", sa.Integer(), nullable=True),
+    sa.Column("retained_fund_cents", sa.Integer(), nullable=True),
     sa.Column("difference_cents", sa.Integer(), nullable=True),
     sa.Column("tolerance_cents", sa.Integer(), nullable=False, server_default="0"),
     sa.Column("created_by_user_id", sa.String(36), sa.ForeignKey("users.id"), nullable=False),
@@ -2867,6 +2868,11 @@ user_cash_cuts = sa.Table(
         "(withdrawal_cents IS NULL OR withdrawal_cents >= 0) AND "
         "(counted_cash_cents IS NULL OR counted_cash_cents >= 0) AND version > 0",
         name="ck_user_cash_cuts_amounts",
+    ),
+    sa.CheckConstraint(
+        "retained_fund_cents IS NULL OR (retained_fund_cents >= 0 AND "
+        "(counted_cash_cents IS NULL OR retained_fund_cents <= counted_cash_cents))",
+        name="ck_user_cash_cuts_retained_fund",
     ),
     sa.UniqueConstraint("cash_shift_id", name="uq_user_cash_cuts_shift"),
 )

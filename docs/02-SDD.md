@@ -8186,3 +8186,76 @@ importes ni idempotency keys):
 | Efectivo recibido/cambio y caja consideran sólo la suma de tramos `cash` | `test_mixed_payments.py` (`test_mixed_payment_cash_tender_uses_cash_legs_only`, `test_mixed_payment_cash_cuts_blind_reconciliation_and_agent_tools`) y `tests/frontend/test_pos_mixed_payments.mjs` | Pago no efectivo con `received_cash`, múltiples tramos `cash`, >2 decimales (`cash_received_invalid`), suma de caja esperada, corte ciego y apertura condicional de cajón | Verificado localmente | Ninguno adicional tras gates locales |
 | Regla SAT CFDI 4.0 elige mayor importe agrupado y desempate determinista | `test_mixed_payments.py` (`test_sat_forma_pago_rule_single_mixed_tie_break_and_invoicing`) y `test_mixed_payments_postgres.py` | 2 tarjetas de crédito (`200+200`) vs efectivo (`300`), empates exactos (`03 > 04 > 28 > 31 > 01`), ajustes `REFUND` post-pago y sello cifrado `prepare_issue` con `payment_form="auto"` | Verificado localmente | Emisión en vivo Facturapi requiere autorización aparte (`GOV-REL-001`) |
 | Migración `0110` preserva historia legacy y bloquea downgrade con historia mixta | `test_mixed_payments.py` y `test_mixed_payments_postgres.py` sobre SQLite y PostgreSQL 16 | Roundtrip `0110 <-> 0109` en BD limpia y bloqueo con `RuntimeError` tras insertar `leg_index > 0` | Verificado localmente | Ejecución productiva requiere autorización separada (`GOV-REL-001`) |
+
+## 74. CASH-HUB-CUT-PRINT-001 — Hub de movimientos, bloqueo de compra sin nota, fondo retenido e impresión de cierre
+
+### 74.1 Esquema y migración `0112_cash_cut_retained_fund`
+
+- La migración `apps/api/alembic/versions/202612101000_0112_cash_cut_retained_fund.py` (revises
+  `0111_branch_tz_and_primavera_hours`) agrega mediante `op.batch_alter_table("user_cash_cuts")` la
+  columna `retained_fund_cents INTEGER NULL` y el constraint `ck_user_cash_cuts_retained_fund`:
+  `retained_fund_cents IS NULL OR (retained_fund_cents >= 0 AND (counted_cash_cents IS NULL OR retained_fund_cents <= counted_cash_cents))`.
+- `UserCashCutService.counted_cash` acepta `retained_fund_cents` opcional (entero no booleano) y
+  valida el mismo invariante en Python; `_public` proyecta `retained_fund_cents` y
+  `withdrawn_cash_cents = counted_cash_cents - retained_fund_cents` cuando ambos están presentes.
+- `GET /api/v1/cash/shifts/current` proyecta `suggested_opening_cash_cents` desde el **último** corte
+  `FINALIZED` de `(organization_id, branch_id, register_code_snapshot)` cuando no existe turno
+  abierto; si ese corte no registró fondo retenido no hay sugerencia (nunca se toma un corte más
+  antiguo). El POS no sobrescribe un fondo que el usuario ya editó.
+
+### 74.2 Bloqueo de compra manual en caja
+
+- `_create_cash_movement` verifica `_is_reserved_purchase_cash_concept(code, name, concept_id)` cuando
+  `movement_type == "withdrawal"` y rechaza con `BusinessError("cash_purchase_requires_document", ...)`
+  sin insertar movimiento. Un concepto es reservado si: (a) es el concepto sembrado por `0054`
+  (`018f6f73-2d0a-74f0-8f1c-conc00000001`, código `001`), bloqueado por identidad aunque se
+  versione su nombre; (b) su código normalizado es `CASH_PURCHASE`, `SUPPLY_PURCHASE`,
+  `COMPRAS_EFECTIVO` o `COMPRA_EFECTIVO`; o (c) su código o nombre, tokenizado sin acentos ni
+  signos, contiene un token `COMPRA*`/`PURCHASE` y uno de pago en efectivo (`EFECT*`, `EFVO`,
+  `EFE`, `CONTADO`, `CASH`).
+- `_cash_concept_values` rechaza con `cash_concept_reserved_purchase` crear o versionar conceptos
+  `withdrawal`/`both` con código o nombre reservado; los conceptos de depósito no se afectan.
+- Riesgo residual aceptado: un concepto con nombre semánticamente distinto (p. ej. `INSUMOS`) no
+  puede detectarse por texto; queda como control de catálogo del Dueño y auditoría de movimientos.
+
+### 74.3 Resumen de impresión de corte (`CORTE-CIEGO-001`)
+
+- `GET /api/v1/cash/user-cuts/{cash_cut_id}/print-summary` exige permiso `cash.user_cut.read` y
+  rechaza con `cash_cut_not_finalized` si `cut["status"] != "FINALIZED"`.
+- Calcula en Python: `payments_by_method` (`cash`, `debit`, `credit`, `transfer`, `platform`,
+  `other`), `cash_movements` (`opening_cash_cents`, `cash_sales_cents`, `deposits_cents`,
+  `reversals_cents` —compensaciones y cancelaciones `COMPENSATION`/`PURCHASE_CANCELLATION`/
+  `EXPENSE_CANCELLATION`/`cash_reversal`, mostradas aparte para no inflar depósitos—,
+  `manual_withdrawals_cents`, `cash_expenses_cents`, `cash_purchases_cents`),
+  `non_cash_purchases` informativas del periodo (`count`, `total_cents`, `by_method` con
+  `transfer`/`card`/`other`; las compras no tienen método "crédito": el crédito con proveedor se
+  captura como `other`) y `reconciliation`.
+- Fondo, ventas en efectivo y arqueo se toman del snapshot congelado del corte. Si el ledger vivo
+  no reproduce `cash_payment_cents`, `deposit_cents`, `withdrawal_cents` y `expected_cash_cents`
+  congelados, falla cerrado con `cash_cut_print_inconsistent`. Toma `governance_lock` como
+  `detail()` y emite la métrica `cash_cut_print_summary_total` (resultado y código, sin importes).
+- En sucursales con política de corte ciego activa el guard legado bloquea los endpoints v1; el
+  fondo retenido y la impresión quedan fuera de alcance del modo protegido hasta exponer v2.
+- El POS formatea este resumen a 42 columnas ESC/POS (`formatCashCutTicket` / `buildCashCutEscPos`
+  en `receiptFormatter.ts`) y lo envía al puente local o iframe térmico (`printCashCutReport`).
+
+### 74.4 Observabilidad operativa (R3)
+
+Preguntas operativas sobre las rutas afectadas:
+1. ¿Cuántos intentos de retiro manual en caja son bloqueados por intentar registrar compra sin nota? (`cash_purchase_requires_document`)
+2. ¿Cuántos cortes finalizados registran `retained_fund_cents` y emiten `print-summary` sin errores de puente térmico?
+3. ¿Se rechaza todo acceso prematuro a `print-summary` antes de `FINALIZED`? (`cash_cut_not_finalized`)
+4. ¿Aparecen cortes cuyo ledger ya no reproduce el snapshot? (`cash_cut_print_inconsistent`)
+
+Runbook previo al despliegue: revisar la cola offline del gateway por retiros pendientes con
+conceptos reservados; al sincronizar quedarán como conflicto `cash_purchase_requires_document`
+(el efectivo ya salió del cajón) y se resuelven capturando la nota de compra correspondiente.
+
+### 74.5 Afirmaciones adversariales R3 (auditoría Sol)
+
+| Afirmación | Evidencia | Intento de refutación | Resultado | Riesgo residual |
+|---|---|---|---|---|
+| Ninguna compra en efectivo sale de caja sin nota | `test_cash_hub_retained_fund_and_print_report.py` (TC-513: legado, sembrado renombrado, creación y versión) | Sol F1: singular, abreviado, paréntesis, "de contado" y renombrado del concepto `001` | Corregido; reverificado | Nombres semánticamente distintos (control de catálogo) |
+| Fondo retenido íntegro (0..contado, atómico, inmutable, idempotente) | TC-514 y prueba temporal Sol | Replay, conflicto, re-conteo, CHECK directo en BD | Se sostiene | Reapertura no reconcilia el fondo (se imprime el conteo original) |
+| Reporte sólo en `FINALIZED`, sin fuga del corte ciego y fiel al snapshot | TC-515 | DRAFT/COUNTED, sin permiso, deriva posterior del ledger | Se sostiene; deriva falla cerrado | Modo protegido sin endpoint v2 |
+| Migración `0112` reversible | Roundtrip SQLite autor y Sol | Downgrade con valores cargados | Se sostiene en SQLite | PostgreSQL no ejecutado localmente |

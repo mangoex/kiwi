@@ -317,6 +317,10 @@ cancelación nueva retirada; recorrido KDS enmendado corregido y probado en SQLi
 | PRD-FR-282 | CRM-MOBILE-001 SDD §69; cumpleaños parcial, domicilios y consumo por ID; vinculación segura por cuenta; revisión en plan CRM-MOBILE-002 | BDD-SC-742, BDD-SC-743 | TDD-TS-153, TDD-TC-435, TDD-TC-436, TDD-TC-437 | Probado |
 | PRD-FR-309 | CRM-ADMIN-001 SDD §69.1; restablecimiento de contraseña móvil, eliminación exclusiva sin historial, fusión de duplicados con vista previa y normalización telefónica a 10 dígitos sin `+52` | BDD-SC-838, BDD-SC-839, BDD-SC-840 | TDD-TS-165, TDD-TC-509, TDD-TC-510, TDD-TC-511 | Probado |
 | PRD-FR-310 | ADMIN-BRANCH-SELECT-001 SDD §65/ADMIN-BRANCH-SELECT-001; selección administrativa de sucursal activa independiente del rollout POS V2 y botón Configuración al modal Mi Cuenta | BDD-SC-841, BDD-SC-842 | TDD-TS-138, TDD-TC-512 | Probado |
+| PRD-FR-311 | CASH-HUB-CUT-PRINT-001 SDD §74; hub de movimientos en POS con accesos diferenciados para Retiro, Depósito, Gasto, Compra en efectivo y Compra a crédito según capacidades | BDD-FEAT-163, BDD-SC-846 | TDD-TS-166 | Probado |
+| PRD-FR-312 | CASH-HUB-CUT-PRINT-001 SDD §74.2; bloqueo de retiro manual en caja con concepto reservado de compra en efectivo (`cash_purchase_requires_document`) | BDD-FEAT-163, BDD-SC-843 | TDD-TS-166, TDD-TC-513 | Probado |
+| PRD-FR-313 | CASH-HUB-CUT-PRINT-001 SDD §74.1; captura de `retained_fund_cents`, cálculo de `withdrawn_cash_cents` y prellenado `suggested_opening_cash_cents` en turno siguiente | BDD-FEAT-163, BDD-SC-844 | TDD-TS-166, TDD-TC-514 | Probado |
+| PRD-FR-314 | CASH-HUB-CUT-PRINT-001 SDD §74.3; resumen de impresión de corte exclusivo de `FINALIZED` (`CORTE-CIEGO-001`) y plantilla térmica 42 columnas | BDD-FEAT-163, BDD-SC-845 | TDD-TS-166, TDD-TC-515, TDD-TC-516 | Probado |
 
 ## Requisitos no funcionales
 

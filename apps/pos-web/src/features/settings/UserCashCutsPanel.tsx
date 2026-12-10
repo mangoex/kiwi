@@ -16,6 +16,8 @@ import {
   type UserCashCutReopenRequestPayload,
   type UserCashCutView,
 } from './userCashCuts';
+import { printCashCutReport } from '../printing/printerService';
+import type { CashCutPrintSummary } from '../printing/receiptFormatter';
 
 interface CutList {
   items: unknown[];
@@ -145,6 +147,9 @@ export function UserCashCutsPanel({
   const [reopenEvidence, setReopenEvidence] = useState('');
   const [reopenIntent, setReopenIntent] = useState<ReopenIntent | null>(null);
   const [commandState, setCommandState] = useState<'idle' | 'submitting' | 'conflict' | 'error'>('idle');
+  const [retainedInput, setRetainedInput] = useState('');
+  const [printStatus, setPrintStatus] = useState('');
+  const [printing, setPrinting] = useState(false);
   const eligibleShiftLoadToken = useRef(0);
   const eligibleShiftScope = useRef({ branchId, registerId });
   eligibleShiftScope.current = { branchId, registerId };
@@ -305,6 +310,7 @@ export function UserCashCutsPanel({
       });
       setCountIntent(null);
       setCountedInput('');
+      setRetainedInput('');
       await load(null);
       await select(intent.cutId);
       setCommandState('idle');
@@ -322,15 +328,41 @@ export function UserCashCutsPanel({
       setError('El efectivo contado debe ser un importe MXN no negativo con máximo dos decimales.');
       return;
     }
+    const retained = retainedInput.trim() ? parseUserCashCutCents(retainedInput) : null;
+    if (retainedInput.trim() && (retained === null || retained > cents)) {
+      setError('El fondo que se deja en caja debe tener máximo dos decimales y no puede superar el efectivo contado.');
+      return;
+    }
     if (!window.confirm('¿Confirmas el efectivo contado?')) return;
     const intent: CutCommandIntent<UserCashCutCountedPayload> = Object.freeze({
       ...createUserCashCutIntent(
-        'counted-cash', crypto.randomUUID(), buildUserCashCutCountedPayload(cents, cut.version),
+        'counted-cash', crypto.randomUUID(), buildUserCashCutCountedPayload(cents, cut.version, retained),
       ),
       cutId: cut.id,
     });
     setCountIntent(intent);
     void runCount(intent);
+  };
+
+  // CASH-HUB-CUT-PRINT-001: el servidor sólo entrega el resumen cuando el corte está FINALIZED.
+  const printCut = async (cutId: string) => {
+    setPrinting(true);
+    setPrintStatus('Preparando reporte de cierre…');
+    try {
+      const summary = await fetchApi<CashCutPrintSummary>(
+        `/cash/user-cuts/${encodeURIComponent(cutId)}/print-summary`,
+      );
+      const result = await printCashCutReport(summary);
+      setPrintStatus(result.message);
+    } catch (reason) {
+      setPrintStatus(
+        reason instanceof ApiError && reason.code === 'cash_cut_not_finalized'
+          ? 'El reporte de cierre se imprime únicamente cuando el corte está finalizado.'
+          : 'No fue posible imprimir el reporte de cierre. Puedes reintentar con el botón de reimpresión.',
+      );
+    } finally {
+      setPrinting(false);
+    }
   };
 
   const runFinalize = async (intent: NonNullable<typeof finalizeIntent>) => {
@@ -343,6 +375,8 @@ export function UserCashCutsPanel({
       await load(null);
       await select(intent.cutId);
       setCommandState('idle');
+      // La impresión nunca bloquea ni revierte el corte ya confirmado.
+      void printCut(intent.cutId);
     } catch (reason) {
       const conflict = reason instanceof ApiError && reason.code === 'idempotency_conflict';
       setFinalizeIntent(keepUserCashCutIntent(intent, conflict ? 'idempotency_conflict' : 'retry'));
@@ -485,6 +519,11 @@ export function UserCashCutsPanel({
           canReopenRequest={canReopenRequest}
           canReopenAuthorize={canReopenAuthorize}
           countedInput={countedInput}
+          retainedInput={retainedInput}
+          printing={printing}
+          printStatus={printStatus}
+          onRetainedInput={(value) => { setRetainedInput(value); if (countIntent) setCountIntent(null); }}
+          onPrint={(cut) => void printCut(cut.id)}
           reopenCountedInput={reopenCountedInput}
           reopenReason={reopenReason}
           reopenEvidence={reopenEvidence}
@@ -510,6 +549,11 @@ function UserCashCutDetail({
   canReopenRequest,
   canReopenAuthorize,
   countedInput,
+  retainedInput,
+  printing,
+  printStatus,
+  onRetainedInput,
+  onPrint,
   reopenCountedInput,
   reopenReason,
   reopenEvidence,
@@ -529,6 +573,11 @@ function UserCashCutDetail({
   canReopenRequest: boolean;
   canReopenAuthorize: boolean;
   countedInput: string;
+  retainedInput: string;
+  printing: boolean;
+  printStatus: string;
+  onRetainedInput: (value: string) => void;
+  onPrint: (cut: UserCashCutView) => void;
   reopenCountedInput: string;
   reopenReason: string;
   reopenEvidence: string;
@@ -560,6 +609,8 @@ function UserCashCutDetail({
         {cut.expected_cash_cents !== null && <div><dt>Efectivo esperado</dt><dd>{formatCashCutMxn(cut.expected_cash_cents)}</dd></div>}
         {cut.counted_cash_cents !== null && <div><dt>Efectivo contado</dt><dd>{formatCashCutMxn(cut.counted_cash_cents)}</dd></div>}
         {cut.difference_cents !== null && <div><dt>Diferencia</dt><dd>{formatCashCutMxn(cut.difference_cents)}</dd></div>}
+        {cut.retained_fund_cents != null && <div><dt>Fondo que se deja en caja</dt><dd>{formatCashCutMxn(cut.retained_fund_cents)}</dd></div>}
+        {cut.withdrawn_cash_cents != null && <div><dt>Efectivo retirado</dt><dd>{formatCashCutMxn(cut.withdrawn_cash_cents)}</dd></div>}
       </dl>
       {canCreate && cut.status === 'DRAFT' && (
         <form onSubmit={(event) => { event.preventDefault(); onCount(cut); }}>
@@ -567,10 +618,30 @@ function UserCashCutDetail({
             Efectivo contado (MXN)
             <input value={countedInput} inputMode="decimal" onChange={(event) => onCountedInput(event.target.value)} />
           </label>
+          <label>
+            Fondo que se deja en caja (MXN)
+            <input value={retainedInput} inputMode="decimal" placeholder="Opcional, ej. 500.00" onChange={(event) => onRetainedInput(event.target.value)} />
+          </label>
+          {(() => {
+            const counted = parseUserCashCutCents(countedInput);
+            const retained = parseUserCashCutCents(retainedInput);
+            if (counted === null || retained === null) return null;
+            return retained > counted
+              ? <p role="alert">El fondo no puede ser mayor al efectivo contado.</p>
+              : <p role="status">Efectivo a retirar: {formatCashCutMxn(counted - retained)}</p>;
+          })()}
           <button type="submit" disabled={commandState === 'submitting'}>Confirmar contado</button>
         </form>
       )}
       {canCreate && cut.status === 'COUNTED' && <button type="button" disabled={commandState === 'submitting'} onClick={() => onFinalize(cut)}>Finalizar corte</button>}
+      {cut.status === 'FINALIZED' && (
+        <section aria-label="Reporte de cierre">
+          <button type="button" disabled={printing} onClick={() => onPrint(cut)}>
+            {printing ? 'Imprimiendo…' : 'Imprimir reporte de corte'}
+          </button>
+          {printStatus && <p role="status">{printStatus}</p>}
+        </section>
+      )}
       {canReopenRequest && cut.status === 'FINALIZED' && mayRequestReopen && (
         <form onSubmit={(event) => { event.preventDefault(); onRequestReopen(cut); }}>
           <h4>Solicitar reapertura</h4>

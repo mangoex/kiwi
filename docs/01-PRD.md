@@ -1975,3 +1975,31 @@ Alcance aprobado por el usuario para `R3` (cobro atómico, N métodos, regla SAT
   2. **Botón Configuración en el panel administrativo**: la entrada inferior `Configuración` del
      menú lateral de `admin-web` debe abrir el modal `Mi Cuenta` del usuario autenticado en lugar
      de redirigir al catálogo de sucursales (`/branches`).
+
+## CASH-HUB-CUT-PRINT-001 Hub de movimientos en POS, bloqueo de compra sin nota, fondo retenido e impresión de cierre
+
+- `PRD-FR-311`: La vista `Movimientos de caja` en POS debe funcionar como un centro operativo
+  ordenado con accesos diferenciados para **Retiro de efectivo**, **Depósito a caja** y, únicamente
+  cuando el actor posea capacidades vigentes (`expenses.manage` o `purchases.manage` —Dueños,
+  administradores y jefes de sucursal—), accesos directos al flujo canónico de **Gastos** (con
+  catálogo oficial de conceptos), **Compra en efectivo (con nota obligatoria)** y **Compra a
+  crédito o sin caja** (transferencia, tarjeta u otro —incluido el crédito con proveedor—, sin
+  afectar el saldo de efectivo).
+- `PRD-FR-312`: El backend debe rechazar (`409` / `BusinessError`) cualquier retiro manual en
+  `cash_movements` que utilice un concepto reservado de compra en efectivo (`COMPRAS EN EFECTIVO`,
+  `CASH_PURCHASE`, `SUPPLY_PURCHASE`), exigiendo que toda salida de efectivo por compra se origine
+  únicamente al confirmar una nota de compra con partidas (`confirm_purchase_document`).
+- `PRD-FR-313`: En el conteo del corte por usuario (`user_cash_cuts`), el actor debe poder capturar
+  opcionalmente el **fondo que se deja en caja** (`retained_fund_cents`, `0 <= retained_fund_cents <= counted_cash_cents`);
+  el servidor calcula `withdrawn_cash_cents = counted_cash_cents - retained_fund_cents` y, al
+  consultar el turno cerrado de la misma `(branch_id, register_id)`, proyecta
+  `suggested_opening_cash_cents` desde el último corte `FINALIZED` para prellenar el fondo inicial
+  del siguiente turno.
+- `PRD-FR-314`: El reporte térmico de cierre de caja (`GET /api/v1/cash/user-cuts/{id}/print-summary`)
+  debe respetar `CORTE-CIEGO-001`: sólo está disponible y se imprime cuando el corte está
+  `FINALIZED` (nunca en `DRAFT` ni `COUNTED`), presentando en 42 columnas el desglose autoritativo
+  de ventas por método (`cash`, `debit`, `credit`, `transfer`, `platform`), movimientos de efectivo
+  (fondo inicial, depósitos, cancelaciones/compensaciones, retiros manuales, gastos en efectivo,
+  compras en efectivo), compras sin pago de caja informativas del periodo por método y arqueo
+  completo (esperado, contado, diferencia, fondo que se deja y efectivo retirado), fiel al
+  snapshot congelado del corte.

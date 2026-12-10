@@ -5,7 +5,13 @@ const source = readFileSync('apps/pos-web/src/features/settings/userCashCuts.ts'
 const view = readFileSync('apps/pos-web/src/features/settings/UserCashCutsPanel.tsx', 'utf8');
 const settings = readFileSync('apps/pos-web/src/features/settings/Settings.tsx', 'utf8');
 assert.match(source, /'loading' \| 'empty' \| 'ready' \| 'counting' \| 'finalizing' \| 'conflict' \| 'error'/);
-assert.match(source, /exact\(value, keys\)/);
+// Strict key validation is preserved; only the CASH-HUB-CUT-PRINT-001 fields are allowlisted.
+assert.match(source, /exact\(value, keys, CUT_OPTIONAL_KEYS\)/);
+assert.match(source, /const CUT_OPTIONAL_KEYS = \['retained_fund_cents', 'withdrawn_cash_cents'\];/);
+assert.match(source, /retainedFundCents > countedCashCents/);
+assert.match(view, /Fondo que se deja en caja \(MXN\)/);
+assert.match(view, /print-summary/);
+assert.match(view, /cut\.status === 'FINALIZED' && \(/);
 assert.match(source, /cash\.user_cut\.create/);
 assert.match(source, /cash\.user_cut\.read/);
 assert.match(source, /cash\.user_cut\.reopen\.request/);

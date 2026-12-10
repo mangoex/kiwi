@@ -1,5 +1,5 @@
 import React, { useEffect, useReducer, useState } from 'react';
-import { ApiError, fetchApi, hasPendingOperationalIntent, financialAccessForBranch } from '@restaurantos/api-client';
+import { ApiError, fetchApi, hasPendingOperationalIntent, financialAccessForBranch, adminDestination, hasAdminCapability, POS_ADMIN_RETURN_CONTEXT } from '@restaurantos/api-client';
 import { resolvePosBranchId, usePosSession } from '../../session';
 import {
   Wallet,
@@ -27,11 +27,13 @@ import {
 } from 'lucide-react';
 import {
   buildCashCompensationPayload,
+  CASH_PURCHASE_REQUIRES_DOCUMENT_MESSAGE,
   canCompensateLedgerItem,
   cashCompensationStateLabel,
   cashMovementCapabilities,
   cashMovementTypeLabel,
   initialCashCompensationFormState,
+  isReservedPurchaseCashConcept,
   type CashCompensationState,
   nextCashIdempotencyKey,
   parseCashCents,
@@ -163,9 +165,13 @@ export default function CashMovements() {
     setSelectedConceptId('');
     void fetchApi<Concept[]>(`/cash/concepts/effective?branch_id=${encodeURIComponent(branchId)}&movement_type=${type}`)
       .then(data => {
-        setConcepts(data);
-        if (data.length > 0) {
-          setSelectedConceptId(data[0].concept_id);
+        // Las compras en efectivo sólo nacen de una nota de compra confirmada.
+        const usable = type === 'withdrawal'
+          ? data.filter(c => !isReservedPurchaseCashConcept(c.code, c.name, c.concept_id))
+          : data;
+        setConcepts(usable);
+        if (usable.length > 0) {
+          setSelectedConceptId(usable[0].concept_id);
         }
       })
       .catch(() => setStatus('No se pudieron cargar conceptos de movimiento.'));
@@ -228,6 +234,25 @@ export default function CashMovements() {
   if (access?.state === 'suspended') return <p role="alert">Los movimientos de esta sucursal están suspendidos. Contacta al Dueño.</p>;
   if (!capabilities.canUse) return <p>No tienes permiso para operar o consultar movimientos en esta sucursal.</p>;
 
+  // CASH-HUB-CUT-PRINT-001: accesos sólo con capacidad de escritura (Dueños, administradores y jefes de sucursal).
+  const expensesHref = hasAdminCapability(session, 'expenses.manage') ? adminDestination(session, 'expenses') : null;
+  const purchasesHref = hasAdminCapability(session, 'purchases.manage') ? adminDestination(session, 'purchases') : null;
+  const hubLinks = [
+    expensesHref && { key: 'expense', href: expensesHref, label: 'Gasto', hint: 'Catálogo oficial de conceptos' },
+    purchasesHref && { key: 'cash-purchase', href: `${purchasesHref}&mode=cash`, label: 'Compra en efectivo', hint: 'Con nota y partidas obligatorias' },
+    purchasesHref && { key: 'credit-purchase', href: `${purchasesHref}&mode=credit`, label: 'Compra a crédito / sin caja', hint: 'Transferencia, tarjeta u otro: no afecta el efectivo' },
+  ].filter((link): link is { key: string; href: string; label: string; hint: string } => Boolean(link));
+  const openAdminLink = (event: React.MouseEvent<HTMLAnchorElement>) => {
+    if (!navigator.onLine) {
+      event.preventDefault();
+      setStatus('Gastos y compras requieren conexión. Tu caja permanece sin cambios.');
+      return;
+    }
+    if (session?.active_branch) {
+      sessionStorage.setItem(POS_ADMIN_RETURN_CONTEXT, JSON.stringify({ userId: session.user.id, branchId: session.active_branch.id }));
+    }
+  };
+
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const cents = parseCashCents(amount);
@@ -273,6 +298,8 @@ export default function CashMovements() {
         setKey(null); setStatus('El servidor confirmó que no hubo efecto. Puedes enviar una intención nueva.');
       } else if (error instanceof ApiError && error.code === 'idempotency_conflict') {
         setKey(null); setStatus('La solicitud cambió y fue rechazada; genera una nueva intención.');
+      } else if (error instanceof ApiError && error.code === 'cash_purchase_requires_document') {
+        setKey(null); setStatus(CASH_PURCHASE_REQUIRES_DOCUMENT_MESSAGE);
       } else if (
         (!(error instanceof ApiError) || error.status >= 500)
         && !protectedCash && gatewayUrl
@@ -387,6 +414,22 @@ export default function CashMovements() {
         </div>
       </header>
 
+      {hubLinks.length > 0 && (
+        <nav className="cash-hub-links" aria-label="Gastos y compras" style={{ display: 'flex', flexWrap: 'wrap', gap: 12, margin: '0 0 20px' }}>
+          {hubLinks.map(link => (
+            <a
+              key={link.key}
+              href={link.href}
+              onClick={openAdminLink}
+              style={{ flex: '1 1 200px', padding: '14px 16px', borderRadius: 12, border: '1px solid #e2e8f0', background: '#fff', color: '#0f172a', textDecoration: 'none' }}
+            >
+              <strong style={{ display: 'block' }}>{link.label}</strong>
+              <span style={{ fontSize: '0.8rem', color: '#64748b' }}>{link.hint}</span>
+            </a>
+          ))}
+        </nav>
+      )}
+
       {/* Grid Principal: Formulario + Ledger */}
       <div className="cash-main-grid">
         {/* Columna Izquierda: Formulario de Registro */}
@@ -445,7 +488,7 @@ export default function CashMovements() {
                   disabled={!capabilities.canWithdraw}
                 >
                   <ArrowDownRight size={18} />
-                  <span>Retiro (Gasto/Salida)</span>
+                  <span>Retiro de efectivo</span>
                 </button>
                 <button
                   type="button"
@@ -454,7 +497,7 @@ export default function CashMovements() {
                   disabled={!capabilities.canDeposit}
                 >
                   <ArrowUpRight size={18} />
-                  <span>Depósito (Entrada)</span>
+                  <span>Depósito a caja</span>
                 </button>
               </div>
 

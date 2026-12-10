@@ -432,6 +432,40 @@ Feature: Elegir productos reales dentro de un combo
     And el nombre visible puede reutilizarse en una configuración nueva
 ```
 
+### BDD-FEAT-163 Hub de movimientos, bloqueo de compra sin nota, fondo retenido e impresión de cierre
+
+```gherkin
+Feature: Hub de movimientos en POS, compra con nota obligatoria, fondo retenido e impresión de corte
+
+  @BDD-SC-843
+  Scenario: Rechazar retiro manual en caja con concepto de compra en efectivo sin nota
+    Given un turno de caja abierto y un concepto de caja de compras en efectivo
+    When el operador intenta registrar un retiro manual con ese concepto en Movimientos de caja
+    Then el sistema rechaza la operación con el código estable cash_purchase_requires_document
+    And no altera el ledger ni el efectivo esperado en caja
+
+  @BDD-SC-844
+  Scenario: Capturar fondo que se deja en caja y prellenar el siguiente turno
+    Given un corte por usuario en estado DRAFT
+    When el operador captura el efectivo contado y el fondo que se deja en caja
+    Then el servidor valida que el fondo retenido no exceda el contado y persiste ambos valores
+    And al finalizar el corte y consultar el turno actual cerrado de la misma caja se devuelve suggested_opening_cash_cents
+
+  @BDD-SC-845
+  Scenario: Bloquear resumen de impresión antes de finalizar y emitir desglose completo tras FINALIZED
+    Given un corte por usuario en estado DRAFT o COUNTED
+    When se solicita el resumen de impresión del corte
+    Then el servidor rechaza con cash_cut_not_finalized
+    When el corte pasa a FINALIZED
+    Then el resumen de impresión devuelve ventas por método, movimientos de efectivo clasificados, compras a crédito informativas y arqueo con fondo retenido
+
+  @BDD-SC-846
+  Scenario: Mostrar accesos de gastos y compras en POS sólo a perfiles autorizados
+    Given una sesión POS con o sin capacidades expenses.manage y purchases.manage
+    When el usuario abre Movimientos de caja
+    Then los accesos directos a Gasto, Compra en efectivo y Compra a crédito sólo son visibles para actores con esas capacidades
+```
+
 ## Regla de expansión
 
 Cada historia nueva deberá incluir:

@@ -547,3 +547,31 @@ ocultando y rechazando el componente.
 Renombrar con versión e idempotencia, rechazar una versión obsoleta y archivar el set completo en una
 transacción. Comprobar ausencia posterior en Admin/POS, estados archivados, auditoría, replay estable,
 historia intacta y reutilización del nombre visible.
+
+## TDD-TS-166 Hub de movimientos, bloqueo de compra sin nota, fondo retenido e impresión de cierre
+
+### TDD-TC-513 Bloqueo de retiro manual con concepto de compra en efectivo
+
+Verificar en `apps/api/tests/test_cash_hub_retained_fund_and_print_report.py` que `_create_cash_movement`
+rechaza con `cash_purchase_requires_document` los retiros manuales cuyo concepto corresponda a compra en
+efectivo (`COMPRAS EN EFECTIVO`, `CASH_PURCHASE`, `SUPPLY_PURCHASE`), permitiendo retiros manuales
+regulares y confirmaciones vía `confirm_purchase_document`.
+
+### TDD-TC-514 Fondo retenido en corte por usuario y sugerencia de apertura
+
+Verificar validación de `retained_fund_cents` (`0 <= retained_fund_cents <= counted_cash_cents`),
+proyección de `withdrawn_cash_cents`, y que `GET /api/v1/cash/shifts/current` devuelva
+`suggested_opening_cash_cents` del último corte `FINALIZED` de la misma sucursal y caja.
+
+### TDD-TC-515 Resumen de impresión de corte sólo en FINALIZED
+
+Verificar que `GET /api/v1/cash/user-cuts/{id}/print-summary` rechaza cortes `DRAFT` y `COUNTED`
+con `cash_cut_not_finalized` (`CORTE-CIEGO-001`), y en `FINALIZED` devuelve el desglose exacto de
+pagos por método (incluyendo mixtos), gastos en efectivo, compras en efectivo, retiros manuales,
+compras a crédito informativas y arqueo con fondo retenido/retirado.
+
+### TDD-TC-516 Formateo térmico 42 columnas del reporte de cierre
+
+Verificar en `tests/frontend/test_thermal_receipt_printing.mjs` que `formatCashCutTicket` genera un
+ticket legible de <= 42 columnas con métodos de pago, movimientos, compras a crédito informativas,
+fondo que se deja y efectivo retirado.

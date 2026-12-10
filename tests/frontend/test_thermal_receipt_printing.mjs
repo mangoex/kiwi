@@ -366,6 +366,65 @@ try {
   assert.ok(nestedTicketText.includes('MANCHEGUITO'), 'El ticket debe incluir el sub-modificador anidado MANCHEGUITO');
   assert.ok(nestedTicketText.includes('INTEGRAL'), 'El ticket debe incluir el sub-modificador anidado INTEGRAL');
 
+  // TDD-TC-516: reporte térmico de cierre de caja (CASH-HUB-CUT-PRINT-001)
+  const { formatCashCutTicket, buildCashCutEscPos } = fmtModule;
+  const cutSummary = {
+    cash_cut_id: 'abcdef12-0000-4000-8000-000000000001',
+    branch_id: 'branch-1',
+    register_code: 'CAJA-01',
+    cashier_user_id: 'user-1',
+    finalized_by_user_id: 'user-2',
+    timezone: 'America/Mazatlan',
+    period_start: '2026-12-10T15:00:00Z',
+    period_end: '2026-12-10T23:00:00Z',
+    finalized_at: '2026-12-10T23:10:00Z',
+    payments_by_method: { cash: 20000, debit: 15000, credit: 5000, transfer: 10000, platform: 0, other: 0 },
+    payments_total_cents: 50000,
+    cash_movements: {
+      opening_cash_cents: 10000,
+      cash_sales_cents: 20000,
+      deposits_cents: 2000,
+      reversals_cents: 1000,
+      manual_withdrawals_cents: 1000,
+      cash_expenses_cents: 500,
+      cash_purchases_cents: 1500,
+    },
+    non_cash_purchases: { count: 3, total_cents: 75000, by_method: { transfer: 40000, card: 10000, other: 25000 } },
+    reconciliation: {
+      expected_cash_cents: 29000,
+      counted_cash_cents: 28900,
+      difference_cents: -100,
+      retained_fund_cents: 10000,
+      withdrawn_cash_cents: 18900,
+    },
+  };
+  const cutText = formatCashCutTicket(cutSummary, 42, { branchName: 'La Primavera', cashierName: 'Nereyda' });
+  for (const line of cutText.split('\n')) {
+    assert.ok(line.length <= 42, `Línea del corte excede 42 columnas: "${line}"`);
+  }
+  for (const expected of [
+    'REPORTE DE CIERRE DE CAJA', 'LA PRIMAVERA', 'CAJA-01', 'NEREYDA',
+    'TARJETA DEBITO', 'TRANSFERENCIA', 'GASTOS EN EFECTIVO', 'COMPRAS EN EFECTIVO',
+    'COMPRAS SIN PAGO DE CAJA (INFORMATIVO)', 'NO AFECTAN EL EFECTIVO EN CAJA', 'CANCELACIONES/COMPENS.',
+    'CREDITO/OTRO',
+    'FONDO QUE SE DEJA EN CAJA', 'EFECTIVO RETIRADO', 'CORTE ABCDEF12',
+  ]) {
+    assert.ok(cutText.includes(expected), `El corte debe incluir "${expected}"`);
+  }
+  assert.ok(/EFECTIVO\s+\$200\.00/.test(cutText), 'Ventas en efectivo con dos decimales');
+  assert.ok(/DIFERENCIA\s+-\$1\.00/.test(cutText), 'Diferencia negativa con signo');
+  assert.ok(/FONDO QUE SE DEJA EN CAJA\s+\$100\.00/.test(cutText), 'Fondo retenido');
+  assert.ok(/EFECTIVO RETIRADO\s+\$189\.00/.test(cutText), 'Efectivo retirado');
+  assert.ok(!cutText.includes('PLATAFORMAS'), 'Plataformas en cero se omiten');
+  const noRetained = formatCashCutTicket({
+    ...cutSummary,
+    reconciliation: { ...cutSummary.reconciliation, retained_fund_cents: null, withdrawn_cash_cents: null },
+  });
+  assert.ok(/FONDO QUE SE DEJA EN CAJA\s+SIN REGISTRO/.test(noRetained), 'Fondo sin captura se marca SIN REGISTRO');
+  const cutBytes = buildCashCutEscPos(cutSummary);
+  assert.deepEqual([...cutBytes.slice(0, 2)], [0x1b, 0x40], 'ESC/POS inicia con ESC @');
+  assert.deepEqual([...cutBytes.slice(-4)], [0x1d, 0x56, 0x42, 0x01], 'ESC/POS termina con corte parcial');
+
   console.log('Todas las pruebas de impresión térmica y comanda pasaron exitosamente!');
 } finally {
   rmSync(temporaryDirectory, { recursive: true, force: true });

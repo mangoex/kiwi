@@ -156,3 +156,30 @@ export function parseCashMovementAcknowledgement(value: unknown, revision: numbe
     || !['command_id','resource_id','accepted_at','correlation_id'].every(key => typeof row[key] === 'string' && row[key])) throw new Error('Acuse de movimiento inválido.');
   return row.command_id as string;
 }
+
+// CASH-HUB-CUT-PRINT-001: espejo de la regla autoritativa del servidor
+// (`_is_reserved_purchase_cash_concept`). Sólo oculta opciones; el servidor siempre decide.
+const RESERVED_PURCHASE_CASH_CODES = new Set(['CASH_PURCHASE', 'SUPPLY_PURCHASE', 'COMPRAS_EFECTIVO', 'COMPRA_EFECTIVO']);
+const RESERVED_PURCHASE_CASH_CONCEPT_IDS = new Set(['018f6f73-2d0a-74f0-8f1c-conc00000001']);
+const CASH_PAYMENT_TOKENS = new Set(['EFECTIVO', 'EFECT', 'EFVO', 'EFE', 'CONTADO', 'CASH']);
+const conceptLabelTokens = (value: string) => value
+  .normalize('NFKD')
+  .replace(/[\u0300-\u036f]/g, '')
+  .toUpperCase()
+  .replace(/[^A-Z0-9]+/g, ' ')
+  .split(' ')
+  .filter(Boolean);
+
+export function isReservedPurchaseCashConcept(code: string, name: string, conceptId?: string): boolean {
+  if (conceptId && RESERVED_PURCHASE_CASH_CONCEPT_IDS.has(conceptId)) return true;
+  if (RESERVED_PURCHASE_CASH_CODES.has(conceptLabelTokens(code).join('_'))) return true;
+  return [code, name].some((label) => {
+    const tokens = conceptLabelTokens(label);
+    const purchase = tokens.some((token) => token.startsWith('COMPRA') || token === 'PURCHASE');
+    const cash = tokens.some((token) => CASH_PAYMENT_TOKENS.has(token) || token.startsWith('EFECT'));
+    return purchase && cash;
+  });
+}
+
+export const CASH_PURCHASE_REQUIRES_DOCUMENT_MESSAGE =
+  'Las compras en efectivo se registran en Compras con su nota y partidas; el retiro de caja se genera al confirmarla.';

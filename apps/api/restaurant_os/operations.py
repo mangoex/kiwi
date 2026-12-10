@@ -25028,6 +25028,13 @@ def _cash_concept_values(payload: dict[str, Any], *, include_code: bool) -> dict
             "cash_concept_invalid",
             "Cash concept type must be deposit, withdrawal or both",
         )
+    if movement_type in {"withdrawal", "both"} and _is_reserved_purchase_cash_concept(
+        code if include_code else "", name
+    ):
+        raise BusinessError(
+            "cash_concept_reserved_purchase",
+            "Las compras en efectivo se registran en Compras con nota; no como concepto de retiro.",
+        )
     if payload.get("requires_reference") is not True:
         raise BusinessError("cash_concept_invalid", "Manual cash reference is required")
     if payload.get("requires_evidence") is not True:
@@ -25651,6 +25658,40 @@ def calculate_expected_cash(session: Session, cash_shift_id: str) -> dict[str, i
     }
 
 
+_RESERVED_PURCHASE_CASH_CODES = frozenset(
+    {"CASH_PURCHASE", "SUPPLY_PURCHASE", "COMPRAS_EFECTIVO", "COMPRA_EFECTIVO"}
+)
+# Seeded by 0054 as "COMPRAS EN EFECTIVO" (code 001). Blocked by identity so renaming it
+# through a new concept version cannot re-enable manual cash purchases.
+_RESERVED_PURCHASE_CASH_CONCEPT_IDS = frozenset({"018f6f73-2d0a-74f0-8f1c-conc00000001"})
+_CASH_PAYMENT_TOKENS = frozenset({"EFECTIVO", "EFECT", "EFVO", "EFE", "CONTADO", "CASH"})
+
+
+def _concept_label_tokens(value: object) -> list[str]:
+    import unicodedata
+
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    text = "".join(char for char in text if not unicodedata.combining(char)).upper()
+    return re.sub(r"[^A-Z0-9]+", " ", text).split()
+
+
+def _is_reserved_purchase_cash_concept(
+    code: object, name: object, concept_id: object = None
+) -> bool:
+    """CASH-HUB-CUT-PRINT-001: cash purchases must originate from a confirmed purchase note."""
+    if concept_id is not None and str(concept_id) in _RESERVED_PURCHASE_CASH_CONCEPT_IDS:
+        return True
+    if "_".join(_concept_label_tokens(code)) in _RESERVED_PURCHASE_CASH_CODES:
+        return True
+    for label in (code, name):
+        tokens = _concept_label_tokens(label)
+        purchase = any(token.startswith("COMPRA") or token == "PURCHASE" for token in tokens)
+        cash = any(token in _CASH_PAYMENT_TOKENS or token.startswith("EFECT") for token in tokens)
+        if purchase and cash:
+            return True
+    return False
+
+
 def _effective_cash_concept_snapshot(
     session: Session, concept_id: str, movement_type: str, actor_id: str, branch_id: str
 ) -> dict[str, Any]:
@@ -25736,6 +25777,13 @@ def _create_cash_movement(
     snapshot = _effective_cash_concept_snapshot(
         session, concept_id, movement_type, actor_id, branch_id
     )
+    if movement_type == "withdrawal" and _is_reserved_purchase_cash_concept(
+        snapshot.get("code"), snapshot.get("name"), concept_id
+    ):
+        raise BusinessError(
+            "cash_purchase_requires_document",
+            "Las compras en efectivo deben registrarse en Compras con nota y partidas.",
+        )
     now = _now()
     movement = {
         "id": _id(),
@@ -26138,6 +26186,28 @@ def list_cash_movements(
     return [_serialize_cash_movement(dict(row)) for row in rows]
 
 
+def suggested_opening_cash_cents(session: Session, branch_id: str, register_id: str) -> int | None:
+    """CASH-HUB-CUT-PRINT-001: opening fund retained by the latest FINALIZED cut of a register.
+
+    Only the most recent finalized cut counts; if it did not record a retained fund there is no
+    suggestion (never fall back to an older, stale cut).
+    """
+    value = session.scalar(
+        sa.select(models.user_cash_cuts.c.retained_fund_cents)
+        .where(
+            models.user_cash_cuts.c.organization_id == ORGANIZATION_ID,
+            models.user_cash_cuts.c.branch_id == branch_id,
+            models.user_cash_cuts.c.register_code_snapshot == register_id,
+            models.user_cash_cuts.c.status == "FINALIZED",
+        )
+        .order_by(
+            models.user_cash_cuts.c.finalized_at.desc(), models.user_cash_cuts.c.id.desc()
+        )
+        .limit(1)
+    )
+    return int(value) if value is not None else None
+
+
 class UserCashCutService:
     """PCO-006 aggregate.  Financial values and associations are computed only here."""
 
@@ -26256,7 +26326,14 @@ class UserCashCutService:
 
     @staticmethod
     def _public(cut: dict[str, Any]) -> dict[str, Any]:
-        return cast(dict[str, Any], _sanitize_for_json(dict(cut)))
+        projected = dict(cut)
+        retained = projected.get("retained_fund_cents")
+        counted = projected.get("counted_cash_cents")
+        projected["retained_fund_cents"] = retained
+        projected["withdrawn_cash_cents"] = (
+            int(counted) - int(retained) if retained is not None and counted is not None else None
+        )
+        return cast(dict[str, Any], _sanitize_for_json(projected))
 
     @_observe_pco006_command("create")
     def create(
@@ -26351,6 +26428,7 @@ class UserCashCutService:
             "withdrawal_cents": None,
             "expected_cash_cents": None,
             "counted_cash_cents": None,
+            "retained_fund_cents": None,
             "difference_cents": None,
             "tolerance_cents": 0,
             "created_by_user_id": actor,
@@ -26740,6 +26818,199 @@ class UserCashCutService:
             ).decode()
         return {"items": [self._public(row) for row in rows[:limit]], "next_cursor": next_cursor}
 
+    _PRINT_METHOD_GROUPS: dict[str, str] = {
+        "cash": "cash",
+        "debit": "debit",
+        "debit_card": "debit",
+        "card_debit": "debit",
+        "card": "debit",
+        "credit": "credit",
+        "credit_card": "credit",
+        "card_credit": "credit",
+        "transfer": "transfer",
+        "bank_transfer": "transfer",
+        "spei": "transfer",
+        "platform": "platform",
+        "marketplace_uber": "platform",
+        "marketplace_rappi": "platform",
+        "marketplace_didi": "platform",
+    }
+    _PRINT_REVERSAL_SOURCES = frozenset(
+        {"COMPENSATION", "PURCHASE_CANCELLATION", "EXPENSE_CANCELLATION"}
+    )
+
+    def print_summary(self, cut_id: str, actor_user_id: str) -> dict[str, Any]:
+        """Record only outcome metadata (SDD §74.4); never amounts or identifiers."""
+        try:
+            result = self._print_summary(cut_id, actor_user_id)
+        except BusinessError as exc:
+            _record_pco006_metric(
+                "cash_cut_print_summary_total", result="error", action="print_summary",
+                error_code=exc.code,
+            )
+            raise
+        _record_pco006_metric(
+            "cash_cut_print_summary_total", result="success", action="print_summary",
+            error_code=None,
+        )
+        return result
+
+    def _print_summary(self, cut_id: str, actor_user_id: str) -> dict[str, Any]:
+        """CASH-HUB-CUT-PRINT-001: thermal close report, only once the blind cut is FINALIZED."""
+        from restaurant_os.cash_views import CashViews, active_revision
+        from restaurant_os.financial_authority import governance_lock
+
+        governance_lock(self.session, ORGANIZATION_ID)
+        actor = _actor_user_id(actor_user_id)
+        cut = self._cut(cut_id, lock=False)
+        branch_id = str(cut["branch_id"])
+        if active_revision(self.session, branch_id) is not None:
+            # Same authority gate as the financial cut detail (CORTE-CIEGO-001).
+            CashViews(self.session, actor).detail("cut", cut_id, financial=True)
+        else:
+            authorize_branch_scope(self.session, actor, "cash.user_cut.read", branch_id)
+        if cut["status"] != "FINALIZED":
+            raise BusinessError(
+                "cash_cut_not_finalized",
+                "El reporte de cierre sólo se emite cuando el corte está finalizado",
+            )
+        shift_id = str(cut["cash_shift_id"])
+        methods = {key: 0 for key in ("cash", "debit", "credit", "transfer", "platform", "other")}
+        for payment in self.session.execute(
+            sa.select(models.payments.c.method, models.payments.c.amount_cents).where(
+                models.payments.c.cash_shift_id == shift_id,
+                models.payments.c.status == "CONFIRMED",
+            )
+        ).mappings():
+            group = self._PRINT_METHOD_GROUPS.get(str(payment["method"]).strip().lower(), "other")
+            methods[group] += int(payment["amount_cents"])
+        deposits = reversals = manual = expenses = purchases = 0
+        for movement in self.session.execute(
+            sa.select(
+                models.cash_movements.c.movement_type,
+                models.cash_movements.c.amount_cents,
+                models.cash_movements.c.source_type,
+            ).where(
+                models.cash_movements.c.cash_shift_id == shift_id,
+                models.cash_movements.c.status == "confirmed",
+            )
+        ).mappings():
+            amount = int(movement["amount_cents"])
+            movement_type = str(movement["movement_type"]).lower()
+            source = str(movement["source_type"] or "").upper()
+            if movement_type in {"deposit", "cash_reversal"}:
+                # Compensations and cancellations are shown apart so deposits are not inflated.
+                if movement_type == "cash_reversal" or source in self._PRINT_REVERSAL_SOURCES:
+                    reversals += amount
+                else:
+                    deposits += amount
+            elif movement_type == "withdrawal":
+                if source == "EXPENSE":
+                    expenses += amount
+                elif source == "PURCHASE":
+                    purchases += amount
+                else:
+                    manual += amount
+            else:
+                raise BusinessError(
+                    "cash_ledger_unknown_type", "Confirmed cash movement type is unknown"
+                )
+        # The ticket must reproduce the frozen FINALIZED snapshot; any drift fails closed.
+        frozen = (
+            cut["opening_cash_cents"],
+            cut["cash_payment_cents"],
+            cut["deposit_cents"],
+            cut["withdrawal_cents"],
+            cut["expected_cash_cents"],
+        )
+        if (
+            any(value is None for value in frozen)
+            or methods["cash"] != int(cut["cash_payment_cents"])
+            or deposits + reversals != int(cut["deposit_cents"])
+            or manual + expenses + purchases != int(cut["withdrawal_cents"])
+            or int(cut["expected_cash_cents"])
+            != int(cut["opening_cash_cents"])
+            + int(cut["cash_payment_cents"])
+            + int(cut["deposit_cents"])
+            - int(cut["withdrawal_cents"])
+        ):
+            raise BusinessError(
+                "cash_cut_print_inconsistent",
+                "El ledger actual no coincide con el corte finalizado; no se imprime el reporte",
+            )
+        start, end = self._utc(cut["period_start"]), self._utc(cut["period_end"])
+        non_cash_count = 0
+        non_cash_by_method = {"transfer": Decimal("0"), "card": Decimal("0"), "other": Decimal("0")}
+        for purchase in self.session.execute(
+            sa.select(
+                models.purchase_documents.c.total,
+                models.purchase_documents.c.payment_method,
+                models.purchase_documents.c.confirmed_at,
+            ).where(
+                models.purchase_documents.c.organization_id == ORGANIZATION_ID,
+                models.purchase_documents.c.branch_id == branch_id,
+                models.purchase_documents.c.status == "confirmed",
+                models.purchase_documents.c.paid_from_cash.is_(False),
+                models.purchase_documents.c.confirmed_at.is_not(None),
+            )
+        ).mappings():
+            confirmed_at = self._utc(purchase["confirmed_at"])
+            if start <= confirmed_at < end:
+                non_cash_count += 1
+                method = str(purchase["payment_method"] or "").lower()
+                key = method if method in non_cash_by_method else "other"
+                non_cash_by_method[key] += _money(purchase["total"])
+
+        def _cents(value: Decimal) -> int:
+            return int((value * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+        non_cash_cents = {key: _cents(value) for key, value in non_cash_by_method.items()}
+        counted = cut["counted_cash_cents"]
+        retained = cut.get("retained_fund_cents")
+        return cast(
+            dict[str, Any],
+            _sanitize_for_json(
+                {
+                    "cash_cut_id": cut["id"],
+                    "branch_id": branch_id,
+                    "register_code": cut["register_code_snapshot"],
+                    "cashier_user_id": cut["cashier_user_id"],
+                    "finalized_by_user_id": cut["finalized_by_user_id"],
+                    "timezone": cut["timezone"],
+                    "period_start": cut["period_start"],
+                    "period_end": cut["period_end"],
+                    "finalized_at": cut["finalized_at"],
+                    "payments_by_method": methods,
+                    "payments_total_cents": sum(methods.values()),
+                    "cash_movements": {
+                        "opening_cash_cents": int(cut["opening_cash_cents"]),
+                        "cash_sales_cents": int(cut["cash_payment_cents"]),
+                        "deposits_cents": deposits,
+                        "reversals_cents": reversals,
+                        "manual_withdrawals_cents": manual,
+                        "cash_expenses_cents": expenses,
+                        "cash_purchases_cents": purchases,
+                    },
+                    "non_cash_purchases": {
+                        "count": non_cash_count,
+                        "total_cents": sum(non_cash_cents.values()),
+                        "by_method": non_cash_cents,
+                    },
+                    "reconciliation": {
+                        "expected_cash_cents": cut["expected_cash_cents"],
+                        "counted_cash_cents": counted,
+                        "difference_cents": cut["difference_cents"],
+                        "retained_fund_cents": retained,
+                        "withdrawn_cash_cents": (
+                            int(counted) - int(retained)
+                            if retained is not None and counted is not None
+                            else None
+                        ),
+                    },
+                }
+            ),
+        )
+
     def detail(self, cut_id: str, actor_user_id: str) -> dict[str, Any]:
         from restaurant_os.cash_views import CashViews, active_revision
         from restaurant_os.financial_authority import governance_lock
@@ -26791,7 +27062,7 @@ class UserCashCutService:
         self, cut_id: str, payload: dict[str, Any], idempotency_key: str, actor_user_id: str
     ) -> dict[str, Any]:
         if (
-            set(payload) != {"counted_cash_cents", "version"}
+            set(payload) - {"retained_fund_cents"} != {"counted_cash_cents", "version"}
             or isinstance(payload["counted_cash_cents"], bool)
             or not isinstance(payload["counted_cash_cents"], int)
             or payload["counted_cash_cents"] < 0
@@ -26799,6 +27070,16 @@ class UserCashCutService:
             or not isinstance(payload["version"], int)
         ):
             raise BusinessError("cash_cut_scope_invalid", "Counted cash payload is invalid")
+        retained_fund = payload.get("retained_fund_cents")
+        if retained_fund is not None and (
+            isinstance(retained_fund, bool)
+            or not isinstance(retained_fund, int)
+            or not 0 <= retained_fund <= payload["counted_cash_cents"]
+        ):
+            raise BusinessError(
+                "cash_cut_scope_invalid",
+                "Retained fund must be between zero and the counted cash",
+            )
         cut, actor = self._cut(cut_id), _actor_user_id(actor_user_id)
         from restaurant_os.cash_views import require_cut_action
 
@@ -26822,6 +27103,7 @@ class UserCashCutService:
                 .values(
                     status="COUNTED",
                     counted_cash_cents=payload["counted_cash_cents"],
+                    retained_fund_cents=retained_fund,
                     counted_at=now,
                     version=int(cut["version"]) + 1,
                 )
@@ -26829,6 +27111,7 @@ class UserCashCutService:
             cut.update(
                 status="COUNTED",
                 counted_cash_cents=payload["counted_cash_cents"],
+                retained_fund_cents=retained_fund,
                 counted_at=now,
                 version=int(cut["version"]) + 1,
             )

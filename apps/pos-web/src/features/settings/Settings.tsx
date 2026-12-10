@@ -73,6 +73,8 @@ const Settings = () => {
   const [persistedBranchId, setPersistedBranchId] = useState(activeBranchId);
   const [registerId, setRegisterId] = useState(persistedRegisterId || 'Caja 1');
   const [startingCash, setStartingCash] = useState('500.00');
+  const [suggestedOpeningCents, setSuggestedOpeningCents] = useState<number | null>(null);
+  const startingCashEditedRef = useRef(false);
   const [viewState, setViewState] = useState<ShiftViewState>('loading');
   const [currentShift, setCurrentShift] = useState<CashShiftView | null>(null);
   const [lastClosure, setLastClosure] = useState<ClosureView | null>(null);
@@ -178,6 +180,12 @@ const Settings = () => {
       const response = parseCurrentShiftResponse(raw);
       setCurrentShift(response.cash_shift);
       setLastClosure(response.closure || null);
+      // CASH-HUB-CUT-PRINT-001: prellenar con el fondo que se dejó en el último corte finalizado.
+      setSuggestedOpeningCents(response.cash_shift ? null : response.suggested_opening_cash_cents);
+      if (response.cash_shift) startingCashEditedRef.current = false;
+      if (!response.cash_shift && response.suggested_opening_cash_cents !== null && !startingCashEditedRef.current) {
+        setStartingCash((response.suggested_opening_cash_cents / 100).toFixed(2));
+      }
       setViewState(response.cash_shift ? 'open' : 'closed');
     } catch (reason) {
       if (controller.signal.aborted) return;
@@ -492,10 +500,15 @@ const Settings = () => {
                         inputMode="decimal"
                         value={startingCash}
                         disabled={viewState !== 'closed'}
-                        onChange={(event) => setStartingCash(event.target.value)}
+                        onChange={(event) => { startingCashEditedRef.current = true; setStartingCash(event.target.value); }}
                         placeholder="500.00"
                         style={{ padding: 10, borderRadius: 8, border: '1px solid #cbd5e1', background: '#fff', fontSize: '1.05rem', fontWeight: 600 }}
                       />
+                      {suggestedOpeningCents !== null && (
+                        <small role="status" style={{ color: '#047857' }}>
+                          Fondo sugerido del último corte: {money(suggestedOpeningCents)}
+                        </small>
+                      )}
                     </label>
                   )}
 
@@ -532,6 +545,11 @@ const Settings = () => {
                     <div><dt>Pagos confirmados</dt><dd>{summary.confirmed_payment_count ?? 'No disponible'}</dd></div>
                     <div><dt>Pedidos cerrados</dt><dd>{summary.closed_order_count ?? 'No disponible'}</dd></div>
                   </dl>
+                  {canReadUserCuts && (
+                    <Button variant="secondary" onClick={() => setActiveTab('user-cuts')}>
+                      Contar efectivo, fondo e imprimir corte
+                    </Button>
+                  )}
                 </section>
               )}
             </>

@@ -34,6 +34,7 @@ export interface ClosureView {
 export interface CurrentShiftView {
   cash_shift: CashShiftView | null;
   closure: ClosureView | null;
+  suggested_opening_cash_cents: number | null;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => (
@@ -101,9 +102,15 @@ export function parseCurrentShiftResponse(value: unknown): CurrentShiftView {
       || !Object.prototype.hasOwnProperty.call(value, 'closure')) {
     throw new Error('Respuesta actual de turno de caja inválida.');
   }
+  const suggested = value.suggested_opening_cash_cents;
+  if (!(suggested === undefined || suggested === null
+      || (Number.isSafeInteger(suggested) && (suggested as number) >= 0))) {
+    throw new Error('Respuesta actual de turno de caja inválida.');
+  }
   return {
     cash_shift: value.cash_shift === null ? null : parseCashShift(value.cash_shift),
     closure: value.closure === null ? null : parseClosure(value.closure),
+    suggested_opening_cash_cents: typeof suggested === 'number' ? suggested : null,
   };
 }
 

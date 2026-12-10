@@ -9,6 +9,7 @@ export interface UserCashCutView {
   expected_cash_cents: number | null; counted_cash_cents: number | null;
   difference_cents: number | null; tolerance_cents: number; version: number;
   created_at: string; counted_at: string | null; finalized_at: string | null;
+  retained_fund_cents?: number | null; withdrawn_cash_cents?: number | null;
 }
 
 export interface UserCashCutCreatePayload {
@@ -23,6 +24,7 @@ export interface UserCashCutCreatePayload {
 export interface UserCashCutCountedPayload {
   counted_cash_cents: number;
   version: number;
+  retained_fund_cents?: number;
 }
 
 export interface UserCashCutFinalizePayload {
@@ -37,14 +39,17 @@ export interface UserCashCutReopenRequestPayload {
 
 const record = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const integer = (value: unknown): value is number => Number.isSafeInteger(value);
-const exact = (value: Record<string, unknown>, keys: string[]) => {
-  if (Object.keys(value).sort().join('|') !== [...keys].sort().join('|')) throw new Error('Respuesta de corte inválida.');
+const exact = (value: Record<string, unknown>, keys: string[], optional: string[] = []) => {
+  const present = Object.keys(value).filter(key => !optional.includes(key));
+  if (present.sort().join('|') !== [...keys].sort().join('|')) throw new Error('Respuesta de corte inválida.');
 };
+const CUT_OPTIONAL_KEYS = ['retained_fund_cents', 'withdrawn_cash_cents'];
 
 export function parseUserCashCut(value: unknown): UserCashCutView {
   if (!record(value)) throw new Error('Respuesta de corte inválida.');
   const keys = ['id','organization_id','branch_id','cash_shift_id','register_code_snapshot','cashier_user_id','timezone','period_start','period_end','status','opening_cash_cents','cash_payment_cents','deposit_cents','withdrawal_cents','expected_cash_cents','counted_cash_cents','difference_cents','tolerance_cents','created_by_user_id','finalized_by_user_id','version','created_at','counted_at','finalized_at'];
-  exact(value, keys);
+  exact(value, keys, CUT_OPTIONAL_KEYS);
+  if (!CUT_OPTIONAL_KEYS.every(key => value[key] === undefined || value[key] === null || (integer(value[key]) && (value[key] as number) >= 0))) throw new Error('Respuesta de corte inválida.');
   const version = value.version;
   if (!['id','organization_id','branch_id','cash_shift_id','cashier_user_id','register_code_snapshot','timezone','period_start','period_end','created_by_user_id','created_at'].every(key => typeof value[key] === 'string') || !['DRAFT','COUNTED','FINALIZED'].includes(String(value.status)) || !['opening_cash_cents','tolerance_cents'].every(key => integer(value[key])) || !integer(version) || !['cash_payment_cents','deposit_cents','withdrawal_cents','expected_cash_cents','counted_cash_cents','difference_cents'].every(key => value[key] === null || integer(value[key])) || !['counted_at','finalized_at','finalized_by_user_id'].every(key => value[key] === null || typeof value[key] === 'string') || version < 1) throw new Error('Respuesta de corte inválida.');
   return value as unknown as UserCashCutView;
@@ -76,7 +81,15 @@ export const buildUserCashCutCreatePayload = (
 export const buildUserCashCutCountedPayload = (
   countedCashCents: number,
   version: number,
-): UserCashCutCountedPayload => Object.freeze({ counted_cash_cents: countedCashCents, version });
+  retainedFundCents: number | null = null,
+): UserCashCutCountedPayload => {
+  if (retainedFundCents !== null && (!integer(retainedFundCents) || retainedFundCents < 0 || retainedFundCents > countedCashCents)) {
+    throw new Error('El fondo que se deja en caja no puede ser mayor al efectivo contado.');
+  }
+  return Object.freeze(retainedFundCents === null
+    ? { counted_cash_cents: countedCashCents, version }
+    : { counted_cash_cents: countedCashCents, version, retained_fund_cents: retainedFundCents });
+};
 
 export const buildUserCashCutFinalizePayload = (
   version: number,

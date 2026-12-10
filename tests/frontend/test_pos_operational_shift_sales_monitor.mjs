@@ -36,8 +36,18 @@ try {
   assert.equal(shift.keepIntentAfterFailure(closeIntent, 'network'), closeIntent);
   assert.equal(shift.keepIntentAfterFailure(closeIntent, 'idempotency_conflict'), null);
   assert.deepEqual(shift.parseCurrentShiftResponse({ cash_shift: null, closure: null }), {
-    cash_shift: null, closure: null,
+    cash_shift: null, closure: null, suggested_opening_cash_cents: null,
   });
+  // CASH-HUB-CUT-PRINT-001: fondo sugerido del último corte finalizado.
+  assert.equal(shift.parseCurrentShiftResponse({
+    cash_shift: null, closure: null, suggested_opening_cash_cents: 50000,
+  }).suggested_opening_cash_cents, 50000);
+  assert.throws(() => shift.parseCurrentShiftResponse({
+    cash_shift: null, closure: null, suggested_opening_cash_cents: -1,
+  }), /actual de turno/i);
+  assert.throws(() => shift.parseCurrentShiftResponse({
+    cash_shift: null, closure: null, suggested_opening_cash_cents: '500',
+  }), /actual de turno/i);
   assert.throws(() => shift.parseCurrentShiftResponse({ cash_shift: null }), /actual de turno/i);
   assert.throws(() => shift.parseOpenShiftResponse({ id: 'shift-1' }), /turno de caja/i);
   const cashShiftResponse = {

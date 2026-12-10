@@ -715,3 +715,166 @@ export function generateEscPosKitchen(data: KitchenPrintData): Uint8Array {
   }
   return buffer;
 }
+
+/**
+ * CASH-HUB-CUT-PRINT-001: resumen autoritativo del corte, emitido por el servidor sólo en FINALIZED.
+ */
+export interface CashCutPrintSummary {
+  cash_cut_id: string;
+  branch_id: string;
+  register_code: string;
+  cashier_user_id: string;
+  finalized_by_user_id: string | null;
+  timezone: string;
+  period_start: string;
+  period_end: string;
+  finalized_at: string | null;
+  payments_by_method: Record<'cash' | 'debit' | 'credit' | 'transfer' | 'platform' | 'other', number>;
+  payments_total_cents: number;
+  cash_movements: {
+    opening_cash_cents: number;
+    cash_sales_cents: number;
+    deposits_cents: number;
+    reversals_cents: number;
+    manual_withdrawals_cents: number;
+    cash_expenses_cents: number;
+    cash_purchases_cents: number;
+  };
+  non_cash_purchases: {
+    count: number;
+    total_cents: number;
+    by_method: Record<'transfer' | 'card' | 'other', number>;
+  };
+  reconciliation: {
+    expected_cash_cents: number | null;
+    counted_cash_cents: number | null;
+    difference_cents: number | null;
+    retained_fund_cents: number | null;
+    withdrawn_cash_cents: number | null;
+  };
+}
+
+export interface CashCutPrintContext {
+  branchName?: string;
+  cashierName?: string;
+}
+
+function formatCutDate(value: string | null, timeZone: string): string {
+  if (!value) return '-';
+  try {
+    return new Intl.DateTimeFormat('es-MX', {
+      timeZone,
+      dateStyle: 'short',
+      timeStyle: 'short',
+    }).format(new Date(value));
+  } catch {
+    return value;
+  }
+}
+
+function signedMoney(cents: number): string {
+  return cents < 0 ? `-${formatReceiptMoney(Math.abs(cents))}` : formatReceiptMoney(cents);
+}
+
+function optionalMoney(cents: number | null): string {
+  return cents === null ? 'SIN REGISTRO' : signedMoney(cents);
+}
+
+/** Formatea el reporte térmico de cierre de caja (42 columnas por defecto). */
+export function formatCashCutTicket(
+  summary: CashCutPrintSummary,
+  width: number = 42,
+  context: CashCutPrintContext = {},
+): string {
+  const divider = '='.repeat(width);
+  const thin = '-'.repeat(width);
+  const out: string[] = [];
+  const row = (label: string, cents: number) => out.push(twoColumns(label, signedMoney(cents), width));
+
+  out.push(padCenter(DEFAULT_KIWI_BRAND, width));
+  out.push(padCenter('REPORTE DE CIERRE DE CAJA', width));
+  if (context.branchName) {
+    wrapText(context.branchName.toUpperCase(), width).forEach((line) => out.push(padCenter(line, width)));
+  }
+  out.push(divider);
+  out.push(twoColumns('CAJA:', summary.register_code, width));
+  if (context.cashierName) out.push(twoColumns('CAJERO:', context.cashierName.toUpperCase(), width));
+  out.push(twoColumns('APERTURA:', formatCutDate(summary.period_start, summary.timezone), width));
+  out.push(twoColumns('CIERRE:', formatCutDate(summary.period_end, summary.timezone), width));
+  out.push(twoColumns('FINALIZADO:', formatCutDate(summary.finalized_at, summary.timezone), width));
+
+  out.push(divider);
+  out.push('VENTAS POR METODO DE PAGO');
+  out.push(thin);
+  const methods = summary.payments_by_method;
+  row('EFECTIVO', methods.cash);
+  row('TARJETA DEBITO', methods.debit);
+  row('TARJETA CREDITO', methods.credit);
+  row('TRANSFERENCIA', methods.transfer);
+  if (methods.platform) row('PLATAFORMAS', methods.platform);
+  if (methods.other) row('OTROS', methods.other);
+  out.push(thin);
+  row('TOTAL COBRADO', summary.payments_total_cents);
+
+  out.push(divider);
+  out.push('MOVIMIENTOS DE EFECTIVO');
+  out.push(thin);
+  const cash = summary.cash_movements;
+  row('FONDO INICIAL', cash.opening_cash_cents);
+  row('(+) VENTAS EN EFECTIVO', cash.cash_sales_cents);
+  row('(+) DEPOSITOS A CAJA', cash.deposits_cents);
+  if (cash.reversals_cents) row('(+) CANCELACIONES/COMPENS.', cash.reversals_cents);
+  row('(-) RETIROS DE EFECTIVO', cash.manual_withdrawals_cents);
+  row('(-) GASTOS EN EFECTIVO', cash.cash_expenses_cents);
+  row('(-) COMPRAS EN EFECTIVO', cash.cash_purchases_cents);
+
+  out.push(divider);
+  out.push('COMPRAS SIN PAGO DE CAJA (INFORMATIVO)');
+  const nonCash = summary.non_cash_purchases;
+  out.push(twoColumns(`NOTAS: ${nonCash.count}`, formatReceiptMoney(nonCash.total_cents), width));
+  if (nonCash.by_method.transfer) row('  TRANSFERENCIA', nonCash.by_method.transfer);
+  if (nonCash.by_method.card) row('  TARJETA', nonCash.by_method.card);
+  if (nonCash.by_method.other) row('  CREDITO/OTRO', nonCash.by_method.other);
+  out.push('NO AFECTAN EL EFECTIVO EN CAJA');
+
+  out.push(divider);
+  out.push('ARQUEO');
+  out.push(thin);
+  const rec = summary.reconciliation;
+  out.push(twoColumns('EFECTIVO ESPERADO', optionalMoney(rec.expected_cash_cents), width));
+  out.push(twoColumns('EFECTIVO CONTADO', optionalMoney(rec.counted_cash_cents), width));
+  out.push(twoColumns('DIFERENCIA', optionalMoney(rec.difference_cents), width));
+  out.push(thin);
+  out.push(twoColumns('FONDO QUE SE DEJA EN CAJA', optionalMoney(rec.retained_fund_cents), width));
+  out.push(twoColumns('EFECTIVO RETIRADO', optionalMoney(rec.withdrawn_cash_cents), width));
+
+  out.push(divider);
+  out.push('');
+  out.push(padCenter('_______________________', width));
+  out.push(padCenter('FIRMA CAJERO', width));
+  out.push('');
+  out.push(padCenter('_______________________', width));
+  out.push(padCenter('FIRMA ENCARGADO', width));
+  out.push('');
+  out.push(padCenter(`CORTE ${summary.cash_cut_id.slice(0, 8).toUpperCase()}`, width));
+  out.push('');
+  out.push('');
+  return out.join('\n');
+}
+
+/** Flujo binario ESC/POS del reporte de cierre de caja. */
+export function buildCashCutEscPos(
+  summary: CashCutPrintSummary,
+  width: number = 42,
+  context: CashCutPrintContext = {},
+): Uint8Array {
+  const textBytes = new TextEncoder().encode(formatCashCutTicket(summary, width, context) + '\n\n');
+  const parts: Uint8Array[] = [ESCPOS.INIT, textBytes, ESCPOS.FEED_LINES(5), ESCPOS.CUT_PARTIAL];
+  const buffer = new Uint8Array(parts.reduce((acc, part) => acc + part.length, 0));
+  let offset = 0;
+  for (const part of parts) {
+    buffer.set(part, offset);
+    offset += part.length;
+  }
+  return buffer;
+}

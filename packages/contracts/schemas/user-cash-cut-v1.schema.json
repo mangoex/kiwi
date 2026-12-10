@@ -20,6 +20,8 @@
     "withdrawal_cents": {"type": ["integer", "null"], "minimum": 0},
     "expected_cash_cents": {"type": ["integer", "null"]},
     "counted_cash_cents": {"type": ["integer", "null"], "minimum": 0},
+    "retained_fund_cents": {"type": ["integer", "null"], "minimum": 0},
+    "withdrawn_cash_cents": {"type": ["integer", "null"], "minimum": 0},
     "difference_cents": {"type": ["integer", "null"]},
     "tolerance_cents": {"type": "integer", "minimum": 0},
     "created_by_user_id": {"type": "string", "minLength": 1},

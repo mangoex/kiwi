@@ -23,8 +23,16 @@ const PurchasesList = () => {
   const canCorporate = useAdminPermission('purchases.corporate.read');
   const canCorporateManage = useAdminPermission('purchases.corporate.manage');
   const canBranch = useAdminPermission('purchases.read');
-  const [mode, setMode] = useState<'corporate' | 'branch'>(canCorporate ? 'corporate' : 'branch');
+  // CASH-HUB-CUT-PRINT-001: acceso directo desde Movimientos de caja del POS.
+  const requestedMode = typeof window === 'undefined' ? null : new URLSearchParams(window.location.search).get('mode');
+  const posMode = canBranch && (requestedMode === 'cash' || requestedMode === 'credit') ? requestedMode : null;
+  const [mode, setMode] = useState<'corporate' | 'branch'>(posMode ? 'branch' : canCorporate ? 'corporate' : 'branch');
   return <>
+    {posMode && mode === 'branch' && <p role="status" style={{ padding: 12, borderRadius: 10, border: '1px solid #bbf7d0', background: '#f0fdf4', marginBottom: 16 }}>
+      {posMode === 'cash'
+        ? 'Compra en efectivo: captura la nota con sus partidas y forma de pago Efectivo. El retiro de caja se genera automáticamente al confirmarla.'
+        : 'Compra a crédito o sin caja: captura la nota con sus partidas y forma de pago Transferencia, Tarjeta u Otro (crédito con proveedor). Ingresa al inventario sin afectar el efectivo en caja.'}
+    </p>}
     <div role="tablist" aria-label="Tipo de compra" style={{ display: 'flex', gap: 10, marginBottom: 24 }}>
       {canCorporate && <button type="button" role="tab" aria-selected={mode === 'corporate'} className={mode === 'corporate' ? 'premium-add-btn' : 'premium-action-btn'} onClick={() => setMode('corporate')}>Compra corporativa</button>}
       {canBranch && <button type="button" role="tab" aria-selected={mode === 'branch'} className={mode === 'branch' ? 'premium-add-btn' : 'premium-action-btn'} onClick={() => setMode('branch')}>Compra de sucursal</button>}
