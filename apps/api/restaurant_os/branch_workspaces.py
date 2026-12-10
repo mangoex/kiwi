@@ -139,16 +139,13 @@ def _uuid(value: object) -> str:
         ) from exc
 
 
-def _new_workspace(
+def _insert_workspace_row(
     session: Session,
     actor: str,
     branch: str,
     version: int,
     command_id: str | None,
 ) -> tuple[str, str, int]:
-    from restaurant_os.operational_intents import assert_transition_allowed
-
-    assert_transition_allowed(session, actor)
     old = current_workspace(session, actor)
     if old:
         session.execute(
@@ -173,6 +170,19 @@ def _new_workspace(
         )
     )
     return context_id, secret, 1
+
+
+def _new_workspace(
+    session: Session,
+    actor: str,
+    branch: str,
+    version: int,
+    command_id: str | None,
+) -> tuple[str, str, int]:
+    from restaurant_os.operational_intents import assert_transition_allowed
+
+    assert_transition_allowed(session, actor)
+    return _insert_workspace_row(session, actor, branch, version, command_id)
 
 
 def _secret_hash(secret: str) -> str:
@@ -480,6 +490,160 @@ def _select_branch_workspace(
         actor_user_id=actor,
     )
     result = _issued_profile(session, actor, issued)
+    session.commit()
+    return result
+
+
+def select_admin_branch_workspace(
+    session: Session,
+    actor: str,
+    payload: dict[str, Any],
+    idempotency_key: str | None,
+) -> dict[str, Any]:
+    try:
+        return _select_admin_branch_workspace(session, actor, payload, idempotency_key)
+    except Exception:
+        session.rollback()
+        raise
+
+
+def _select_admin_branch_workspace(
+    session: Session,
+    actor: str,
+    payload: dict[str, Any],
+    idempotency_key: str | None,
+) -> dict[str, Any]:
+    _schema_required(session)
+    required = {"target_branch_id", "expected_authorization_version"}
+    if set(payload) not in (required, required | {"current_branch_id"}):
+        raise ops.BusinessError(
+            "branch_selection_payload_invalid", "Branch selection payload is invalid"
+        )
+    key, request_hash = _key_hash(idempotency_key, {"_mode": "admin_branch_selection", **payload})
+    target = _uuid(payload["target_branch_id"])
+    ops._authority_governance_lock(session)
+    _lock_actor(session, actor)
+    expected = payload["expected_authorization_version"]
+    if type(expected) is not int or expected < 1:
+        raise ops.BusinessError(
+            "branch_context_payload_invalid", "Authorization version is required"
+        )
+    if ops._user_authorization_version(session, actor) != expected:
+        raise ops.BusinessError("authorization_version_conflict", "Authorization version changed")
+    profile = ops.build_session_profile(session, actor)
+    version = int(profile["scope"]["authorization_version"])
+    if (
+        not profile["admin_capabilities"].get("admin.branch.select")
+        or target not in profile["scope"]["allowed_branch_ids"]
+    ):
+        denied_branch_id = (
+            target
+            if target in profile["scope"]["allowed_branch_ids"]
+            else (str(profile["active_branch"]["id"]) if profile["active_branch"] else None)
+        )
+        ops._record_authorization_denied(
+            session,
+            actor,
+            permission_code="pos.branch.select",
+            branch_id=denied_branch_id,
+            reason="admin_branch_select_denied",
+        )
+        raise ops.AuthorizationError("permission_denied", "Actor cannot select this branch")
+    ops.require_permission(session, actor, "pos.branch.select", target)
+    old = (
+        session.execute(
+            sa.select(models.branch_selection_commands).where(
+                models.branch_selection_commands.c.organization_id == ops.ORGANIZATION_ID,
+                models.branch_selection_commands.c.actor_user_id == actor,
+                models.branch_selection_commands.c.idempotency_key == key,
+            )
+        )
+        .mappings()
+        .first()
+    )
+    row = current_workspace(session, actor)
+    v2_enabled = get_settings().branch_scope_v2_enabled
+    if old:
+        if old["request_hash"] != request_hash:
+            raise ops.BusinessError("idempotency_conflict", "Idempotency-Key was already used")
+        context_id = str(old["result"].get("context_id") or "")
+        live = _live_result(row, context_id, version)
+        if v2_enabled:
+            issued = _rotate(session, live)
+            ops._audit(
+                session,
+                action="auth.branch_context_reissued",
+                entity_type="branch_workspace",
+                entity_id=issued[0],
+                payload={
+                    "authorization_version": version,
+                    "secret_version": issued[2],
+                    "selection_command_id": str(old["id"]),
+                    "reason": "admin_selection_replay",
+                },
+                branch_id=str(live["branch_id"]),
+                actor_user_id=actor,
+            )
+            result = _issued_profile(session, actor, issued)
+            session.commit()
+            return result
+        return ops.build_session_profile(session, actor)
+    source = str(profile["active_branch"]["id"]) if profile["active_branch"] else None
+    if "current_branch_id" in payload and payload["current_branch_id"] != source:
+        raise ops.BusinessError(
+            "branch_context_mismatch", "Source branch is not the canonical workspace"
+        )
+    _assert_no_open_shift(session, actor, target)
+    if v2_enabled:
+        from restaurant_os.offline_authorization import assert_transition_allowed as assert_offline
+        from restaurant_os.operational_intents import assert_transition_allowed as assert_uncertain
+
+        assert_uncertain(session, actor)
+        assert_offline(session, actor, target)
+    command_id = ops._id()
+    session.execute(
+        models.branch_selection_commands.insert().values(
+            id=command_id,
+            organization_id=ops.ORGANIZATION_ID,
+            actor_user_id=actor,
+            source_branch_id=source,
+            target_branch_id=target,
+            idempotency_key=key,
+            request_hash=request_hash,
+            authorization_version=version,
+            result={},
+            created_at=ops._now(),
+        )
+    )
+    issued = (
+        _new_workspace(session, actor, target, version, command_id)
+        if v2_enabled
+        else _insert_workspace_row(session, actor, target, version, command_id)
+    )
+    session.execute(
+        models.branch_selection_commands.update()
+        .where(models.branch_selection_commands.c.id == command_id)
+        .values(result={"active_branch_id": target, "context_id": issued[0]})
+    )
+    ops._audit(
+        session,
+        action="auth.branch_selected",
+        entity_type="branch_selection",
+        entity_id=target,
+        payload={
+            "source_branch_id": source,
+            "target_branch_id": target,
+            "authorization_version": version,
+            "mode": "admin",
+        },
+        branch_id=target,
+        actor_user_id=actor,
+    )
+    result = (
+        _issued_profile(session, actor, issued)
+        if v2_enabled
+        else ops.build_session_profile(session, actor)
+    )
     session.commit()
     return result
 

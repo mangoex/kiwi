@@ -316,6 +316,7 @@ cancelación nueva retirada; recorrido KDS enmendado corregido y probado en SQLi
 | PRD-FR-281 | CRM-MOBILE-001 SDD §69; ADR-046; CRM-MOBILE-002 acceso por contraseña exacta de 6 caracteres, compatibilidad previa en login, límite 5/15 min y perfil propio; revisión de evidencia en plan CRM-MOBILE-002 | BDD-SC-740, BDD-SC-741, BDD-SC-744, BDD-SC-835 | TDD-TS-153, TDD-TC-435, TDD-TC-436, TDD-TC-437, TDD-TC-506 | Probado |
 | PRD-FR-282 | CRM-MOBILE-001 SDD §69; cumpleaños parcial, domicilios y consumo por ID; vinculación segura por cuenta; revisión en plan CRM-MOBILE-002 | BDD-SC-742, BDD-SC-743 | TDD-TS-153, TDD-TC-435, TDD-TC-436, TDD-TC-437 | Probado |
 | PRD-FR-309 | CRM-ADMIN-001 SDD §69.1; restablecimiento de contraseña móvil, eliminación exclusiva sin historial, fusión de duplicados con vista previa y normalización telefónica a 10 dígitos sin `+52` | BDD-SC-838, BDD-SC-839, BDD-SC-840 | TDD-TS-165, TDD-TC-509, TDD-TC-510, TDD-TC-511 | Probado |
+| PRD-FR-310 | ADMIN-BRANCH-SELECT-001 SDD §65/ADMIN-BRANCH-SELECT-001; selección administrativa de sucursal activa independiente del rollout POS V2 y botón Configuración al modal Mi Cuenta | BDD-SC-841, BDD-SC-842 | TDD-TS-138, TDD-TC-512 | Probado |
 
 ## Requisitos no funcionales
 

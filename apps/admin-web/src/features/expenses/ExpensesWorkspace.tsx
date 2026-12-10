@@ -32,7 +32,7 @@ export default function ExpensesWorkspace({ catalog = false }: {
                     <option value="">Selecciona una sucursal…</option>
                     {session.allowed_branches.filter((b) => b.status === 'active').map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
                 </select>
-                <button type="button" disabled={!targetBranch || selecting || !session.scope.can_select_branch} onClick={async () => {
+                <button type="button" disabled={!targetBranch || selecting || (!session.scope.can_select_branch && session.admin_capabilities?.['admin.branch.select'] !== true)} onClick={async () => {
                     setSelecting(true);
                     setSelectError('');
                     try { await selectActiveBranch(targetBranch); }

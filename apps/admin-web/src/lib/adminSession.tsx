@@ -203,7 +203,9 @@ export function AdminSessionProvider({children}:{children:ReactNode}) {
     if (!credential || credential !== confirmedCredential.current) {
       throw new ApiError(403, 'session_changed', 'La sesión cambió. Vuelve a validar antes de cambiar de sucursal.');
     }
-    if (!session.scope.can_select_branch || !session.permissions.includes('pos.branch.select')) {
+    const canV2Select = session.scope.can_select_branch === true;
+    const canAdminSelect = session.admin_capabilities?.['admin.branch.select'] === true;
+    if ((!canV2Select && !canAdminSelect) || !session.permissions.includes('pos.branch.select')) {
       throw new ApiError(403, 'permission_denied', 'Tu sesión no tiene habilitado el cambio de sucursal.');
     }
     if (!session.scope.allowed_branch_ids.includes(branchId)) {
@@ -215,7 +217,8 @@ export function AdminSessionProvider({children}:{children:ReactNode}) {
     const ticket = beginBranchWorkspaceRequest(credential);
     setState(current => ({ ...current, validating: true }));
     try {
-      const nextSession = await fetchApi<AdminSession>('/auth/branch-selections', {
+      const endpoint = canV2Select ? '/auth/branch-selections' : '/auth/admin-branch-selection';
+      const nextSession = await fetchApi<AdminSession>(endpoint, {
         method: 'POST',
         signal: controller.signal,
         headers: { 'Idempotency-Key': crypto.randomUUID() },

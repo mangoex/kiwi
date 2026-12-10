@@ -664,3 +664,88 @@ def test_document_confirmation_commits_before_authority_version_change(
     assert rejected.value.status_code == 403
     assert rejected.value.detail["code"] == "authorization_version_conflict"
     assert _document_effects(engine, family, document["id"]) == before
+
+
+def test_concurrent_admin_branch_selection_with_v2_disabled_keeps_single_active_workspace(
+    pg_engine: sa.Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RESTAURANTOS_BRANCH_SCOPE_V2_ENABLED", "false")
+    get_settings.cache_clear()
+    try:
+        with Session(pg_engine) as session:
+            _grant_selection(session, ADMIN_ROLE_ID, workspace=False)
+
+        barrier = Barrier(2)
+
+        def select_target(args: tuple[str, str]) -> dict[str, object]:
+            target_branch, key = args
+            with Session(pg_engine) as session:
+                barrier.wait(timeout=8)
+                return branch_workspaces.select_admin_branch_workspace(
+                    session,
+                    ADMIN_USER_ID,
+                    {
+                        "target_branch_id": target_branch,
+                        "expected_authorization_version": 1,
+                    },
+                    key,
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(
+                pool.map(
+                    select_target,
+                    [
+                        (SECOND_BRANCH_ID, "pg-admin-branch-select-second"),
+                        (BRANCH_ID, "pg-admin-branch-select-primary"),
+                    ],
+                )
+            )
+        for result in results:
+            assert result.get("branch_workspace_context") is None
+            assert result["scope"]["can_select_branch"] is False
+            assert result["admin_capabilities"]["admin.branch.select"] is True
+        with Session(pg_engine) as session:
+            active_rows = (
+                session.execute(
+                    sa.select(models.branch_workspace_sessions).where(
+                        models.branch_workspace_sessions.c.actor_user_id == ADMIN_USER_ID,
+                        models.branch_workspace_sessions.c.state == "active",
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            assert len(active_rows) == 1
+            winner_branch = str(active_rows[0]["branch_id"])
+            assert winner_branch in {BRANCH_ID, SECOND_BRANCH_ID}
+            profile = build_session_profile(session, ADMIN_USER_ID)
+            assert profile["active_branch"]["id"] == winner_branch
+
+        # Nonexistent branch UUID must fail 403 permission_denied without FK violation
+        with Session(pg_engine) as session:
+            with pytest.raises(AuthorizationError) as denied:
+                branch_workspaces.select_admin_branch_workspace(
+                    session,
+                    ADMIN_USER_ID,
+                    {
+                        "target_branch_id": "00000000-0000-0000-0000-000000000000",
+                        "expected_authorization_version": 1,
+                    },
+                    "pg-admin-branch-select-missing",
+                )
+            assert denied.value.code == "permission_denied"
+        with Session(pg_engine) as session:
+            denial_audit = (
+                session.execute(
+                    sa.select(models.audit_events)
+                    .where(models.audit_events.c.action == "authorization.denied")
+                    .order_by(models.audit_events.c.created_at.desc())
+                )
+                .mappings()
+                .first()
+            )
+            assert denial_audit is not None
+            assert denial_audit["payload"]["reason"] == "admin_branch_select_denied"
+    finally:
+        get_settings.cache_clear()

@@ -869,6 +869,24 @@ def select_authenticated_pos_branch_endpoint(
     )
 
 
+@router.post("/auth/admin-branch-selection")
+def select_authenticated_admin_branch_endpoint(
+    payload: dict[str, Any],
+    session: SessionDep,
+    response: Response,
+    idempotency_key: IdempotencyKeyDep = None,
+    actor_user_id: ActorUserDep = None,
+    authorization: AuthorizationDep = None,
+) -> dict[str, Any]:
+    from restaurant_os.branch_workspaces import select_admin_branch_workspace
+
+    response.headers["Cache-Control"] = "no-store"
+    actor_id = _required_actor_from_request(actor_user_id, authorization)
+    return _business_response(
+        lambda: select_admin_branch_workspace(session, actor_id, payload, idempotency_key)
+    )
+
+
 @router.post("/auth/branch-context-reissues")
 def reissue_authenticated_branch_context_endpoint(
     payload: dict[str, Any],

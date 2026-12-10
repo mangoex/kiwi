@@ -566,3 +566,28 @@ git diff --check
 Los nombres representan objetivos de implementación; una prueba inexistente o no ejecutada se reporta
 como pendiente, nunca como verde. Migración productiva, canary, despliegue y comportamiento real son
 gates separados.
+
+## TDD-TC-512 Selección administrativa de sucursal sin rollout POS V2 y botón Configuración
+
+SQLite (`apps/api/tests/test_branch_scope_selection.py`) verifica con
+`RESTAURANTOS_BRANCH_SCOPE_V2_ENABLED=false` que:
+- `GET /api/v1/auth/session` mantiene `scope.can_select_branch=false` y
+  `branch_selection_block_reason="rollout_disabled"`, proyecta
+  `admin_capabilities["admin.branch.select"]=true` para Dueño/Administrador multisucursal y `false`
+  para actores de una sola sucursal o sin `pos.branch.select`.
+- `POST /api/v1/auth/admin-branch-selection` cambia `active_branch` de forma persistente (conservado
+  en `GET /api/v1/auth/session` posterior), registra `auth.branch_selected` con `mode="admin"`,
+  rechaza `403 permission_denied` fuera de alcance, `409 branch_switch_open_shift` con turno `OPEN`,
+  `409 authorization_version_conflict` con versión obsoleta y `409 idempotency_conflict` ante
+  reutilización con otro payload; además `POST /api/v1/auth/branch-selections` sigue respondiendo
+  `409 branch_scope_v2_disabled`.
+
+PostgreSQL 16 (`apps/api/tests/test_branch_workspace_postgres.py`) verifica bajo barrera de hilos
+con `RESTAURANTOS_BRANCH_SCOPE_V2_ENABLED=false` que dos llamadas concurrentes a
+`select_admin_branch_workspace` serializan sobre el candado de gobierno/actor, dejan exactamente una
+fila `active` en `branch_workspace_sessions` y no exponen secretos de workspace en claro.
+
+Frontend (`tests/frontend/test_branch_scope_headers.mjs`) y E2E Chromium verifican el selector
+`Sucursal activa` habilitado vía `admin_capabilities["admin.branch.select"]`, la recarga preservando
+la sucursal elegida, la ausencia del selector para Cajero y la apertura del modal `Mi Cuenta` al
+hacer clic en `Configuración` del menú lateral sin navegar a `/branches`.

@@ -1958,3 +1958,20 @@ Alcance aprobado por el usuario para `R3` (cobro atómico, N métodos, regla SAT
      captura/edición administrativa los teléfonos mexicanos como `10` dígitos sin `+52`,
      conservando `+52XXXXXXXXXX` en `normalized_number` y búsqueda compatible con ambos formatos,
      signos o espacios, sin alterar registros históricos existentes en producción.
+
+## ADMIN-BRANCH-SELECT-001 Selección administrativa de sucursal y acceso a Mi Cuenta
+
+- `PRD-FR-310`: Un actor con permiso `pos.branch.select`, autoridad corporativa (`organization`) o
+  de workspaces multisucursal (`organization_branch_workspaces`) y más de una sucursal activa
+  autorizada debe poder cambiar su sucursal activa desde el panel administrativo (`admin-web`) aun
+  cuando `BRANCH_SCOPE_V2_ENABLED` esté deshabilitado para POS:
+  1. **Selección administrativa gobernada**: el perfil de sesión proyecta
+     `admin_capabilities["admin.branch.select"]` sin alterar `scope.can_select_branch` ni
+     `scope.branch_selection_block_reason="rollout_disabled"` para POS V2. La transición usa el
+     comando autenticado `POST /api/v1/auth/admin-branch-selection` con `Idempotency-Key`,
+     `expected_authorization_version`, bloqueo ante turno de caja `OPEN`/`CLOSING` en otra sucursal
+     (`409 branch_switch_open_shift`), persistencia en servidor (`branch_workspace_sessions`),
+     auditoría `auth.branch_selected` y recarga del contexto de `active_branch` en `/auth/session`.
+  2. **Botón Configuración en el panel administrativo**: la entrada inferior `Configuración` del
+     menú lateral de `admin-web` debe abrir el modal `Mi Cuenta` del usuario autenticado en lugar
+     de redirigir al catálogo de sucursales (`/branches`).

@@ -27,8 +27,13 @@ assert.doesNotMatch(adminSession, /localStorage\.getItem\('admin_branch_id'\)/);
 
 assert.match(adminSession, /selectActiveBranch/);
 assert.match(adminSession, /\/auth\/branch-selections/);
+assert.match(adminSession, /\/auth\/admin-branch-selection/);
+assert.match(adminSession, /admin\.branch\.select/);
 assert.match(adminLayout, /aria-label="Sucursal activa"/);
+assert.match(adminLayout, /admin\.branch\.select/);
 assert.match(adminLayout, /selectActiveBranch/);
+assert.match(adminLayout, /onClick=\{openProfileModal\}[\s\S]*aria-label="Configuración"/);
+assert.doesNotMatch(adminLayout, /onClick=\{\(\) => navigate\('\/branches'\)\}[\s\S]*aria-label="Configuración"/);
 
 assert.match(adminLayout, /'Sucursal del panel' : 'Alcance de configuración'/);
 assert.match(adminLayout, /VITE_BRANCH_SCOPE_V2_ENABLED/);

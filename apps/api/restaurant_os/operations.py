@@ -29557,9 +29557,30 @@ def build_session_profile(
             )
         active_branch = _branch_detail(session, canonical_branch) if canonical_branch else None
     else:
+        persisted_branch_id: str | None = None
+        if branch_id is None and sa.inspect(session.connection()).has_table(
+            "branch_workspace_sessions"
+        ):
+            ws_row = (
+                session.execute(
+                    sa.select(models.branch_workspace_sessions).where(
+                        models.branch_workspace_sessions.c.organization_id == ORGANIZATION_ID,
+                        models.branch_workspace_sessions.c.actor_user_id == actor,
+                        models.branch_workspace_sessions.c.state.in_(("active", "recovery_only")),
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            if (
+                ws_row
+                and int(ws_row["authorization_version"]) == authorization_version
+                and str(ws_row["branch_id"]) in allowed_branch_ids
+            ):
+                persisted_branch_id = str(ws_row["branch_id"])
         active_branch = _resolve_active_branch(
             session,
-            requested_branch_id=branch_id or home_branch_id,
+            requested_branch_id=branch_id or persisted_branch_id or home_branch_id,
             allowed_branch_ids=allowed_branch_ids,
         )
     active_branch_id = str(active_branch["id"]) if active_branch else None
@@ -29662,6 +29683,11 @@ def build_session_profile(
     admin_capabilities["invoicing.config.manage"] = _actor_has_organization_scope(
         session, actor, "invoicing.config.manage"
     ) and _actor_has_permission(session, actor, "invoicing.config.manage", None)
+    admin_capabilities["admin.branch.select"] = bool(
+        _actor_has_permission(session, actor, "pos.branch.select", active_branch_id)
+        and (actor_has_organization_authority(session, actor) or has_workspace_scope)
+        and len(allowed_branch_ids) > 1
+    )
 
     return {
         "user": {

@@ -208,4 +208,30 @@ Feature: La configuración parte de todas las sucursales y la operación cambia 
     And rechaza iniciar ventas pedidos pagos compras recepciones movimientos o turnos nuevos
     And el sistema no vuelve al contexto fijo hasta que contextos turnos comandos leases y reconciliaciones lleguen a cero
     And si el drenado no concluye se aplica corrección hacia adelante sin borrar historia
+
+  @PRD-FR-310
+  @BDD-SC-841
+  Scenario: Dueño o Administrador cambia su sucursal activa desde Administración con rollout POS V2 deshabilitado
+    Given BRANCH_SCOPE_V2_ENABLED está deshabilitado en el servidor
+    And un Dueño o Administrador corporativo tiene pos.branch.select y dos o más sucursales activas
+    When consulta GET /api/v1/auth/session
+    Then scope.can_select_branch es false con branch_selection_block_reason rollout_disabled
+    And admin_capabilities["admin.branch.select"] es true
+    And en el panel administrativo aparece el selector Sucursal activa
+    When selecciona la segunda sucursal mediante POST /api/v1/auth/admin-branch-selection con Idempotency-Key
+    Then el servidor confirma la nueva sucursal como active_branch y audita auth.branch_selected con mode admin
+    And al recargar GET /api/v1/auth/session la sucursal seleccionada se conserva como active_branch
+    And POST /api/v1/auth/branch-selections continúa respondiendo branch_scope_v2_disabled
+    When un actor sin pos.branch.select o limitado a una sucursal intenta invocar el comando
+    Then recibe 403 permission_denied
+    When el actor tiene un turno de caja OPEN en otra sucursal
+    Then recibe 409 branch_switch_open_shift y conserva su sucursal previa
+
+  @PRD-FR-310
+  @BDD-SC-842
+  Scenario: El botón Configuración del menú lateral abre el modal Mi Cuenta
+    Given un usuario autenticado navega en el panel administrativo
+    When hace clic en el botón Configuración del menú lateral izquierdo
+    Then se abre el modal Mi Cuenta con su perfil y cambio de contraseña
+    And no redirige a la vista de sucursales /branches
 ```

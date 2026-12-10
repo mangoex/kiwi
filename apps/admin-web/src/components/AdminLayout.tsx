@@ -421,8 +421,8 @@ const AdminLayout = () => {
         <div style={{ padding: '12px 12px', borderTop: '1px solid rgba(255,255,255,0.1)' }}>
            <button
              type="button"
-             className={`admin-nav-item ${location.pathname === '/branches' ? 'active' : ''}`}
-             onClick={() => navigate('/branches')}
+             className={`admin-nav-item ${isProfileModalOpen ? 'active' : ''}`}
+             onClick={openProfileModal}
              style={{ justifyContent: isCollapsed ? 'center' : 'flex-start', padding: isCollapsed ? '12px 0' : '10px 16px', borderRadius: '12px' }}
              aria-label="Configuración"
              title={isCollapsed ? 'Configuración' : undefined}
@@ -482,7 +482,7 @@ const AdminLayout = () => {
                 <span className="admin-corporate-context" title="El alcance de cada operación se indica dentro de su módulo">Administración corporativa</span>
               ) : <span className="admin-active-branch-label">{session.active_branch?.name || 'Sin sucursal'}</span>}
             </div>}
-            {session.scope.can_select_branch && branches.length > 1 && (!isDashboard || !branchId) && (
+            {(session.scope.can_select_branch || session.admin_capabilities?.['admin.branch.select'] === true) && branches.length > 1 && (!isDashboard || !branchId) && (
               <div className="admin-configuration-scope-control" title="Sucursal activa para módulos operativos (Gastos, Compras locales, Integraciones y POS)">
                 <Store size={17} />
                 <select

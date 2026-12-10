@@ -7017,6 +7017,56 @@ incluso bloqueado; se explica el rollout, conexión o gateway. No se habilitan f
 bloqueadores. El hub `/inventory` y el catálogo `/inventory/items` no presentan la sucursal POS como
 alcance corporativo; las pantallas operativas de stock conservan su contexto.
 
+### ADMIN-BRANCH-SELECT-001 — selección administrativa de sucursal y acceso a Mi Cuenta (`PRD-FR-310`)
+
+Riesgo `R3` (alcance de sucursal, concurrencia, idempotencia y auditoría) sin migración de esquema
+Alembic (reutiliza `branch_workspace_sessions` y `branch_selection_commands`).
+
+- **Proyección en `GET /api/v1/auth/session` (`operations.py`):**
+  - `admin_capabilities["admin.branch.select"]` se evalúa como verdadero cuando el actor tiene
+    `pos.branch.select`, autoridad corporativa (`organization`) o `organization_branch_workspaces`,
+    y más de una sucursal activa autorizada (`len(allowed_branch_ids) > 1`), independientemente de
+    `branch_scope_v2_enabled`. `scope.can_select_branch`, `scope.branch_selection_block_reason` y
+    `POST /api/v1/auth/branch-selections` conservan sin cambios su contrato bajo
+    `branch_scope_v2_enabled`.
+  - Cuando `branch_scope_v2_enabled=False` y `branch_id is None`, `build_session_profile` consulta
+    la fila vigente de `branch_workspace_sessions` (`state in ('active', 'recovery_only')`,
+    `authorization_version` coincidente y `branch_id in allowed_branch_ids`, verificando primero
+    existencia de tabla) para resolver `active_branch` antes de caer en `home_branch_id` o la
+    primera sucursal autorizada.
+- **Comando `POST /api/v1/auth/admin-branch-selection` (`branch_workspaces.py` / `api.py`):**
+  - Exige actor autenticado (`Cache-Control: no-store`), `Idempotency-Key` (12–180 caracteres),
+    `target_branch_id` UUID y `expected_authorization_version` entero `>= 1` (`current_branch_id`
+    opcional). Rechaza campos extra (`branch_selection_payload_invalid`).
+  - Adquiere `_authority_governance_lock` y `_lock_actor` (mismo orden de candados que
+    `validate_branch_context` y `_select_branch_workspace`), valida versión de autorización
+    (`409 authorization_version_conflict`), `admin_capabilities["admin.branch.select"]`, pertenencia
+    de `target_branch_id` en `allowed_branch_ids` y `require_permission(..., "pos.branch.select", target)`.
+  - Valida idempotencia en `branch_selection_commands` usando un hash con marcador de modo
+    `_mode="admin_branch_selection"` para aislar su espacio de claves frente a
+    `/auth/branch-selections`: un replay con payload distinto devuelve `409 idempotency_conflict`,
+    un replay sobre contexto ya supersedido devuelve `409 idempotent_result_superseded` y un replay
+    vigente devuelve el perfil actualizado sin exponer secretos en claro cuando `branch_scope_v2_enabled=False`.
+  - Bloquea cambios si el actor tiene turno `OPEN`/`CLOSING` en otra sucursal
+    (`409 branch_switch_open_shift`) y, cuando `branch_scope_v2_enabled=True`, aplica también las
+    guardas V2 (`operational_intents` y `offline_authorization`) y rotación de secreto.
+  - Supersedia el workspace previo, inserta el nuevo `active` en `branch_workspace_sessions`,
+    registra auditoría `auth.branch_selected` (`payload.mode="admin"`) y revierte atómicamente ante
+    cualquier error.
+- **Panel administrativo (`apps/admin-web`):**
+  - `AdminLayout.tsx`, `PurchasesList.tsx` y `ExpensesWorkspace.tsx` habilitan el selector de
+    **Sucursal activa** cuando `session.scope.can_select_branch || session.admin_capabilities?.['admin.branch.select'] === true`.
+  - `adminSession.tsx` (`selectActiveBranch`) enruta a `POST /auth/branch-selections` cuando
+    `session.scope.can_select_branch` es verdadero y a `POST /auth/admin-branch-selection` en modo
+    administrativo cuando sólo `admin.branch.select` está activo, limpiando cachés y consultas.
+  - El botón inferior `Configuración` de `AdminLayout.tsx` abre `openProfileModal()` (`Mi Cuenta`)
+    en lugar de navegar a `/branches`.
+
+Preguntas operativas (`ADMIN-BRANCH-SELECT-001`):
+1. ¿Qué actores corporativos o multisucursal cambian su sucursal activa desde Administración y qué origen/destino tuvieron? Señal: `audit_events.action == "auth.branch_selected"` con `payload.mode == "admin"`, `source_branch_id`, `target_branch_id`, `authorization_version` y `actor_user_id`.
+2. ¿Se están bloqueando intentos de cambio de sucursal por turno abierto, versión obsoleta o falta de permisos sin exponer secretos? Señal: respuestas `409 branch_switch_open_shift` / `409 authorization_version_conflict` / `403 permission_denied` más `audit_events.action == "authorization.denied"`.
+3. ¿Los reintentos concurrentes o repetidos preservan un único contexto activo por actor? Señal: fila única activa en `branch_workspace_sessions` por `(organization_id, actor_user_id)` y códigos `409 idempotency_conflict` / `409 idempotent_result_superseded`.
+
 ## 66. DRIVER-CASH-001 — liquidación exacta de efectivo por repartidor
 
 Este diseño implementa `PRD-FR-059` y la primera versión exacta de `PRD-FR-129`.
