@@ -133,6 +133,11 @@ class OrderDetailV2(FinancialRecord):
     delivery_address: str | None = None
     delivery_notes: str | None = None
     payment_method_intent: str | None = None
+    delivery_cash_tender_cents: int | None = None
+    delivery_change_cents: int | None = None
+    estimated_pickup_time: str | None = None
+    birthday_courtesy_applied: bool = False
+    birthday_discount_cents: int = 0
     payment_status: str
     editable: bool
     edit_block_reason: str | None

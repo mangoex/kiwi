@@ -25,6 +25,11 @@ export interface OrderLike {
   service_type?: string | null;
   order_type?: string | null;
   driver_name?: string | null;
+  estimated_pickup_time?: string | null;
+  delivery_cash_tender_cents?: number | null;
+  delivery_change_cents?: number | null;
+  birthday_courtesy_applied?: boolean;
+  birthday_discount_cents?: number | null;
   payments?: Array<{
     method: string;
     amount_cents: number;
@@ -159,6 +164,17 @@ export function buildTicketPrintData(
       method: payment.method,
       amountCents: payment.amount_cents,
     }));
+  const derivedCashTender =
+    options?.cashTender ??
+    (typeof order.delivery_cash_tender_cents === 'number' && order.delivery_cash_tender_cents > 0
+      ? {
+          receivedCents: order.delivery_cash_tender_cents,
+          changeCents:
+            typeof order.delivery_change_cents === 'number'
+              ? order.delivery_change_cents
+              : Math.max(0, order.delivery_cash_tender_cents - order.total_cents),
+        }
+      : null);
 
   return {
     folio: order.folio,
@@ -167,15 +183,20 @@ export function buildTicketPrintData(
     customerName: order.customer_label || order.customer_name || order.owner_name || 'PUBLICO GENERAL',
     customerPhone: order.customer_phone,
     driverName: order.driver_name,
+    estimatedPickupTime: order.estimated_pickup_time || null,
     colonia: order.colonia || (order.delivery_address ? order.delivery_address.substring(0, 20) : null),
     zone: serviceLabel,
     serviceTypeLabel: serviceLabel,
     lines,
     subtotalCents: order.subtotal_cents,
     taxCents: order.tax_cents,
+    birthdayDiscountCents:
+      typeof order.birthday_discount_cents === 'number' && order.birthday_discount_cents > 0
+        ? order.birthday_discount_cents
+        : undefined,
     totalCents: order.total_cents,
     payments: confirmedPayments.length > 0 ? confirmedPayments : undefined,
-    cashTender: options?.cashTender,
+    cashTender: derivedCashTender,
     footerNotes: options?.footerNotes,
   };
 }
@@ -196,6 +217,7 @@ export function buildKitchenPrintData(
     customerName: ticket.customerName,
     customerPhone: ticket.customerPhone,
     driverName: ticket.driverName,
+    estimatedPickupTime: ticket.estimatedPickupTime || null,
     orderNotes: order.delivery_notes,
     station: options?.station,
     lines: ticket.lines,

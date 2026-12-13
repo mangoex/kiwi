@@ -219,8 +219,10 @@ from restaurant_os.operations import (
     delete_category_option_value,
     delete_product,
     delete_user,
+    _actor_has_permission,
     get_branch_context,
     get_cash_shift_summary,
+    get_customer_recent_orders,
     get_ingredient_variation,
     get_open_cash_shift,
     get_order_detail,
@@ -243,6 +245,8 @@ from restaurant_os.operations import (
     list_cash_movements,
     list_customers,
     list_customers_page,
+    lookup_pos_customers,
+    update_customer_pos_profile,
     list_driver_deliveries,
     list_driver_cash_settlement_candidates,
     list_drivers,
@@ -3176,6 +3180,8 @@ def quote_order(
             order_type=str(payload.get("order_type", "dine-in")),
             delivery_selection=payload.get("delivery_selection"),
             order_id=payload.get("order_id"),
+            customer_id=str(payload.get("customer_id") or "").strip() or None,
+            apply_birthday_courtesy=bool(payload.get("apply_birthday_courtesy", False)),
             **({"received_cash": payload["received_cash"]} if "received_cash" in payload else {}),
             **({"payments": payload["payments"]} if "payments" in payload else {}),
         )
@@ -3380,6 +3386,11 @@ def create_order(
                 delivery_quote_reference=payload.get("delivery_quote_reference"),
                 scheduled_for=payload.get("scheduled_for"),
                 customer_phone=payload.get("customer_phone"),
+                delivery_address_override=payload.get("delivery_address_override"),
+                delivery_cash_tender=payload.get("delivery_cash_tender"),
+                delivery_cash_tender_cents=payload.get("delivery_cash_tender_cents"),
+                estimated_pickup_time=payload.get("estimated_pickup_time"),
+                apply_birthday_courtesy=bool(payload.get("apply_birthday_courtesy", False)),
             )
 
         if settings.branch_scope_v2_enabled:
@@ -4958,6 +4969,19 @@ def _business_response(operation: Callable[[], ResponseT]) -> ResponseT:
             "purchase_extract_size_exceeded": 413,
             "purchase_ai_provider_unavailable": 503,
             "purchase_ai_upstream_error": 502,
+            "customer_phone_already_exists": 409,
+            "birthday_courtesy_already_redeemed": 409,
+            "birthday_courtesy_adjustment_conflict": 409,
+            "birthday_courtesy_requires_online": 409,
+            "customer_birthday_requires_phone": 422,
+            "invalid_customer_address": 422,
+            "delivery_address_conflict": 422,
+            "delivery_cash_tender_invalid": 422,
+            "invalid_estimated_pickup_time": 422,
+            "birthday_product_not_in_cart": 422,
+            "birthday_policy_invalid": 422,
+            "birthday_courtesy_not_eligible": 422,
+            "birthday_courtesy_requires_supervisor": 403,
         }.get(exc.code, 409)
         raise HTTPException(
             status_code=status_code,
@@ -6710,6 +6734,117 @@ def post_confirm_production_batch(
     )
 
 
+@router.get("/pos/customers/lookup")
+def lookup_pos_customers_route(
+    session: SessionDep,
+    response: Response,
+    branch_id: str | None = None,
+    phone: str | None = None,
+    q: str | None = None,
+    actor_user_id: ActorUserDep = None,
+    authorization: AuthorizationDep = None,
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+
+    def operation() -> dict[str, Any]:
+        actor_id = _required_actor_from_request(actor_user_id, authorization)
+        return lookup_pos_customers(session, branch_id, phone if phone is not None else q, actor_id)
+
+    return _business_response(operation)
+
+
+@router.get("/customers/birthday-policy")
+def get_birthday_policy_route(
+    session: SessionDep,
+    response: Response,
+    branch_id: str | None = None,
+    actor_user_id: ActorUserDep = None,
+    authorization: AuthorizationDep = None,
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+
+    def operation() -> dict[str, Any]:
+        from restaurant_os.birthday_courtesy import get_birthday_policy
+
+        actor_id = _required_actor_from_request(actor_user_id, authorization)
+        cleaned_branch = str(branch_id or "").strip() or None
+        if not any(
+            _actor_has_permission(session, actor_id, code, cleaned_branch)
+            for code in ("orders.create", "customers.read", "customers.manage", "customers.edit", "admin.manage")
+        ):
+            raise AuthorizationError(
+                "authorization_denied",
+                "No tienes permiso para consultar la política de cumpleaños.",
+            )
+        return get_birthday_policy(session)
+
+    return _business_response(operation)
+
+
+@router.put("/customers/birthday-policy")
+def put_birthday_policy_route(
+    payload: dict[str, Any],
+    session: SessionDep,
+    response: Response,
+    actor_user_id: ActorUserDep = None,
+    authorization: AuthorizationDep = None,
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+
+    def operation() -> dict[str, Any]:
+        from restaurant_os.birthday_courtesy import upsert_birthday_policy
+
+        actor_id = _required_actor_from_request(actor_user_id, authorization)
+        return upsert_birthday_policy(
+            session,
+            payload,
+            actor_id,
+            branch_id=str(payload.get("branch_id") or "") or None,
+        )
+
+    return _business_response(operation)
+
+
+@router.get("/customers/birthdays")
+def get_birthdays_report_route(
+    month: int,
+    session: SessionDep,
+    response: Response,
+    marketing_opt_in: bool | None = None,
+    branch_id: str | None = None,
+    year: int | None = None,
+    format: str = "json",
+    actor_user_id: ActorUserDep = None,
+    authorization: AuthorizationDep = None,
+) -> Any:
+    response.headers["Cache-Control"] = "no-store"
+
+    def operation() -> Any:
+        from restaurant_os.birthday_courtesy import format_birthdays_csv, list_birthday_customers
+
+        actor_id = _required_actor_from_request(actor_user_id, authorization)
+        report = list_birthday_customers(
+            session,
+            month=month,
+            actor_user_id=actor_id,
+            marketing_opt_in=marketing_opt_in,
+            branch_id=branch_id,
+            year=year,
+        )
+        if str(format or "json").strip().lower() == "csv":
+            return Response(
+                content=format_birthdays_csv(report),
+                media_type="text/csv; charset=utf-8",
+                headers={
+                    "Content-Disposition": f'attachment; filename="cumpleaneros-mes-{month}.csv"',
+                    "Cache-Control": "no-store",
+                },
+            )
+        return report
+
+    return _business_response(operation)
+
+
 @router.get("/customers", dependencies=[Depends(financial_read_guard("sales", organization_scope=True))])
 def get_customers(
     session: SessionDep,
@@ -6718,6 +6853,7 @@ def get_customers(
     q: str | None = None,
     limit: int | None = None,
     offset: int = 0,
+    shared: bool = False,
     actor_user_id: ActorUserDep = None,
     authorization: AuthorizationDep = None,
 ) -> Any:
@@ -6726,9 +6862,16 @@ def get_customers(
         authorized_branch = authorize_branch_scope(session, actor_id, "orders.read", branch_id)
         if limit is not None or q is not None:
             return list_customers_page(
-                session, authorized_branch, q, phone, limit or 50, offset, actor_id=actor_id
+                session,
+                authorized_branch,
+                q,
+                phone,
+                limit or 50,
+                offset,
+                actor_id=actor_id,
+                shared=shared,
             )
-        return list_customers(session, phone, authorized_branch, actor_id=actor_id)
+        return list_customers(session, phone, authorized_branch, actor_id=actor_id, shared=shared)
 
     return _business_response(operation)
 
@@ -6753,7 +6896,68 @@ def post_customer(
             authorized_branch,
             actor_id,
             birthday=payload,
+            marketing_opt_in=payload.get("marketing_opt_in"),
+            privacy_notice_accepted=payload.get("privacy_notice_accepted"),
         )
+
+    return _business_response(operation)
+
+
+@router.get("/customers/{customer_id}/birthday-status")
+def get_customer_birthday_status_route(
+    customer_id: str,
+    session: SessionDep,
+    response: Response,
+    branch_id: str | None = None,
+    actor_user_id: ActorUserDep = None,
+    authorization: AuthorizationDep = None,
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+
+    def operation() -> dict[str, Any]:
+        from restaurant_os.birthday_courtesy import evaluate_customer_birthday_status
+
+        actor_id = _required_actor_from_request(actor_user_id, authorization)
+        authorized_branch = authorize_branch_scope(session, actor_id, "orders.create", branch_id)
+        return evaluate_customer_birthday_status(session, customer_id, authorized_branch)
+
+    return _business_response(operation)
+
+
+@router.put("/customers/{customer_id}/pos-profile")
+def put_customer_pos_profile_route(
+    customer_id: str,
+    payload: dict[str, Any],
+    session: SessionDep,
+    response: Response,
+    actor_user_id: ActorUserDep = None,
+    authorization: AuthorizationDep = None,
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    branch_id = payload.get("branch_id")
+
+    def operation() -> dict[str, Any]:
+        actor_id = _required_actor_from_request(actor_user_id, authorization)
+        return update_customer_pos_profile(session, customer_id, payload, branch_id, actor_id)
+
+    return _business_response(operation)
+
+
+@router.get("/customers/{customer_id}/recent-orders")
+def get_customer_recent_orders_route(
+    customer_id: str,
+    session: SessionDep,
+    response: Response,
+    branch_id: str | None = None,
+    limit: int = 5,
+    actor_user_id: ActorUserDep = None,
+    authorization: AuthorizationDep = None,
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+
+    def operation() -> dict[str, Any]:
+        actor_id = _required_actor_from_request(actor_user_id, authorization)
+        return get_customer_recent_orders(session, customer_id, branch_id, actor_id, limit=limit)
 
     return _business_response(operation)
 

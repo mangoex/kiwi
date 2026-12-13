@@ -88,6 +88,9 @@ CUSTOMER_COLUMNS = (
     "birthday_day",
     "birthday_month",
     "birthday_year",
+    "marketing_opt_in",
+    "marketing_opt_in_at",
+    "privacy_notice_accepted_at",
     "customer_type",
     "notes",
     "status",
@@ -105,6 +108,9 @@ class CustomerOperationalV2(Projection):
     birthday_day: int | None
     birthday_month: int | None
     birthday_year: int | None
+    marketing_opt_in: bool = False
+    marketing_opt_in_at: datetime | None = None
+    privacy_notice_accepted_at: datetime | None = None
     customer_type: str
     notes: str | None
     status: str

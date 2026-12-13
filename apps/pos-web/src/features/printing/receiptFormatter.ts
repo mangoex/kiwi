@@ -100,12 +100,14 @@ export interface TicketPrintData {
   customerName?: string | null;
   customerPhone?: string | null;
   driverName?: string | null;
+  estimatedPickupTime?: string | null;
   colonia?: string | null;
   zone?: string | null;
   serviceTypeLabel?: string | null;
   lines: ReceiptLine[];
   subtotalCents?: number;
   taxCents?: number;
+  birthdayDiscountCents?: number;
   totalCents: number;
   payments?: Array<{
     method: string;
@@ -126,6 +128,7 @@ export interface KitchenPrintData {
   customerName?: string | null;
   customerPhone?: string | null;
   driverName?: string | null;
+  estimatedPickupTime?: string | null;
   orderNotes?: string | null;
   station?: string | null;
   areaCode?: string | null;
@@ -459,6 +462,9 @@ export function formatTicketText(data: TicketPrintData, width: number = 42): str
   if (data.customerPhone) {
     out.push(`TEL.:${data.customerPhone}`);
   }
+  if (data.estimatedPickupTime) {
+    out.push(`PASA APROX.: ${data.estimatedPickupTime}`);
+  }
 
   // Zona / Servicio (ej. "J COL. KIWI PASAN POR EL  ZONA:PASA POR EL")
   const colPart = data.colonia ? `COL. ${data.colonia.toUpperCase()} ` : '';
@@ -520,6 +526,9 @@ export function formatTicketText(data: TicketPrintData, width: number = 42): str
   const taxCents = data.taxCents ?? (totalCents - subtotalCents);
 
   out.push(twoColumns('SUBTOTAL:', formatReceiptMoney(subtotalCents), width));
+  if (data.birthdayDiscountCents && data.birthdayDiscountCents > 0) {
+    out.push(twoColumns('CORTESIA CUMPLEANOS:', `-${formatReceiptMoney(data.birthdayDiscountCents)}`, width));
+  }
   out.push(twoColumns('IVA:', formatReceiptMoney(taxCents), width));
   out.push(twoColumns('TOTAL:', formatReceiptMoney(totalCents), width));
 
@@ -610,6 +619,9 @@ export function formatKitchenText(data: KitchenPrintData, width: number = 42): s
   }
   if (data.driverName) {
     out.push(`REPARTIDOR: ${data.driverName.toUpperCase()}`);
+  }
+  if (data.estimatedPickupTime) {
+    out.push(`PASA APROX.: ${data.estimatedPickupTime}`);
   }
 
   out.push(divider);

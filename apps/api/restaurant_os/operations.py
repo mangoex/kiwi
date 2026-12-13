@@ -3299,6 +3299,7 @@ def _order_create_command_snapshot(response: dict[str, Any]) -> dict[str, Any]:
     snapshot = cast(dict[str, Any], _sanitize_for_json(response))
     for field in (
         "customer_id",
+        "customer_phone",
         "customer_snapshot",
         "delivery_address_snapshot",
         "owner_name",
@@ -3374,6 +3375,12 @@ def _order_create_replay_response(
         "owner_name",
     ):
         response[field] = _sanitize_for_json(order[field])
+    response["customer_phone"] = (
+        project_cashier_contact(
+            order.get("customer_snapshot"), order.get("delivery_address_snapshot")
+        )["customer_phone"]
+        or None
+    )
 
     response_lines = response.get("lines")
     if (
@@ -3637,6 +3644,11 @@ def create_local_order(
     delivery_quote_reference: Any = None,
     scheduled_for: str | datetime | None = None,
     customer_phone: str | None = None,
+    delivery_address_override: dict[str, Any] | None = None,
+    delivery_cash_tender: Any = None,
+    delivery_cash_tender_cents: int | None = None,
+    estimated_pickup_time: str | None = None,
+    apply_birthday_courtesy: bool = False,
 ) -> dict[str, Any]:
     from restaurant_os.order_command_receipts import command_metadata, require_receipt_access
 
@@ -3664,6 +3676,42 @@ def create_local_order(
             )
         normalized_scheduled_for = parsed_sched.astimezone(UTC)
     normalized_customer_phone = str(customer_phone or "").strip() or None
+    if normalized_scheduled_for and not normalized_customer_phone and customer_id:
+        resolved_phone = session.scalar(
+            sa.select(models.customer_phones.c.normalized_number)
+            .where(
+                models.customer_phones.c.customer_id == customer_id,
+                models.customer_phones.c.status == "active",
+            )
+            .order_by(models.customer_phones.c.is_primary.desc())
+            .limit(1)
+        )
+        if resolved_phone:
+            normalized_customer_phone = str(resolved_phone)
+    is_scheduled = normalized_scheduled_for is not None
+    normalized_pickup_time = _parse_estimated_pickup_time(
+        estimated_pickup_time,
+        order_type=order_type,
+        is_scheduled=is_scheduled,
+    )
+    if apply_birthday_courtesy and adjustment_authorization_id:
+        raise BusinessError(
+            "birthday_courtesy_adjustment_conflict",
+            "La cortesía de cumpleaños no se puede combinar con otro ajuste manual.",
+        )
+    if delivery_address_override is not None and order_type != "delivery":
+        raise BusinessError(
+            "delivery_address_conflict",
+            "La dirección temporal sólo aplica para pedidos A domicilio.",
+        )
+    precheck_tender_cents = _parse_delivery_cash_tender_cents(
+        delivery_cash_tender,
+        delivery_cash_tender_cents,
+        order_type=order_type,
+        payment_method_intent=normalized_payment_intent,
+        is_scheduled=is_scheduled,
+        total_cents=None,
+    )
     key = str(idempotency_key or "").strip()
     if key and (len(key) < 12 or len(key) > 160):
         raise BusinessError("idempotency_key_invalid", "Idempotency-Key is invalid")
@@ -3671,29 +3719,36 @@ def create_local_order(
         raise BusinessError("idempotency_key_required", "Idempotency-Key is required")
     if key:
         _acquire_idempotency_lock(session, "order-create", key)
+    request_hash_payload: dict[str, Any] = {
+        "actor_user_id": actor_id,
+        "branch_id": actual_branch_id,
+        "register_id": register_code,
+        "owner_name": owner_name,
+        "order_type": order_type,
+        "customer_id": customer_id,
+        "customer_phone": normalized_customer_phone,
+        "delivery_address_id": delivery_address_id,
+        "payment_method_intent": normalized_payment_intent,
+        "driver_id": str(driver_id or "").strip() or None,
+        "adjustment_authorization_id": adjustment_authorization_id,
+        "lines": lines,
+        "delivery_selection": delivery_selection,
+        "delivery_quote_reference": delivery_quote_reference,
+        "scheduled_for": normalized_scheduled_for.isoformat()
+        if normalized_scheduled_for
+        else None,
+    }
+    if delivery_address_override is not None:
+        request_hash_payload["delivery_address_override"] = delivery_address_override
+    if precheck_tender_cents is not None:
+        request_hash_payload["delivery_cash_tender_cents"] = precheck_tender_cents
+    if normalized_pickup_time is not None:
+        request_hash_payload["estimated_pickup_time"] = normalized_pickup_time
+    if apply_birthday_courtesy:
+        request_hash_payload["apply_birthday_courtesy"] = True
     request_hash = hashlib.sha256(
         json.dumps(
-            _sanitize_for_json(
-                {
-                    "actor_user_id": actor_id,
-                    "branch_id": actual_branch_id,
-                    "register_id": register_code,
-                    "owner_name": owner_name,
-                    "order_type": order_type,
-                    "customer_id": customer_id,
-                    "customer_phone": normalized_customer_phone,
-                    "delivery_address_id": delivery_address_id,
-                    "payment_method_intent": normalized_payment_intent,
-                    "driver_id": str(driver_id or "").strip() or None,
-                    "adjustment_authorization_id": adjustment_authorization_id,
-                    "lines": lines,
-                    "delivery_selection": delivery_selection,
-                    "delivery_quote_reference": delivery_quote_reference,
-                    "scheduled_for": normalized_scheduled_for.isoformat()
-                    if normalized_scheduled_for
-                    else None,
-                }
-            ),
+            _sanitize_for_json(request_hash_payload),
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")
@@ -3770,6 +3825,8 @@ def create_local_order(
         customer_id=customer_id,
         delivery_address_id=delivery_address_id,
         order_type=order_type,
+        delivery_address_override=delivery_address_override,
+        branch_id=actual_branch_id,
     )
     if customer_snapshot:
         owner_name = str(customer_snapshot["name"])
@@ -3858,9 +3915,50 @@ def create_local_order(
             consumption_snapshot.pop("modifier_total_cents")
             consumption_snapshots_data.append(consumption_snapshot)
 
+    subtotal_cents = total_cents
     adjustment_authorization = None
     adjustment_cents = 0
-    if adjustment_authorization_id:
+    birthday_discount_cents = 0
+    birthday_status: dict[str, Any] | None = None
+    if apply_birthday_courtesy:
+        from restaurant_os.birthday_courtesy import (
+            calculate_birthday_discount_cents,
+            evaluate_customer_birthday_status,
+            redeem_birthday_courtesy_for_order,
+        )
+
+        if not customer_id:
+            raise BusinessError(
+                "customer_required",
+                "Selecciona un cliente para aplicar la cortesía de cumpleaños.",
+            )
+        birthday_status = evaluate_customer_birthday_status(
+            session, customer_id, actual_branch_id, now=now
+        )
+        if not birthday_status["eligible"]:
+            if birthday_status["reason"] == "already_redeemed":
+                raise BusinessError(
+                    "birthday_courtesy_already_redeemed",
+                    "Este cliente ya usó su cortesía de cumpleaños este año.",
+                )
+            raise BusinessError(
+                "birthday_courtesy_not_eligible",
+                "El cliente no es elegible para la cortesía de cumpleaños en este momento.",
+            )
+        policy = birthday_status["policy"]
+        if policy.get("requires_supervisor") and not _actor_has_permission(
+            session, actor_id, "orders.discount", actual_branch_id
+        ):
+            raise BusinessError(
+                "birthday_courtesy_requires_supervisor",
+                "La política requiere autorización de supervisor para aplicar cortesía de cumpleaños.",
+            )
+        birthday_discount_cents = calculate_birthday_discount_cents(
+            policy, order_lines_data, subtotal_cents
+        )
+        adjustment_cents = birthday_discount_cents
+        total_cents = max(0, total_cents - birthday_discount_cents)
+    elif adjustment_authorization_id:
         adjustment_authorization = _load_order_adjustment_authorization(
             session,
             adjustment_authorization_id,
@@ -3874,7 +3972,7 @@ def create_local_order(
                 "order_adjustment_total_mismatch",
                 "Order subtotal changed after supervisor authorization",
             )
-        total_cents -= adjustment_cents
+        total_cents = max(0, total_cents - adjustment_cents)
 
     from restaurant_os import delivery_fee
 
@@ -3896,11 +3994,24 @@ def create_local_order(
         )
 
     is_scheduled = normalized_scheduled_for is not None
+    final_tender_cents = _parse_delivery_cash_tender_cents(
+        delivery_cash_tender,
+        delivery_cash_tender_cents,
+        order_type=order_type,
+        payment_method_intent=normalized_payment_intent,
+        is_scheduled=is_scheduled,
+        total_cents=total_cents,
+    )
+    delivery_change_cents = (
+        (final_tender_cents - total_cents) if final_tender_cents is not None else None
+    )
     order = {
         "id": order_id,
         "organization_id": ORGANIZATION_ID,
         "branch_id": actual_branch_id,
-        "cash_shift_id": None if is_scheduled else shift["id"],
+        "cash_shift_id": (
+            shift["id"] if normalized_scheduled_for is None and shift is not None else None
+        ),
         "customer_id": customer_id,
         "customer_snapshot": customer_snapshot,
         "delivery_address_snapshot": address_snapshot,
@@ -3912,6 +4023,8 @@ def create_local_order(
         "owner_name": owner_name,
         "order_type": order_type,
         "payment_method_intent": normalized_payment_intent,
+        "delivery_cash_tender_cents": final_tender_cents,
+        "estimated_pickup_time": normalized_pickup_time,
         "version": 1,
         "created_at": now,
         "accepted_at": None if is_scheduled else now,
@@ -3919,6 +4032,19 @@ def create_local_order(
     }
 
     session.execute(models.orders.insert().values(**order))
+    if apply_birthday_courtesy and birthday_status is not None and customer_id is not None:
+        redeem_birthday_courtesy_for_order(
+            session,
+            organization_id=ORGANIZATION_ID,
+            branch_id=actual_branch_id,
+            customer_id=customer_id,
+            order_id=order_id,
+            redemption_year=int(birthday_status["redemption_year"]),
+            discount_cents=birthday_discount_cents,
+            policy_snapshot=birthday_status["policy"],
+            actor_user_id=actor_id,
+            now=now,
+        )
     delivery_fee.capture_charge(session, order, actor_id, charge)
     if adjustment_authorization:
         consumed = session.execute(
@@ -3987,7 +4113,11 @@ def create_local_order(
                 "folio": folio,
                 "total_cents": total_cents,
                 "lines_count": len(order_lines_data),
-                **({"scheduled_for": normalized_scheduled_for.isoformat()} if is_scheduled else {}),
+                **(
+                    {"scheduled_for": normalized_scheduled_for.isoformat()}
+                    if normalized_scheduled_for is not None
+                    else {}
+                ),
             },
             created_at=now,
         )
@@ -4006,13 +4136,24 @@ def create_local_order(
             "adjustment_cents": adjustment_cents,
             "customer_id": customer_id,
             "delivery_address_id": delivery_address_id,
-            **({"scheduled_for": normalized_scheduled_for.isoformat()} if is_scheduled else {}),
+            "birthday_courtesy_applied": bool(apply_birthday_courtesy),
+            "birthday_discount_cents": birthday_discount_cents,
+            **(
+                {"scheduled_for": normalized_scheduled_for.isoformat()}
+                if normalized_scheduled_for is not None
+                else {}
+            ),
         },
         branch_id=actual_branch_id,
         actor_user_id=actor_id,
     )
+    resolved_contact = project_cashier_contact(customer_snapshot, address_snapshot)
     response = {
         **order,
+        "customer_phone": resolved_contact["customer_phone"] or normalized_customer_phone or None,
+        "delivery_change_cents": delivery_change_cents,
+        "birthday_courtesy_applied": bool(apply_birthday_courtesy),
+        "birthday_discount_cents": birthday_discount_cents,
         "delivery_charge": charge,
         "lines": order_lines_data,
         "production_tasks": tasks_data,
@@ -4182,11 +4323,18 @@ def quote_local_order(
     delivery_selection: Any = None,
     order_id: str | None = None,
     payments: Sequence[Mapping[str, Any]] | None = None,
+    customer_id: str | None = None,
+    apply_birthday_courtesy: bool = False,
 ) -> dict[str, Any]:
     """Return a non-persistent quote from the same Python pricer as creation."""
     require_permission(session, actor_user_id, "orders.create", branch_id)
     if not lines:
         raise BusinessError("invalid_quantity", "Order must have at least one line")
+    if apply_birthday_courtesy and adjustment_authorization_id:
+        raise BusinessError(
+            "birthday_courtesy_adjustment_conflict",
+            "La cortesía de cumpleaños no se puede combinar con otro ajuste manual.",
+        )
     from restaurant_os import delivery_fee
 
     historical = get_order_detail(session, order_id, actor_user_id) if order_id else None
@@ -4228,7 +4376,44 @@ def quote_local_order(
         )
     adjustment_authorization = None
     adjustment_cents = 0
-    if adjustment_authorization_id:
+    birthday_discount_cents = 0
+    birthday_reason: str | None = None
+    if apply_birthday_courtesy:
+        from restaurant_os.birthday_courtesy import (
+            calculate_birthday_discount_cents,
+            evaluate_customer_birthday_status,
+        )
+
+        if not customer_id:
+            raise BusinessError(
+                "customer_required",
+                "Selecciona un cliente para aplicar la cortesía de cumpleaños.",
+            )
+        bstatus = evaluate_customer_birthday_status(session, customer_id, branch_id)
+        if not bstatus["eligible"]:
+            if bstatus["reason"] == "already_redeemed":
+                raise BusinessError(
+                    "birthday_courtesy_already_redeemed",
+                    "Este cliente ya usó su cortesía de cumpleaños este año.",
+                )
+            raise BusinessError(
+                "birthday_courtesy_not_eligible",
+                "El cliente no es elegible para la cortesía de cumpleaños en este momento.",
+            )
+        policy = bstatus["policy"]
+        if policy.get("requires_supervisor") and not _actor_has_permission(
+            session, actor_user_id, "orders.discount", branch_id
+        ):
+            raise BusinessError(
+                "birthday_courtesy_requires_supervisor",
+                "La política requiere autorización de supervisor para aplicar cortesía de cumpleaños.",
+            )
+        birthday_discount_cents = calculate_birthday_discount_cents(
+            policy, quote_lines, subtotal_cents
+        )
+        adjustment_cents = birthday_discount_cents
+        birthday_reason = str(policy.get("benefit_description") or "Cortesía de cumpleaños")
+    elif adjustment_authorization_id:
         adjustment_authorization = _load_order_adjustment_authorization(
             session,
             adjustment_authorization_id,
@@ -4256,7 +4441,7 @@ def quote_local_order(
             previous_charge = delivery_fee.order_charge(session, str(historical["id"]))
             previous_fee = int(previous_charge["charged_cents"]) if previous_charge else 0
             adjustment_cents = subtotal_cents - (int(historical["total_cents"]) - previous_fee)
-    eligible = subtotal_cents - adjustment_cents
+    eligible = max(0, subtotal_cents - adjustment_cents)
     charge = delivery_fee.resolve_charge(
         session, branch_id, order_type, delivery_selection, eligible, order_id=order_id
     )
@@ -4294,8 +4479,12 @@ def quote_local_order(
         "subtotal_cents": subtotal_cents,
         "adjustment_cents": adjustment_cents,
         "adjustment_reason": (
-            str(adjustment_authorization["reason"]) if adjustment_authorization else None
+            birthday_reason
+            if apply_birthday_courtesy
+            else (str(adjustment_authorization["reason"]) if adjustment_authorization else None)
         ),
+        "birthday_courtesy_applied": bool(apply_birthday_courtesy),
+        "birthday_discount_cents": birthday_discount_cents,
         "tax_cents": None,
         "total_cents": total_cents,
         **({"payment_split": split_projection} if split_projection is not None else {}),
@@ -4989,9 +5178,31 @@ def _load_order_detail(
     projection = _order_payment_projection(session, dict(order))
     from restaurant_os.delivery_fee import order_charge
 
+    tender_cents = order.get("delivery_cash_tender_cents")
+    change_cents = (
+        int(tender_cents) - int(order["total_cents"])
+        if tender_cents is not None
+        else None
+    )
+    active_bday = (
+        session.execute(
+            sa.select(models.customer_birthday_redemptions.c.discount_cents).where(
+                models.customer_birthday_redemptions.c.order_id == order_id,
+                models.customer_birthday_redemptions.c.status == "REDEEMED",
+            )
+        )
+        .mappings()
+        .first()
+    )
+
     return {
         **projection,
         "delivery_charge": order_charge(session, order_id),
+        "delivery_cash_tender_cents": tender_cents,
+        "delivery_change_cents": change_cents,
+        "estimated_pickup_time": order.get("estimated_pickup_time"),
+        "birthday_courtesy_applied": active_bday is not None,
+        "birthday_discount_cents": int(active_bday["discount_cents"]) if active_bday else 0,
         # Canonical aliases used by the account/history projection.  Legacy fields
         # remain in the detail payload for existing POS consumers.
         "customer_label": (order.get("customer_snapshot") or {}).get("name")
@@ -7758,6 +7969,16 @@ def _cancel_order(
     session.execute(
         models.orders.update().where(models.orders.c.id == order_id).values(status="CANCELLED")
     )
+    from restaurant_os.birthday_courtesy import reverse_birthday_redemption_for_order
+
+    birthday_courtesy_reversed = reverse_birthday_redemption_for_order(
+        session,
+        order_id=order_id,
+        actor_user_id=actor_id,
+        reason=normalized_reason,
+        branch_id=str(order["branch_id"]),
+        now=now,
+    )
     if pending_tasks:
         session.execute(
             models.production_tasks.update()
@@ -7775,6 +7996,7 @@ def _cancel_order(
                 "classification": normalized_classification or None,
                 "inventory_releases": len(release_movements),
                 "inventory_compensations": len(compensation_movements),
+                "birthday_courtesy_reversed": birthday_courtesy_reversed,
             },
             created_at=now,
         )
@@ -22407,6 +22629,309 @@ def ten_digit_phone(value: str) -> str:
     return normalize_mexican_phone(value)[-10:]
 
 
+_PICKUP_TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+def _normalize_optional_birthday(
+    payload: Mapping[str, Any] | None,
+) -> tuple[int | None, int | None, int | None]:
+    if not payload:
+        return None, None, None
+    from restaurant_os.customer_profile import birthday_values
+
+    source: Mapping[str, Any] = payload
+    if isinstance(payload.get("birthday"), Mapping):
+        source = payload["birthday"]
+    elif "birthday" in payload and payload.get("birthday") is None:
+        return None, None, None
+
+    normalized_input: dict[str, Any] = {}
+    if "day" in source and "birthday_day" not in source:
+        normalized_input["birthday_day"] = source.get("day")
+    else:
+        normalized_input["birthday_day"] = source.get("birthday_day")
+    if "month" in source and "birthday_month" not in source:
+        normalized_input["birthday_month"] = source.get("month")
+    else:
+        normalized_input["birthday_month"] = source.get("birthday_month")
+    if "year" in source and "birthday_year" not in source:
+        normalized_input["birthday_year"] = source.get("year")
+    elif "birthday_year" in source:
+        normalized_input["birthday_year"] = source.get("birthday_year")
+
+    try:
+        parsed = birthday_values(normalized_input)
+    except ValueError as exc:
+        raise BusinessError("invalid_birthday", str(exc)) from exc
+    day_raw = parsed.get("birthday_day")
+    month_raw = parsed.get("birthday_month")
+    year_raw = parsed.get("birthday_year")
+    return (
+        int(day_raw) if day_raw is not None else None,
+        int(month_raw) if month_raw is not None else None,
+        int(year_raw) if year_raw is not None else None,
+    )
+
+
+def _assert_birthday_requires_phone(
+    has_active_phone: bool,
+    birthday_day: int | None,
+    birthday_month: int | None,
+) -> None:
+    if (birthday_day is not None or birthday_month is not None) and not has_active_phone:
+        raise BusinessError(
+            "customer_birthday_requires_phone",
+            "Para guardar fecha de nacimiento el cliente debe tener un teléfono celular válido.",
+        )
+
+
+def _assert_unique_active_customer_phones(
+    session: Session,
+    normalized_numbers: Sequence[str],
+    *,
+    exclude_customer_id: str | None = None,
+    branch_id: str | None = None,
+    action: str = "create",
+) -> None:
+    cleaned = [str(num).strip() for num in normalized_numbers if str(num).strip()]
+    if not cleaned:
+        return
+    session.execute(
+        sa.select(models.organizations.c.id)
+        .where(models.organizations.c.id == ORGANIZATION_ID)
+        .with_for_update()
+    ).scalar_one()
+    criteria: list[Any] = [
+        models.customers.c.organization_id == ORGANIZATION_ID,
+        models.customers.c.status == "active",
+        models.customer_phones.c.status == "active",
+        models.customer_phones.c.normalized_number.in_(cleaned),
+    ]
+    if exclude_customer_id:
+        criteria.append(models.customers.c.id != exclude_customer_id)
+    conflict_id = session.scalar(
+        sa.select(models.customers.c.id)
+        .select_from(
+            models.customer_phones.join(
+                models.customers,
+                models.customer_phones.c.customer_id == models.customers.c.id,
+            )
+        )
+        .where(*criteria)
+        .limit(1)
+    )
+    if conflict_id:
+        logger.info(
+            "customer_phone_conflict",
+            extra={
+                "action": action,
+                "branch_id": branch_id,
+                "outcome": "conflict",
+            },
+        )
+        raise BusinessError(
+            "customer_phone_already_exists",
+            "Ya existe un cliente activo registrado con este número celular.",
+        )
+
+
+def _branch_address_defaults(session: Session, branch_id: str | None) -> dict[str, str]:
+    defaults = {
+        "postal_code": "",
+        "city": "Culiacán",
+        "municipality": "Culiacán",
+        "state": "Sinaloa",
+    }
+    if not branch_id:
+        return defaults
+    branch = (
+        session.execute(
+            sa.select(
+                models.branches.c.postal_code,
+                models.branches.c.city,
+                models.branches.c.state,
+            ).where(models.branches.c.id == branch_id)
+        )
+        .mappings()
+        .first()
+    )
+    if branch:
+        if branch.get("city"):
+            defaults["city"] = str(branch["city"])
+            defaults["municipality"] = str(branch["city"])
+        if branch.get("state"):
+            defaults["state"] = str(branch["state"])
+        if branch.get("postal_code"):
+            defaults["postal_code"] = str(branch["postal_code"])
+    return defaults
+
+
+def _normalize_one_off_delivery_address(
+    session: Session,
+    override: Mapping[str, Any],
+    branch_id: str,
+) -> dict[str, Any]:
+    if not isinstance(override, Mapping):
+        raise BusinessError(
+            "invalid_customer_address",
+            "La dirección temporal de entrega es inválida.",
+        )
+    street = str(override.get("street") or "").strip()
+    exterior_number = str(override.get("exterior_number") or "").strip()
+    neighborhood = str(override.get("neighborhood") or "").strip()
+    if not street or not exterior_number or not neighborhood:
+        raise BusinessError(
+            "invalid_customer_address",
+            "Captura calle, número exterior y colonia para la dirección de entrega.",
+        )
+    defaults = _branch_address_defaults(session, branch_id)
+    alias = str(override.get("alias") or "Otro").strip() or "Otro"
+    raw_lat = override.get("latitude")
+    raw_lng = override.get("longitude")
+    has_lat = raw_lat not in (None, "")
+    has_lng = raw_lng not in (None, "")
+    lat_val: float | None = None
+    lng_val: float | None = None
+    if has_lat or has_lng:
+        if not (has_lat and has_lng):
+            raise BusinessError(
+                "invalid_customer_address",
+                "Las coordenadas de entrega son inválidas.",
+            )
+        if isinstance(raw_lat, bool) or isinstance(raw_lng, bool):
+            raise BusinessError(
+                "invalid_customer_address",
+                "Las coordenadas de entrega son inválidas.",
+            )
+        try:
+            lat_val = float(raw_lat)  # type: ignore[arg-type]
+            lng_val = float(raw_lng)  # type: ignore[arg-type]
+        except (TypeError, ValueError) as exc:
+            raise BusinessError(
+                "invalid_customer_address",
+                "Las coordenadas de entrega son inválidas.",
+            ) from exc
+        if (
+            not math.isfinite(lat_val)
+            or not math.isfinite(lng_val)
+            or lat_val < -90.0
+            or lat_val > 90.0
+            or lng_val < -180.0
+            or lng_val > 180.0
+        ):
+            raise BusinessError(
+                "invalid_customer_address",
+                "Las coordenadas de entrega son inválidas.",
+            )
+    return {
+        "id": None,
+        "one_off": True,
+        "alias": alias,
+        "street": street,
+        "exterior_number": exterior_number,
+        "interior_number": str(override.get("interior_number") or "").strip() or None,
+        "neighborhood": neighborhood,
+        "postal_code": str(override.get("postal_code") or defaults["postal_code"]).strip(),
+        "city": str(override.get("city") or defaults["city"]).strip() or defaults["city"],
+        "municipality": (
+            str(override.get("municipality") or defaults["municipality"]).strip()
+            or defaults["municipality"]
+        ),
+        "state": str(override.get("state") or defaults["state"]).strip() or defaults["state"],
+        "cross_streets": str(override.get("cross_streets") or "").strip() or None,
+        "references": str(override.get("references") or "").strip() or None,
+        "delivery_instructions": str(override.get("delivery_instructions") or "").strip() or None,
+        "latitude": lat_val,
+        "longitude": lng_val,
+    }
+
+
+def _parse_estimated_pickup_time(
+    value: Any,
+    *,
+    order_type: str,
+    is_scheduled: bool,
+) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise BusinessError(
+            "invalid_estimated_pickup_time",
+            "La hora aproximada debe capturarse en formato HH:MM.",
+        )
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if order_type != "takeout" or is_scheduled:
+        raise BusinessError(
+            "invalid_estimated_pickup_time",
+            "La hora aproximada sólo aplica en pedidos inmediatos Para recoger.",
+        )
+    if not _PICKUP_TIME_RE.fullmatch(cleaned):
+        raise BusinessError(
+            "invalid_estimated_pickup_time",
+            "Captura una hora aproximada válida en formato 24h HH:MM.",
+        )
+    return cleaned
+
+
+def _parse_delivery_cash_tender_cents(
+    tender_amount: Any,
+    tender_cents: Any,
+    *,
+    order_type: str,
+    payment_method_intent: str | None,
+    is_scheduled: bool,
+    total_cents: int | None = None,
+) -> int | None:
+    if tender_amount is None and tender_cents is None:
+        return None
+    if tender_amount == "":
+        return None
+    if order_type != "delivery" or payment_method_intent != "cash" or is_scheduled:
+        raise BusinessError(
+            "delivery_cash_tender_invalid",
+            "El efectivo con el que paga sólo aplica a pedidos inmediatos A domicilio en efectivo.",
+        )
+    parsed_cents: int | None = None
+    if tender_cents is not None:
+        if isinstance(tender_cents, bool) or not isinstance(tender_cents, int):
+            raise BusinessError(
+                "delivery_cash_tender_invalid",
+                "El importe recibido para repartidor es inválido.",
+            )
+        if not 0 <= tender_cents <= MAX_SAFE_CENTS:
+            raise BusinessError(
+                "delivery_cash_tender_invalid",
+                "El importe recibido para repartidor es inválido.",
+            )
+        parsed_cents = tender_cents
+    if tender_amount is not None:
+        text_amount = str(tender_amount).strip() if isinstance(tender_amount, (str, int, Decimal)) and not isinstance(tender_amount, bool) else tender_amount
+        if isinstance(tender_amount, float):
+            text_amount = f"{tender_amount:.10f}".rstrip("0").rstrip(".") or "0"
+        try:
+            preview = preview_cash_tender(0, text_amount)
+        except ValueError as exc:
+            raise BusinessError(
+                "delivery_cash_tender_invalid",
+                "Captura con cuánto paga el cliente con máximo dos decimales.",
+            ) from exc
+        if parsed_cents is not None and parsed_cents != preview["received_cents"]:
+            raise BusinessError(
+                "delivery_cash_tender_invalid",
+                "Los importes recibidos no coinciden.",
+            )
+        parsed_cents = int(preview["received_cents"])
+    assert parsed_cents is not None
+    if total_cents is not None and parsed_cents < total_cents:
+        raise BusinessError(
+            "delivery_cash_tender_invalid",
+            "El monto con el que paga el cliente no puede ser menor al total del pedido.",
+        )
+    return parsed_cents
+
+
 def create_customer(
     session: Session,
     name: str,
@@ -22415,6 +22940,9 @@ def create_customer(
     branch_id: str | None,
     actor_user_id: str | None = None,
     birthday: dict[str, Any] | None = None,
+    *,
+    marketing_opt_in: bool | None = None,
+    privacy_notice_accepted: bool | None = None,
 ) -> dict[str, Any]:
     actor_id = _actor_user_id(actor_user_id)
     require_permission(session, actor_id, "orders.create", branch_id)
@@ -22428,34 +22956,16 @@ def create_customer(
     normalized_name = name.strip()
     if not normalized_name:
         raise BusinessError("invalid_customer_name", "Customer name is required")
-    from restaurant_os.customer_profile import birthday_values
-
-    try:
-        birthday_fields = birthday_values(birthday or {})
-    except ValueError as exc:
-        raise BusinessError("invalid_birthday", str(exc)) from exc
+    bday_day, bday_month, bday_year = _normalize_optional_birthday(birthday)
     now = _now()
-    customer: dict[str, Any] = {
-        **birthday_fields,
-        "id": _id(),
-        "organization_id": ORGANIZATION_ID,
-        "name": normalized_name,
-        "email": email.strip().lower() if email and email.strip() else None,
-        "customer_type": "person",
-        "customer_segment": None,
-        "notes": None,
-        "status": "active",
-        "origin_branch_id": branch_id,
-        "created_at": now,
-        "updated_at": now,
-    }
     phone_rows: list[dict[str, Any]] = []
+    customer_id = _id()
     for index, phone in enumerate(phones):
         captured = ten_digit_phone(str(phone.get("number", "")).strip())
         phone_rows.append(
             {
                 "id": _id(),
-                "customer_id": customer["id"],
+                "customer_id": customer_id,
                 "captured_number": captured,
                 "normalized_number": normalize_mexican_phone(captured),
                 "phone_type": str(phone.get("type", "mobile")),
@@ -22469,6 +22979,33 @@ def create_customer(
         )
     if sum(1 for phone in phone_rows if phone["is_primary"]) > 1:
         raise BusinessError("multiple_primary_phones", "Only one phone can be primary")
+    _assert_birthday_requires_phone(bool(phone_rows), bday_day, bday_month)
+    _assert_unique_active_customer_phones(
+        session,
+        [p["normalized_number"] for p in phone_rows],
+        branch_id=branch_id,
+        action="create",
+    )
+    opt_in = bool(marketing_opt_in)
+    customer: dict[str, Any] = {
+        "birthday_day": bday_day,
+        "birthday_month": bday_month,
+        "birthday_year": bday_year,
+        "id": customer_id,
+        "organization_id": ORGANIZATION_ID,
+        "name": normalized_name,
+        "email": email.strip().lower() if email and email.strip() else None,
+        "customer_type": "person",
+        "customer_segment": None,
+        "notes": None,
+        "marketing_opt_in": opt_in,
+        "marketing_opt_in_at": now if opt_in else None,
+        "privacy_notice_accepted_at": now if (privacy_notice_accepted or opt_in) else None,
+        "status": "active",
+        "origin_branch_id": branch_id,
+        "created_at": now,
+        "updated_at": now,
+    }
     session.execute(models.customers.insert().values(**customer))
     if phone_rows:
         session.execute(models.customer_phones.insert(), phone_rows)
@@ -22477,7 +23014,11 @@ def create_customer(
         action="customer.created",
         entity_type="customer",
         entity_id=customer["id"],
-        payload={"name": normalized_name, "phone_count": len(phone_rows)},
+        payload={
+            "name": normalized_name,
+            "phone_count": len(phone_rows),
+            "marketing_opt_in": opt_in,
+        },
         branch_id=branch_id,
         actor_user_id=actor_id,
     )
@@ -22507,10 +23048,6 @@ def add_customer_address(
             models.customers.c.id == customer_id,
             models.customers.c.organization_id == ORGANIZATION_ID,
             models.customers.c.status == "active",
-            sa.or_(
-                models.customers.c.origin_branch_id.is_(None),
-                models.customers.c.origin_branch_id == branch_id,
-            ),
         )
     ).scalar_one_or_none()
     if not customer:
@@ -22520,11 +23057,11 @@ def add_customer_address(
         "street",
         "exterior_number",
         "neighborhood",
-        "postal_code",
-        "city",
-        "municipality",
-        "state",
     ]
+    defaults = _branch_address_defaults(session, branch_id)
+    for key in ("postal_code", "city", "municipality", "state"):
+        if not str(payload.get(key) or "").strip():
+            payload = {**payload, key: defaults[key]}
     if any(not str(payload.get(field, "")).strip() for field in required):
         raise BusinessError("invalid_customer_address", "Address required fields are missing")
     now = _now()
@@ -22603,7 +23140,17 @@ def update_customer(
     if not current:
         raise NotFoundError("customer_not_found", "Customer was not found")
 
-    has_phone_edit = bool(str(payload.get("phone") or "").strip())
+    phones_payload = payload.get("phones") if isinstance(payload.get("phones"), list) else None
+    raw_phone_str = str(payload.get("phone") or "").strip()
+    if not raw_phone_str and phones_payload:
+        preferred = next(
+            (item for item in phones_payload if isinstance(item, Mapping) and item.get("is_primary")),
+            phones_payload[0],
+        )
+        if isinstance(preferred, Mapping):
+            raw_phone_str = str(preferred.get("number") or "").strip()
+
+    has_phone_edit = bool(raw_phone_str) or (phones_payload is not None and len(phones_payload) == 0)
     required_perm = (
         "customers.manage" if ("status" in payload or has_phone_edit) else "customers.edit"
     )
@@ -22623,7 +23170,8 @@ def update_customer(
             "Organization scope is required to update global customers",
         )
 
-    updates: dict[str, Any] = {"updated_at": _now()}
+    now = _now()
+    updates: dict[str, Any] = {"updated_at": now}
     if "name" in payload:
         name = str(payload["name"]).strip()
         if not name:
@@ -22653,25 +23201,28 @@ def update_customer(
             )
         updates["status"] = normalized_status
 
+    next_status = str(updates.get("status") or current["status"])
+    raw_active_numbers: list[Any] = list(
+        session.scalars(
+            sa.select(models.customer_phones.c.normalized_number).where(
+                models.customer_phones.c.customer_id == customer_id,
+                models.customer_phones.c.status == "active",
+            )
+        )
+    )
+    existing_active_numbers = [str(num) for num in raw_active_numbers]
+
     phone_update: dict[str, Any] | None = None
-    if has_phone_edit:
-        captured = ten_digit_phone(str(payload["phone"]).strip())
+    clear_active_phones = phones_payload is not None and len(phones_payload) == 0 and not raw_phone_str
+    linked_identity: dict[str, Any] | None = None
+    sync_identity_phone = False
+    if raw_phone_str:
+        captured = ten_digit_phone(raw_phone_str)
         phone_update = {
             "captured_number": captured,
             "normalized_number": normalize_mexican_phone(captured),
-            "updated_at": _now(),
+            "updated_at": now,
         }
-    if any(field in payload for field in ("birthday_day", "birthday_month", "birthday_year")):
-        from restaurant_os.customer_profile import birthday_values
-
-        try:
-            updates.update(birthday_values({**dict(current), **payload}))
-        except ValueError as exc:
-            raise BusinessError("invalid_birthday", str(exc)) from exc
-
-    linked_identity: dict[str, Any] | None = None
-    sync_identity_phone = False
-    if phone_update:
         linked_row = (
             session.execute(
                 sa.select(models.mobile_customer_identities).where(
@@ -22699,6 +23250,46 @@ def update_customer(
                         "Phone is already linked to another mobile account",
                     )
                 sync_identity_phone = True
+        if next_status == "active":
+            _assert_unique_active_customer_phones(
+                session,
+                [phone_update["normalized_number"]],
+                exclude_customer_id=customer_id,
+                branch_id=str(origin_branch or branch_id or "") or None,
+                action="update",
+            )
+    elif next_status == "active" and current["status"] != "active" and not clear_active_phones:
+        _assert_unique_active_customer_phones(
+            session,
+            existing_active_numbers,
+            exclude_customer_id=customer_id,
+            branch_id=str(origin_branch or branch_id or "") or None,
+            action="reactivate",
+        )
+
+    if "birthday" in payload or any(
+        field in payload for field in ("birthday_day", "birthday_month", "birthday_year")
+    ):
+        bday_day, bday_month, bday_year = _normalize_optional_birthday({**dict(current), **payload})
+        updates["birthday_day"] = bday_day
+        updates["birthday_month"] = bday_month
+        updates["birthday_year"] = bday_year
+    else:
+        bday_day = current.get("birthday_day")
+        bday_month = current.get("birthday_month")
+
+    has_active_phone_after = bool(phone_update) or (bool(existing_active_numbers) and not clear_active_phones)
+    _assert_birthday_requires_phone(has_active_phone_after, bday_day, bday_month)
+
+    if "marketing_opt_in" in payload:
+        opt_in = bool(payload["marketing_opt_in"])
+        updates["marketing_opt_in"] = opt_in
+        updates["marketing_opt_in_at"] = (
+            (current.get("marketing_opt_in_at") or now) if opt_in else None
+        )
+    if payload.get("privacy_notice_accepted") or updates.get("marketing_opt_in"):
+        if not current.get("privacy_notice_accepted_at"):
+            updates["privacy_notice_accepted_at"] = now
 
     update_result = session.execute(
         sa.update(models.customers)
@@ -22710,6 +23301,15 @@ def update_customer(
     )
     if getattr(update_result, "rowcount", None) != 1:
         raise NotFoundError("customer_not_found", "Customer was not found")
+    if clear_active_phones:
+        session.execute(
+            sa.update(models.customer_phones)
+            .where(
+                models.customer_phones.c.customer_id == customer_id,
+                models.customer_phones.c.status == "active",
+            )
+            .values(status="inactive", is_primary=False, updated_at=now)
+        )
     if phone_update:
         primary = session.execute(
             sa.select(models.customer_phones.c.id)
@@ -22739,7 +23339,7 @@ def update_customer(
                     whatsapp_enabled=False,
                     is_verified=False,
                     status="active",
-                    created_at=_now(),
+                    created_at=now,
                     **phone_update,
                 )
             )
@@ -22824,14 +23424,16 @@ def update_customer_address(
         "street",
         "exterior_number",
         "neighborhood",
-        "postal_code",
-        "city",
-        "municipality",
-        "state",
     ):
         value = updates.get(field, current[field])
         if not str(value or "").strip():
             raise BusinessError("invalid_customer_address", "Address required fields are missing")
+    defaults = _branch_address_defaults(session, branch_id)
+    for field in ("city", "municipality", "state"):
+        if field in updates and not str(updates[field] or "").strip():
+            updates[field] = defaults[field]
+    if "postal_code" in updates and updates["postal_code"] is None:
+        updates["postal_code"] = ""
     now = _now()
     updates["updated_at"] = now
     if bool(updates.get("is_default", False)):
@@ -22929,12 +23531,13 @@ def list_customers(
     branch_id: str | None = None,
     *,
     actor_id: str | None = None,
+    shared: bool = False,
 ) -> list[dict[str, Any]]:
     from restaurant_os.financial_reads import require_financial_read
 
     require_financial_read(session, actor_id, None, ("sales",))
     query = sa.select(models.customers).where(models.customers.c.organization_id == ORGANIZATION_ID)
-    if branch_id:
+    if branch_id and not shared:
         query = query.where(
             sa.or_(
                 models.customers.c.origin_branch_id.is_(None),
@@ -23006,6 +23609,7 @@ def list_customers_page(
     *,
     actor_id: str | None = None,
     operational: bool = False,
+    shared: bool = False,
 ) -> dict[str, Any]:
     from restaurant_os.customer_operational_views import (
         CUSTOMER_COLUMNS,
@@ -23035,7 +23639,7 @@ def list_customers_page(
     bounded_limit = min(max(limit, 1), 100)
     bounded_offset = max(offset, 0)
     criteria = [models.customers.c.organization_id == ORGANIZATION_ID]
-    if branch_id:
+    if branch_id and (operational or not shared):
         criteria.append(
             sa.or_(
                 models.customers.c.origin_branch_id.is_(None),
@@ -23434,6 +24038,680 @@ def get_customer_order_summary(
         "frequent_products": [dict(row) for row in frequent],
         "recent_orders": [dict(row) for row in recent],
     }
+
+
+def _serialize_pos_customer_profiles(
+    session: Session,
+    customer_rows: Sequence[Mapping[str, Any]],
+    branch_id: str,
+) -> list[dict[str, Any]]:
+    from restaurant_os.birthday_courtesy import evaluate_customer_birthday_status
+
+    if not customer_rows:
+        return []
+    customer_ids = [str(row["id"]) for row in customer_rows]
+    phones_by_customer: dict[str, list[dict[str, Any]]] = {cid: [] for cid in customer_ids}
+    for prow in session.execute(
+        sa.select(
+            models.customer_phones.c.id,
+            models.customer_phones.c.customer_id,
+            models.customer_phones.c.captured_number,
+            models.customer_phones.c.normalized_number,
+            models.customer_phones.c.is_primary,
+            models.customer_phones.c.status,
+        )
+        .where(
+            models.customer_phones.c.customer_id.in_(customer_ids),
+            models.customer_phones.c.status == "active",
+        )
+        .order_by(models.customer_phones.c.is_primary.desc(), models.customer_phones.c.created_at)
+    ).mappings():
+        phones_by_customer[str(prow["customer_id"])].append(dict(prow))
+
+    addresses_by_customer: dict[str, list[dict[str, Any]]] = {cid: [] for cid in customer_ids}
+    for arow in session.execute(
+        sa.select(models.customer_addresses)
+        .where(
+            models.customer_addresses.c.customer_id.in_(customer_ids),
+            models.customer_addresses.c.status == "active",
+        )
+        .order_by(
+            models.customer_addresses.c.is_default.desc(),
+            models.customer_addresses.c.created_at,
+        )
+    ).mappings():
+        addresses_by_customer[str(arow["customer_id"])].append(dict(arow))
+
+    legacy_by_customer: dict[str, str | None] = {}
+    for lrow in session.execute(
+        sa.select(
+            models.legacy_import_records.c.target_entity_id,
+            models.legacy_import_records.c.normalized_payload,
+        )
+        .select_from(
+            models.legacy_import_records.join(
+                models.legacy_import_batches,
+                models.legacy_import_records.c.batch_id == models.legacy_import_batches.c.id,
+            )
+        )
+        .where(
+            models.legacy_import_batches.c.organization_id == ORGANIZATION_ID,
+            models.legacy_import_records.c.target_entity_id.in_(customer_ids),
+            models.legacy_import_records.c.entity_type == "customer",
+            models.legacy_import_records.c.target_entity_type == "customer",
+        )
+    ).mappings():
+        payload = lrow["normalized_payload"]
+        ref = payload.get("legacy_address") if isinstance(payload, dict) else None
+        if ref:
+            legacy_by_customer[str(lrow["target_entity_id"])] = str(ref)
+
+    raw_mobile_ids: list[Any] = list(
+        session.scalars(
+            sa.select(models.mobile_customer_identities.c.customer_id).where(
+                models.mobile_customer_identities.c.organization_id == ORGANIZATION_ID,
+                models.mobile_customer_identities.c.customer_id.in_(customer_ids),
+            )
+        )
+    )
+    mobile_identity_ids = {str(cid) for cid in raw_mobile_ids if cid is not None}
+
+    profiles: list[dict[str, Any]] = []
+    for row in customer_rows:
+        cid = str(row["id"])
+        opt_in_at = row.get("marketing_opt_in_at")
+        privacy_at = row.get("privacy_notice_accepted_at")
+        created_at = row.get("created_at")
+        updated_at = row.get("updated_at")
+        profiles.append(
+            {
+                "id": cid,
+                "organization_id": str(row["organization_id"]),
+                "origin_branch_id": str(row["origin_branch_id"]) if row.get("origin_branch_id") else None,
+                "name": str(row["name"]),
+                "email": str(row["email"]) if row.get("email") else None,
+                "status": str(row["status"]),
+                "notes": str(row["notes"]) if row.get("notes") else None,
+                "birthday_day": int(row["birthday_day"]) if row.get("birthday_day") is not None else None,
+                "birthday_month": int(row["birthday_month"]) if row.get("birthday_month") is not None else None,
+                "birthday_year": int(row["birthday_year"]) if row.get("birthday_year") is not None else None,
+                "marketing_opt_in": bool(row.get("marketing_opt_in", False)),
+                "marketing_opt_in_at": opt_in_at.isoformat() if isinstance(opt_in_at, datetime) else opt_in_at,
+                "privacy_notice_accepted_at": (
+                    privacy_at.isoformat() if isinstance(privacy_at, datetime) else privacy_at
+                ),
+                "created_at": created_at.isoformat() if isinstance(created_at, datetime) else created_at,
+                "updated_at": updated_at.isoformat() if isinstance(updated_at, datetime) else updated_at,
+                "phones": phones_by_customer[cid],
+                "addresses": addresses_by_customer[cid],
+                "legacy_address_reference": legacy_by_customer.get(cid),
+                "has_mobile_identity": cid in mobile_identity_ids,
+                "birthday_status": evaluate_customer_birthday_status(session, cid, branch_id),
+            }
+        )
+    return profiles
+
+
+def _clean_branch_id(branch_id: str | None) -> str | None:
+    cleaned = str(branch_id or "").strip()
+    return cleaned or None
+
+
+def lookup_pos_customers(
+    session: Session,
+    branch_id: str | None,
+    phone: str | None,
+    actor_user_id: str | None = None,
+) -> dict[str, Any]:
+    actor_id = _actor_user_id(actor_user_id)
+    cleaned_branch = _clean_branch_id(branch_id)
+    authorized_branch = authorize_branch_scope(session, actor_id, "orders.create", cleaned_branch)
+    if not authorized_branch:
+        raise BusinessError("branch_scope_required", "A branch scope is required")
+
+    raw_query = str(phone or "").strip()
+    digits = "".join(ch for ch in raw_query if ch.isdigit())
+    exact_normalized: str | None = None
+    if len(digits) == 10:
+        exact_normalized = f"+52{digits}"
+    elif len(digits) == 12 and digits.startswith("52"):
+        exact_normalized = f"+{digits}"
+
+    if not digits and len(raw_query) < 2:
+        return {"branch_id": authorized_branch, "exact_match": None, "items": []}
+
+    cols = [
+        models.customers.c.id,
+        models.customers.c.organization_id,
+        models.customers.c.origin_branch_id,
+        models.customers.c.name,
+        models.customers.c.email,
+        models.customers.c.status,
+        models.customers.c.notes,
+        models.customers.c.birthday_day,
+        models.customers.c.birthday_month,
+        models.customers.c.birthday_year,
+        models.customers.c.marketing_opt_in,
+        models.customers.c.marketing_opt_in_at,
+        models.customers.c.privacy_notice_accepted_at,
+        models.customers.c.created_at,
+        models.customers.c.updated_at,
+    ]
+    exact_id: str | None = None
+    if exact_normalized is not None:
+        exact_id = session.scalar(
+            sa.select(models.customers.c.id)
+            .select_from(
+                models.customer_phones.join(
+                    models.customers,
+                    models.customer_phones.c.customer_id == models.customers.c.id,
+                )
+            )
+            .where(
+                models.customers.c.organization_id == ORGANIZATION_ID,
+                models.customers.c.status == "active",
+                models.customer_phones.c.status == "active",
+                models.customer_phones.c.normalized_number == exact_normalized,
+            )
+            .limit(1)
+        )
+
+    matched_ids: list[str] = []
+    if exact_id:
+        matched_ids.append(str(exact_id))
+    elif len(digits) >= 4:
+        phone_search_ids: list[Any] = list(
+            session.scalars(
+                sa.select(models.customers.c.id)
+                .select_from(
+                    models.customer_phones.join(
+                        models.customers,
+                        models.customer_phones.c.customer_id == models.customers.c.id,
+                    )
+                )
+                .where(
+                    models.customers.c.organization_id == ORGANIZATION_ID,
+                    models.customers.c.status == "active",
+                    models.customer_phones.c.status == "active",
+                    sa.or_(
+                        models.customer_phones.c.captured_number.contains(digits[-10:]),
+                        models.customer_phones.c.normalized_number.contains(digits),
+                    ),
+                )
+                .order_by(models.customers.c.name)
+                .limit(10)
+            )
+        )
+        matched_ids = list(dict.fromkeys(str(cid) for cid in phone_search_ids if cid))
+    elif len(raw_query) >= 2 and any(ch.isalpha() for ch in raw_query):
+        pattern = f"%{raw_query}%"
+        name_search_ids: list[Any] = list(
+            session.scalars(
+                sa.select(models.customers.c.id)
+                .where(
+                    models.customers.c.organization_id == ORGANIZATION_ID,
+                    models.customers.c.status == "active",
+                    models.customers.c.name.ilike(pattern),
+                )
+                .order_by(models.customers.c.name)
+                .limit(10)
+            )
+        )
+        matched_ids = [str(cid) for cid in name_search_ids if cid]
+
+    if not matched_ids:
+        return {"branch_id": authorized_branch, "exact_match": None, "items": []}
+
+    rows = [
+        dict(r)
+        for r in session.execute(
+            sa.select(*cols)
+            .where(
+                models.customers.c.organization_id == ORGANIZATION_ID,
+                models.customers.c.status == "active",
+                models.customers.c.id.in_(matched_ids),
+            )
+            .order_by(models.customers.c.name, models.customers.c.id)
+        ).mappings()
+    ]
+    profiles = _serialize_pos_customer_profiles(session, rows, authorized_branch)
+    exact_match = next((p for p in profiles if exact_id and p["id"] == str(exact_id)), None)
+    return {
+        "branch_id": authorized_branch,
+        "exact_match": exact_match,
+        "items": profiles,
+    }
+
+
+def update_customer_pos_profile(
+    session: Session,
+    customer_id: str,
+    payload: Mapping[str, Any],
+    branch_id: str | None,
+    actor_user_id: str | None = None,
+) -> dict[str, Any]:
+    actor_id = _actor_user_id(actor_user_id)
+    cleaned_branch = _clean_branch_id(branch_id)
+    authorized_branch = authorize_branch_scope(session, actor_id, "orders.create", cleaned_branch)
+    if not authorized_branch:
+        raise BusinessError("branch_scope_required", "A branch scope is required")
+
+    cols = [
+        models.customers.c.id,
+        models.customers.c.organization_id,
+        models.customers.c.origin_branch_id,
+        models.customers.c.name,
+        models.customers.c.email,
+        models.customers.c.status,
+        models.customers.c.notes,
+        models.customers.c.birthday_day,
+        models.customers.c.birthday_month,
+        models.customers.c.birthday_year,
+        models.customers.c.marketing_opt_in,
+        models.customers.c.marketing_opt_in_at,
+        models.customers.c.privacy_notice_accepted_at,
+        models.customers.c.created_at,
+        models.customers.c.updated_at,
+    ]
+    row = (
+        session.execute(
+            sa.select(*cols).where(
+                models.customers.c.id == customer_id,
+                models.customers.c.organization_id == ORGANIZATION_ID,
+                models.customers.c.status == "active",
+            )
+        )
+        .mappings()
+        .first()
+    )
+    if not row:
+        raise BusinessError("customer_not_found", "Active customer was not found")
+
+    linked_identity_row = (
+        session.execute(
+            sa.select(models.mobile_customer_identities).where(
+                models.mobile_customer_identities.c.organization_id == ORGANIZATION_ID,
+                models.mobile_customer_identities.c.customer_id == customer_id,
+            )
+        )
+        .mappings()
+        .first()
+    )
+    linked_identity = dict(linked_identity_row) if linked_identity_row else None
+    has_mobile_identity = linked_identity is not None
+    existing_phones = [
+        dict(p)
+        for p in session.execute(
+            sa.select(models.customer_phones)
+            .where(models.customer_phones.c.customer_id == customer_id)
+            .order_by(models.customer_phones.c.is_primary.desc())
+        ).mappings()
+    ]
+    active_phones = [p for p in existing_phones if p.get("status") == "active"]
+    primary_active = active_phones[0] if active_phones else None
+
+    now = _now()
+    updates: dict[str, Any] = {"updated_at": now}
+    changed_fields: list[str] = []
+
+    if "name" in payload:
+        cleaned_name = str(payload.get("name") or "").strip()
+        if not cleaned_name:
+            raise BusinessError("invalid_customer_name", "El nombre del cliente es obligatorio.")
+        updates["name"] = cleaned_name
+        changed_fields.append("name")
+
+    if "email" in payload:
+        cleaned_email = str(payload.get("email") or "").strip().lower() or None
+        updates["email"] = cleaned_email
+        changed_fields.append("email")
+
+    if "notes" in payload:
+        updates["notes"] = str(payload.get("notes") or "").strip() or None
+        changed_fields.append("notes")
+
+    new_phone_normalized: str | None = None
+    sync_identity_phone = False
+    if "phone" in payload:
+        raw_phone = str(payload.get("phone") or "").strip()
+        current_norm = str(primary_active["normalized_number"]) if primary_active else None
+        if not raw_phone:
+            has_phone_after = False
+            if has_mobile_identity:
+                raise BusinessError(
+                    "customer_phone_required",
+                    "No se puede quitar el teléfono de un cliente con cuenta móvil activa.",
+                )
+        else:
+            new_phone_normalized = normalize_mexican_phone(raw_phone)
+            has_phone_after = True
+            if new_phone_normalized != current_norm:
+                if has_mobile_identity and linked_identity is not None:
+                    require_permission(session, actor_id, "customers.manage", authorized_branch)
+                    if linked_identity["phone"] != new_phone_normalized:
+                        collision = session.scalar(
+                            sa.select(models.mobile_customer_identities.c.id).where(
+                                models.mobile_customer_identities.c.organization_id == ORGANIZATION_ID,
+                                models.mobile_customer_identities.c.phone == new_phone_normalized,
+                                models.mobile_customer_identities.c.id != linked_identity["id"],
+                            )
+                        )
+                        if collision:
+                            raise BusinessError(
+                                "mobile_phone_in_use",
+                                "Phone is already linked to another mobile account",
+                            )
+                        sync_identity_phone = True
+                _assert_unique_active_customer_phones(
+                    session,
+                    [new_phone_normalized],
+                    exclude_customer_id=customer_id,
+                    branch_id=authorized_branch,
+                    action="pos_profile",
+                )
+    else:
+        has_phone_after = bool(active_phones)
+
+    bday_day = row["birthday_day"]
+    bday_month = row["birthday_month"]
+    bday_year = row["birthday_year"]
+    if "birthday" in payload:
+        bday_day, bday_month, bday_year = _normalize_optional_birthday(payload.get("birthday"))
+        updates["birthday_day"] = bday_day
+        updates["birthday_month"] = bday_month
+        updates["birthday_year"] = bday_year
+        changed_fields.append("birthday")
+    elif "birthday_day" in payload or "birthday_month" in payload or "birthday_year" in payload:
+        if payload.get("birthday_day") is None and payload.get("birthday_month") is None:
+            bday_day = bday_month = bday_year = None
+        else:
+            bday_day, bday_month, bday_year = _normalize_optional_birthday(
+                {
+                    "day": payload.get("birthday_day"),
+                    "month": payload.get("birthday_month"),
+                    "year": payload.get("birthday_year"),
+                }
+            )
+        updates["birthday_day"] = bday_day
+        updates["birthday_month"] = bday_month
+        updates["birthday_year"] = bday_year
+        changed_fields.append("birthday")
+
+    _assert_birthday_requires_phone(has_phone_after, bday_day, bday_month)
+
+    next_opt_in = bool(row.get("marketing_opt_in", False))
+    if "marketing_opt_in" in payload:
+        next_opt_in = bool(payload.get("marketing_opt_in"))
+        updates["marketing_opt_in"] = next_opt_in
+        if next_opt_in:
+            updates["marketing_opt_in_at"] = row.get("marketing_opt_in_at") or now
+        else:
+            updates["marketing_opt_in_at"] = None
+        changed_fields.append("marketing_opt_in")
+    if payload.get("privacy_notice_accepted") or next_opt_in:
+        if not row.get("privacy_notice_accepted_at"):
+            updates["privacy_notice_accepted_at"] = now
+            changed_fields.append("privacy_notice_accepted_at")
+
+    if "phone" in payload:
+        if new_phone_normalized is None:
+            session.execute(
+                sa.update(models.customer_phones)
+                .where(
+                    models.customer_phones.c.customer_id == customer_id,
+                    models.customer_phones.c.status == "active",
+                )
+                .values(status="inactive", is_primary=False, updated_at=now)
+            )
+            changed_fields.append("phone")
+        elif new_phone_normalized != (str(primary_active["normalized_number"]) if primary_active else None):
+            session.execute(
+                sa.update(models.customer_phones)
+                .where(
+                    models.customer_phones.c.customer_id == customer_id,
+                    models.customer_phones.c.normalized_number != new_phone_normalized,
+                    models.customer_phones.c.status == "active",
+                )
+                .values(status="inactive", is_primary=False, updated_at=now)
+            )
+            existing_match = next(
+                (p for p in existing_phones if p.get("normalized_number") == new_phone_normalized),
+                None,
+            )
+            if existing_match:
+                session.execute(
+                    sa.update(models.customer_phones)
+                    .where(models.customer_phones.c.id == existing_match["id"])
+                    .values(
+                        status="active",
+                        is_primary=True,
+                        captured_number=new_phone_normalized[-10:],
+                        updated_at=now,
+                    )
+                )
+            else:
+                session.execute(
+                    models.customer_phones.insert().values(
+                        id=_id(),
+                        customer_id=customer_id,
+                        captured_number=new_phone_normalized[-10:],
+                        normalized_number=new_phone_normalized,
+                        is_primary=True,
+                        status="active",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+            if sync_identity_phone and linked_identity is not None:
+                session.execute(
+                    models.mobile_customer_identities.update()
+                    .where(models.mobile_customer_identities.c.id == linked_identity["id"])
+                    .values(phone=new_phone_normalized)
+                )
+                session.execute(
+                    models.mobile_customer_sessions.update()
+                    .where(models.mobile_customer_sessions.c.identity_id == linked_identity["id"])
+                    .values(revoked=True)
+                )
+            changed_fields.append("phone")
+
+    session.execute(
+        sa.update(models.customers).where(models.customers.c.id == customer_id).values(**updates)
+    )
+    _audit(
+        session,
+        action="customer.pos_profile_updated",
+        entity_type="customer",
+        entity_id=customer_id,
+        payload={
+            "fields": sorted(set(changed_fields)),
+            "marketing_opt_in": next_opt_in,
+        },
+        branch_id=authorized_branch,
+        actor_user_id=actor_id,
+    )
+    session.commit()
+
+    refreshed = (
+        session.execute(sa.select(*cols).where(models.customers.c.id == customer_id))
+        .mappings()
+        .one()
+    )
+    return _serialize_pos_customer_profiles(session, [dict(refreshed)], authorized_branch)[0]
+
+
+def get_customer_recent_orders(
+    session: Session,
+    customer_id: str,
+    branch_id: str | None,
+    actor_user_id: str | None = None,
+    limit: int = 5,
+) -> dict[str, Any]:
+    actor_id = _actor_user_id(actor_user_id)
+    cleaned_branch = _clean_branch_id(branch_id)
+    if _actor_has_permission(session, actor_id, "orders.create", cleaned_branch):
+        authorized_branch = authorize_branch_scope(session, actor_id, "orders.create", cleaned_branch)
+    else:
+        authorized_branch = authorize_branch_scope(session, actor_id, "orders.read", cleaned_branch)
+    if not authorized_branch:
+        raise BusinessError("branch_scope_required", "A branch scope is required")
+
+    customer = session.scalar(
+        sa.select(models.customers.c.id).where(
+            models.customers.c.id == customer_id,
+            models.customers.c.organization_id == ORGANIZATION_ID,
+            models.customers.c.status == "active",
+        )
+    )
+    if not customer:
+        raise BusinessError("customer_not_found", "Active customer was not found")
+
+    bounded_limit = max(1, min(int(limit or 5), 10))
+    order_rows = [
+        dict(row)
+        for row in session.execute(
+            sa.select(
+                models.orders.c.id.label("order_id"),
+                models.orders.c.folio,
+                models.orders.c.created_at,
+                models.orders.c.order_type,
+                models.orders.c.status,
+                models.orders.c.branch_id,
+                models.branches.c.name.label("branch_name"),
+            )
+            .select_from(
+                models.orders.join(
+                    models.branches,
+                    models.orders.c.branch_id == models.branches.c.id,
+                )
+            )
+            .where(
+                models.orders.c.organization_id == ORGANIZATION_ID,
+                models.orders.c.customer_id == customer_id,
+                models.orders.c.status != "CANCELLED",
+            )
+            .order_by(models.orders.c.created_at.desc())
+            .limit(bounded_limit)
+        ).mappings()
+    ]
+    if not order_rows:
+        logger.info(
+            "customer_recent_orders",
+            extra={
+                "branch_id": authorized_branch,
+                "orders_returned": 0,
+                "unavailable_lines": 0,
+            },
+        )
+        return {"customer_id": customer_id, "branch_id": authorized_branch, "items": []}
+
+    order_ids = [str(row["order_id"]) for row in order_rows]
+    line_rows = [
+        dict(row)
+        for row in session.execute(
+            sa.select(
+                models.order_lines.c.id,
+                models.order_lines.c.order_id,
+                models.order_lines.c.product_id,
+                models.order_lines.c.product_name,
+                models.order_lines.c.quantity,
+                models.order_lines.c.line_notes,
+                models.order_lines.c.selected_modifiers,
+            )
+            .where(
+                models.order_lines.c.order_id.in_(order_ids),
+                models.order_lines.c.status == "active",
+            )
+            .order_by(models.order_lines.c.created_at, models.order_lines.c.id)
+        ).mappings()
+    ]
+    product_ids = {str(line["product_id"]) for line in line_rows if line.get("product_id")}
+    catalog_by_product: dict[str, dict[str, Any]] = {}
+    if product_ids:
+        for prow in session.execute(
+            sa.select(
+                models.products.c.id,
+                models.products.c.name,
+                models.products.c.status,
+                models.branch_product_availability.c.is_available,
+                models.price_versions.c.price_cents,
+            )
+            .select_from(
+                models.products.outerjoin(
+                    models.branch_product_availability,
+                    sa.and_(
+                        models.products.c.id == models.branch_product_availability.c.product_id,
+                        models.branch_product_availability.c.branch_id == authorized_branch,
+                    ),
+                ).outerjoin(
+                    models.price_versions,
+                    sa.and_(
+                        models.products.c.id == models.price_versions.c.product_id,
+                        models.price_versions.c.valid_to.is_(None),
+                    ),
+                )
+            )
+            .where(
+                models.products.c.id.in_(product_ids),
+                models.products.c.organization_id == ORGANIZATION_ID,
+            )
+        ).mappings():
+            catalog_by_product[str(prow["id"])] = dict(prow)
+
+    lines_by_order: dict[str, list[dict[str, Any]]] = {oid: [] for oid in order_ids}
+    unavailable_lines = 0
+    for line in line_rows:
+        pid = str(line["product_id"])
+        cat = catalog_by_product.get(pid)
+        available = bool(
+            cat
+            and cat.get("status") == "active"
+            and (cat.get("is_available") is None or bool(cat.get("is_available")))
+            and cat.get("price_cents") is not None
+        )
+        if not available:
+            unavailable_lines += 1
+        lines_by_order[str(line["order_id"])].append(
+            {
+                "product_id": pid,
+                "product_name": str(cat["name"]) if cat else str(line["product_name"]),
+                "quantity": int(line["quantity"]),
+                "notes": line.get("line_notes"),
+                "modifiers": line.get("selected_modifiers") or [],
+                "available_in_branch": available,
+                "current_unit_price_cents": (
+                    int(cat["price_cents"]) if available and cat and cat.get("price_cents") is not None else None
+                ),
+                "unavailable_reason": None if available else "Producto no disponible en esta sucursal",
+            }
+        )
+
+    items = [
+        {
+            "order_id": str(row["order_id"]),
+            "folio": str(row["folio"]),
+            "created_at": (
+                row["created_at"].isoformat()
+                if isinstance(row["created_at"], datetime)
+                else row["created_at"]
+            ),
+            "order_type": str(row["order_type"]),
+            "status": str(row["status"]),
+            "branch_id": str(row["branch_id"]),
+            "branch_name": str(row["branch_name"]),
+            "lines": lines_by_order[str(row["order_id"])],
+        }
+        for row in order_rows
+    ]
+    logger.info(
+        "customer_recent_orders",
+        extra={
+            "branch_id": authorized_branch,
+            "orders_returned": len(items),
+            "unavailable_lines": unavailable_lines,
+        },
+    )
+    return {"customer_id": customer_id, "branch_id": authorized_branch, "items": items}
 
 
 def repeat_order(
@@ -29680,10 +30958,34 @@ def _resolve_order_customer_snapshots(
     customer_id: str | None,
     delivery_address_id: str | None,
     order_type: str,
+    *,
+    delivery_address_override: Mapping[str, Any] | None = None,
+    branch_id: str | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    if delivery_address_override is not None and delivery_address_id:
+        raise BusinessError(
+            "delivery_address_conflict",
+            "No envíes simultáneamente una dirección guardada y una dirección temporal.",
+        )
+    if delivery_address_override is not None and order_type.lower() != "delivery":
+        raise BusinessError(
+            "delivery_address_conflict",
+            "La dirección temporal sólo aplica para pedidos A domicilio.",
+        )
+    customer_snapshot: dict[str, Any] | None = None
+    address_snapshot: dict[str, Any] | None = None
     if not customer_id:
         if delivery_address_id:
             raise BusinessError("customer_required", "Address cannot be used without a customer")
+        if delivery_address_override is not None:
+            address_snapshot = _sanitize_for_json(
+                _normalize_one_off_delivery_address(session, delivery_address_override, branch_id or "")
+            )
+            return None, address_snapshot
+        if order_type.lower() == "delivery":
+            raise BusinessError(
+                "delivery_address_required", "Delivery order requires a customer address"
+            )
         return None, None
     customer_stmt = sa.select(models.customers).where(
         models.customers.c.id == customer_id,
@@ -29712,7 +31014,6 @@ def _resolve_order_customer_snapshots(
             "phones": phones,
         }
     )
-    address_snapshot = None
     if delivery_address_id:
         address = (
             session.execute(
@@ -29728,6 +31029,10 @@ def _resolve_order_customer_snapshots(
         if not address:
             raise BusinessError("customer_address_mismatch", "Address does not belong to customer")
         address_snapshot = _sanitize_for_json(dict(address))
+    elif delivery_address_override is not None:
+        address_snapshot = _sanitize_for_json(
+            _normalize_one_off_delivery_address(session, delivery_address_override, branch_id or "")
+        )
     if order_type.lower() == "delivery" and not address_snapshot:
         raise BusinessError(
             "delivery_address_required", "Delivery order requires a customer address"

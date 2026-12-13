@@ -5,9 +5,11 @@ import { fetchApi } from '@restaurantos/api-client';
 import {
   Users, Search, Plus, MapPin, ReceiptText, Phone, Mail,
   Store, ShoppingBag, MessageCircle, ChevronLeft, ChevronRight,
-  KeyRound, Trash2, GitMerge, Eye, EyeOff
+  KeyRound, Trash2, GitMerge, Eye, EyeOff, Cake
 } from 'lucide-react';
 import { useAdminSession } from '../../lib/adminSession';
+import { BirthdayPolicyModal } from './BirthdayPolicyModal';
+import { MonthlyBirthdaysPanel } from './MonthlyBirthdaysPanel';
 import {
   buildUpdateCustomerPayload,
   canDeleteCustomerRow,
@@ -71,6 +73,7 @@ interface MergePreviewResult {
     orders: number;
     public_order_intents: number;
     delivery_assignments: number;
+    customer_birthday_redemptions?: number;
     phones: number;
     addresses: number;
     tax_profiles: number;
@@ -89,6 +92,8 @@ interface Customer {
   birthday_day?: number | null;
   birthday_month?: number | null;
   birthday_year?: number | null;
+  marketing_opt_in?: boolean;
+  privacy_notice_accepted_at?: string | null;
   origin_branch_id?: string | null;
   phones: CustomerPhone[];
   addresses: CustomerAddress[];
@@ -127,6 +132,8 @@ const emptyCustomerForm = {
   phone: '',
   birthday_day: '', birthday_month: '', birthday_year: '',
   branch_id: '',
+  marketing_opt_in: false,
+  privacy_notice_accepted: false,
 };
 
 const emptyAddressForm = {
@@ -157,7 +164,8 @@ export const CustomersList: React.FC = () => {
   const queryClient = useQueryClient();
   const [selectedBranchId, setSelectedBranchId] = useState<string>('');
   const [search, setSearch] = useState<string>('');
-  const [filterTab, setFilterTab] = useState<'all' | 'vip' | 'churn_risk' | 'new' | 'with_orders' | 'with_addresses' | 'with_tax'>('all');
+  const [filterTab, setFilterTab] = useState<'all' | 'vip' | 'churn_risk' | 'new' | 'with_orders' | 'with_addresses' | 'with_tax' | 'birthdays'>('all');
+  const [isBirthdayPolicyModalOpen, setIsBirthdayPolicyModalOpen] = useState(false);
   const [offset, setOffset] = useState<number>(0);
   const pageSize = 50;
 
@@ -326,6 +334,8 @@ export const CustomersList: React.FC = () => {
             phones: customerForm.phone.trim()
               ? [{ number: formatTenDigitPhone(customerForm.phone), is_primary: true, whatsapp_enabled: true }]
               : [],
+            marketing_opt_in: customerForm.marketing_opt_in,
+            privacy_notice_accepted: customerForm.privacy_notice_accepted,
           }),
         });
       }
@@ -531,6 +541,8 @@ export const CustomersList: React.FC = () => {
       birthday_month: String(customer.birthday_month || ''),
       birthday_year: String(customer.birthday_year || ''),
       branch_id: customer.origin_branch_id || '',
+      marketing_opt_in: Boolean(customer.marketing_opt_in),
+      privacy_notice_accepted: Boolean(customer.privacy_notice_accepted_at),
     });
     setResetPasswordValue('');
     setResetConfirmLast4('');
@@ -614,14 +626,26 @@ export const CustomersList: React.FC = () => {
           </p>
         </div>
 
-        <Button
-          variant="primary"
-          onClick={openNewCustomerModal}
-          style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '10px 20px', borderRadius: '12px', fontWeight: 700 }}
-        >
-          <Plus size={18} />
-          <span>+ Nuevo Cliente</span>
-        </Button>
+        <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
+          {session.admin_capabilities?.['customers.manage.organization'] === true && (
+            <Button
+              variant="secondary"
+              onClick={() => setIsBirthdayPolicyModalOpen(true)}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '10px 16px', borderRadius: '12px', fontWeight: 600 }}
+            >
+              <Cake size={17} />
+              <span>Configurar cortesía de cumpleaños</span>
+            </Button>
+          )}
+          <Button
+            variant="primary"
+            onClick={openNewCustomerModal}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '10px 20px', borderRadius: '12px', fontWeight: 700 }}
+          >
+            <Plus size={18} />
+            <span>+ Nuevo Cliente</span>
+          </Button>
+        </div>
       </div>
 
       {directoryNotice && (
@@ -743,6 +767,7 @@ export const CustomersList: React.FC = () => {
             { key: 'with_orders', label: 'Con Pedidos' },
             { key: 'with_addresses', label: 'Con Domicilio' },
             { key: 'with_tax', label: 'Fiscales' },
+            { key: 'birthdays', label: '🎂 Cumpleañeros del mes' },
           ].map((tab) => {
             const isActive = filterTab === tab.key;
             return (
@@ -770,7 +795,9 @@ export const CustomersList: React.FC = () => {
       </div>
 
       <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '20px', overflow: 'hidden', boxShadow: '0 4px 6px -1px rgba(0,0,0,0.02)' }}>
-        {isLoading ? (
+        {filterTab === 'birthdays' ? (
+          <MonthlyBirthdaysPanel />
+        ) : isLoading ? (
           <div style={{ padding: '60px', textAlign: 'center', color: '#64748b' }}>
             <div style={{ fontSize: '1.8rem', marginBottom: '12px' }}>⏳</div>
             <strong style={{ fontSize: '1.1rem', color: '#0f172a' }}>Cargando catálogo de clientes...</strong>
@@ -1092,32 +1119,34 @@ export const CustomersList: React.FC = () => {
           </div>
         )}
 
-        <div style={{ padding: '14px 20px', background: '#f8fafc', borderTop: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
-          <span style={{ color: '#64748b', fontSize: '0.85rem' }}>
-            Mostrando {totalCount === 0 ? 0 : offset + 1}–{Math.min(offset + pageSize, totalCount)} de {totalCount.toLocaleString('es-MX')} clientes totales
-          </span>
+        {filterTab !== 'birthdays' && (
+          <div style={{ padding: '14px 20px', background: '#f8fafc', borderTop: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
+            <span style={{ color: '#64748b', fontSize: '0.85rem' }}>
+              Mostrando {totalCount === 0 ? 0 : offset + 1}–{Math.min(offset + pageSize, totalCount)} de {totalCount.toLocaleString('es-MX')} clientes totales
+            </span>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <Button
-              variant="secondary"
-              disabled={offset === 0}
-              onClick={() => setOffset(Math.max(0, offset - pageSize))}
-              style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '6px 12px' }}
-            >
-              <ChevronLeft size={16} />
-              <span>Anterior</span>
-            </Button>
-            <Button
-              variant="secondary"
-              disabled={offset + pageSize >= totalCount}
-              onClick={() => setOffset(offset + pageSize)}
-              style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '6px 12px' }}
-            >
-              <span>Siguiente</span>
-              <ChevronRight size={16} />
-            </Button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <Button
+                variant="secondary"
+                disabled={offset === 0}
+                onClick={() => setOffset(Math.max(0, offset - pageSize))}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '6px 12px' }}
+              >
+                <ChevronLeft size={16} />
+                <span>Anterior</span>
+              </Button>
+              <Button
+                variant="secondary"
+                disabled={offset + pageSize >= totalCount}
+                onClick={() => setOffset(offset + pageSize)}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '6px 12px' }}
+              >
+                <span>Siguiente</span>
+                <ChevronRight size={16} />
+              </Button>
+            </div>
           </div>
-        </div>
+        )}
       </div>
 
       <Modal
@@ -1200,6 +1229,24 @@ export const CustomersList: React.FC = () => {
                 </option>
               ))}
             </select>
+          </label>
+
+          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.88rem', color: '#334155', cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={Boolean(customerForm.marketing_opt_in)}
+              onChange={(e) => setCustomerForm({ ...customerForm, marketing_opt_in: e.target.checked })}
+            />
+            <span>Acepta recibir promociones y felicitaciones de cumpleaños</span>
+          </label>
+
+          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.88rem', color: '#334155', cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={Boolean(customerForm.privacy_notice_accepted)}
+              onChange={(e) => setCustomerForm({ ...customerForm, privacy_notice_accepted: e.target.checked })}
+            />
+            <span>Confirmó aviso de privacidad (LFPDPPP)</span>
           </label>
 
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '8px' }}>
@@ -1705,6 +1752,14 @@ export const CustomersList: React.FC = () => {
           </div>
         </div>
       </Modal>
+      <BirthdayPolicyModal
+        isOpen={isBirthdayPolicyModalOpen}
+        onClose={() => setIsBirthdayPolicyModalOpen(false)}
+        onSaved={() => {
+          setDirectoryNotice('Política de cortesía de cumpleaños actualizada.');
+          void queryClient.invalidateQueries({ queryKey: ['admin_customer_birthdays'] });
+        }}
+      />
     </div>
   );
 };

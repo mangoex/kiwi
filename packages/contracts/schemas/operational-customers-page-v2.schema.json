@@ -395,6 +395,37 @@
           ],
           "title": "Birthday Year"
         },
+        "marketing_opt_in": {
+          "default": false,
+          "title": "Marketing Opt In",
+          "type": "boolean"
+        },
+        "marketing_opt_in_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Marketing Opt In At"
+        },
+        "privacy_notice_accepted_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Privacy Notice Accepted At"
+        },
         "customer_type": {
           "title": "Customer Type",
           "type": "string"

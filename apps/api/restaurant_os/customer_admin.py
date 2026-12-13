@@ -31,7 +31,12 @@ from restaurant_os.operations import (
 )
 
 PERMISSION = "customers.manage"
-_HISTORY_TABLES = ("orders", "public_order_intents", "delivery_assignments")
+_HISTORY_TABLES = (
+    "orders",
+    "public_order_intents",
+    "delivery_assignments",
+    "customer_birthday_redemptions",
+)
 
 
 def _clean_branch_id(branch_id: str | None) -> str | None:
@@ -351,6 +356,7 @@ def merge_customers(
             "orders",
             "public_order_intents",
             "delivery_assignments",
+            "customer_birthday_redemptions",
             "phones",
             "addresses",
             "tax_profiles",
@@ -359,6 +365,15 @@ def merge_customers(
         )
     }
     detail: list[dict[str, Any]] = []
+    year_rows: list[Any] = list(
+        session.scalars(
+            sa.select(models.customer_birthday_redemptions.c.redemption_year).where(
+                models.customer_birthday_redemptions.c.customer_id == target_id,
+                models.customer_birthday_redemptions.c.status == "REDEEMED",
+            )
+        )
+    )
+    target_redeemed_years = {int(year) for year in year_rows}
     target_phones = _phones(session, target_id)
     target_active_numbers = {
         p["normalized_number"] for p in target_phones if p.get("status") == "active"
@@ -490,6 +505,16 @@ def merge_customers(
                 fill["birthday_day"] = row["birthday_day"]
                 fill["birthday_month"] = row["birthday_month"]
                 fill["birthday_year"] = row["birthday_year"]
+            if not target.get("marketing_opt_in") and row.get("marketing_opt_in"):
+                fill["marketing_opt_in"] = True
+                if not target.get("marketing_opt_in_at") and row.get("marketing_opt_in_at"):
+                    fill["marketing_opt_in_at"] = row["marketing_opt_in_at"]
+            if (
+                not target.get("privacy_notice_accepted_at")
+                and row.get("privacy_notice_accepted_at")
+                and "privacy_notice_accepted_at" not in fill
+            ):
+                fill["privacy_notice_accepted_at"] = row["privacy_notice_accepted_at"]
 
             detail.append(
                 {
@@ -507,6 +532,34 @@ def merge_customers(
             )
             if dry_run:
                 continue
+
+            source_redemptions = list(
+                session.execute(
+                    sa.select(
+                        models.customer_birthday_redemptions.c.id,
+                        models.customer_birthday_redemptions.c.redemption_year,
+                    ).where(
+                        models.customer_birthday_redemptions.c.customer_id == sid,
+                        models.customer_birthday_redemptions.c.status == "REDEEMED",
+                    )
+                ).mappings()
+            )
+            now_merge = _now()
+            for red_row in source_redemptions:
+                red_year = int(red_row["redemption_year"])
+                if red_year in target_redeemed_years:
+                    session.execute(
+                        models.customer_birthday_redemptions.update()
+                        .where(models.customer_birthday_redemptions.c.id == red_row["id"])
+                        .values(
+                            status="REVERSED",
+                            reversed_at=now_merge,
+                            reversed_by_user_id=actor_id,
+                            reversal_reason="merged_into_customer",
+                        )
+                    )
+                else:
+                    target_redeemed_years.add(red_year)
 
             for name in _HISTORY_TABLES:
                 table = getattr(models, name)

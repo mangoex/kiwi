@@ -575,3 +575,72 @@ compras a crédito informativas y arqueo con fondo retenido/retirado.
 Verificar en `tests/frontend/test_thermal_receipt_printing.mjs` que `formatCashCutTicket` genera un
 ticket legible de <= 42 columnas con métodos de pago, movimientos, compras a crédito informativas,
 fondo que se deja y efectivo retirado.
+
+## TDD-TS-167 Flujo guiado de pedidos, CRM global y cortesía de cumpleaños
+
+PRD-FR-315..322; SDD §75; BDD-FEAT-164 / BDD-SC-847..856. Suite principal en
+`apps/api/tests/test_pos_order_crm_flow.py`, concurrencia/migración PostgreSQL en
+`apps/api/tests/test_pos_order_crm_flow_postgres.py`, y contratos frontend/impresión en
+`tests/frontend/test_pos_order_crm_flow.mjs`, `tests/frontend/test_pos_cashier_capture.mjs` y
+`tests/frontend/test_thermal_receipt_printing.mjs`.
+
+### TDD-TC-517 Unicidad de celular, regla de cumpleaños sin celular y lookup multisucursal
+
+Verificar rechazo `customer_phone_already_exists` ante teléfonos duplicados al crear, editar o
+reactivar; rechazo `customer_birthday_requires_phone` al capturar cumpleaños sin celular; y búsqueda
+compartida vía `GET /api/v1/pos/customers/lookup` desde una sucursal distinta conservando intacto
+el aislamiento por `origin_branch_id` de `GET /api/v2/customers` y guardas de `CORTE-CIEGO-001`.
+
+### TDD-TC-518 Edición inline en POS y consentimiento de promociones
+
+Verificar `PUT /api/v1/customers/{id}/pos-profile` para actualizar nombre, cumpleaños y
+`marketing_opt_in`/`privacy_notice_accepted_at` con permiso `orders.create` desde cualquier sucursal,
+exigiendo `customers.manage` si intenta cambiar un teléfono con identidad móvil vinculada.
+
+### TDD-TC-519 Domicilio ágil y dirección temporal sólo para este pedido
+
+Verificar captura de domicilio con únicamente `alias`, `street`, `exterior_number` y `neighborhood`
+prellenando ciudad/municipio/estado de la sucursal; rechazo de `delivery_address_id` +
+`delivery_address_override` simultáneos; y congelado en `delivery_address_snapshot` (`one_off: true`)
+sin insertar filas en `customer_addresses`.
+
+### TDD-TC-520 Método previsto y cambio exclusivo en domicilio; Para recoger sin pregunta previa
+
+Verificar `delivery_cash_tender` / `delivery_cash_tender_cents` (cálculo exacto de cambio, rechazo si
+`< total_cents` o >2 decimales o fuera de domicilio/efectivo); creación de `takeout` sin método
+previsto; y `showsCheckoutPaymentMethods` en frontend + líneas `CANTIDAD A RECIBIR`/`CAMBIO REPARTIDOR`
+en ticket térmico.
+
+### TDD-TC-521 Pedidos programados integrados y hora aproximada de recolección
+
+Verificar `estimated_pickup_time` (`HH:MM`) exclusivo en `takeout` no programado y reflejo en
+`OrderDetailV2` y formato térmico (`PASA APROX.`); y reutilización del teléfono del cliente en pedidos
+`SCHEDULED`.
+
+### TDD-TC-522 Invariantes de inventario en las tres modalidades
+
+Verificar que `delivery`, `takeout` y `dine-in` reservan inventario al confirmar (`SALE_RESERVATION`),
+no descuentan en borradores `En espera` ni `SCHEDULED`, y devuelven o merman al cancelar según tareas.
+
+### TDD-TC-523 Política de cumpleaños, redención única anual y reversión por cancelación
+
+Verificar CRUD de `organization_birthday_policies`, ventanas `day`/`week`/`month` (incluyendo 29/02 y
+cruce de año), tipos `percent`/`fixed`/`courtesy`/`product`, no acumulación con ajuste manual, bloqueo
+de segundo uso anual (`birthday_courtesy_already_redeemed`), bloqueo en `delete_customer`, manejo en
+`merge_customers` y liberación del beneficio al cancelar la orden (`REVERSED`).
+
+### TDD-TC-524 Reporte mensual de cumpleañeros JSON/CSV y permisos
+
+Verificar `GET /api/v1/customers/birthdays` con filtro de mes y `marketing_opt_in`, neutralización de
+inyección de fórmulas en CSV y rechazo `403` para usuarios sin autorización.
+
+### TDD-TC-525 Historial reciente en POS y repetir pedido con disponibilidad actual
+
+Verificar `GET /api/v1/customers/{id}/recent-orders` con límite acotado, sin fuga financiera agregada,
+marcación de `available_in_branch` y mapeo de carrito en frontend recalculando precios vigentes.
+
+### TDD-TC-526 Migración 0113, bloqueo offline de cortesía y concurrencia PostgreSQL
+
+Verificar roundtrip `upgrade`/`downgrade` de `0113_pos_order_crm_flow` y bloqueo de `downgrade` con
+redenciones existentes; rechazo `birthday_courtesy_requires_online` en `edge-gateway`; y carreras
+concurrentes en PostgreSQL para unicidad de celular y redención única anual de cumpleaños.

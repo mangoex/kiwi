@@ -1349,12 +1349,21 @@ def _execute_canonical_operation(
                 "register_id",
                 "customer_id",
                 "delivery_address_id",
+                "delivery_address_override",
+                "delivery_cash_tender_cents",
+                "estimated_pickup_time",
+                "apply_birthday_courtesy",
                 "payment_method_intent",
                 "driver_id",
                 "adjustment_authorization_id",
             },
             {"lines"},
         )
+        if payload.get("apply_birthday_courtesy"):
+            raise BusinessError(
+                "birthday_courtesy_requires_online",
+                "La cortesía de cumpleaños requiere validación en línea.",
+            )
         return _domain_result(
             operations.create_local_order(
                 session,
@@ -1371,6 +1380,9 @@ def _execute_canonical_operation(
                 adjustment_authorization_id=payload.get("adjustment_authorization_id"),
                 idempotency_key=command["idempotency_key"],
                 commit=False,
+                delivery_address_override=payload.get("delivery_address_override"),
+                delivery_cash_tender_cents=payload.get("delivery_cash_tender_cents"),
+                estimated_pickup_time=payload.get("estimated_pickup_time"),
             )
         )
     if command_type == "amend":

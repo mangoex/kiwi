@@ -41,6 +41,11 @@ interface Customer {
   id: string;
   name: string;
   email?: string;
+  birthday_day?: number | null;
+  birthday_month?: number | null;
+  birthday_year?: number | null;
+  marketing_opt_in?: boolean;
+  privacy_notice_accepted_at?: string | null;
   phones: CustomerPhone[];
   addresses: CustomerAddress[];
   tax_profile?: TaxProfile;
@@ -63,7 +68,16 @@ const formatMoney = (cents: number): string => {
   return (cents / 100).toLocaleString('es-MX', { style: 'currency', currency: 'MXN' });
 };
 
-const emptyCustomer = { name: '', email: '', phone: '' };
+const emptyCustomer = {
+  name: '',
+  email: '',
+  phone: '',
+  birthday_day: '',
+  birthday_month: '',
+  birthday_year: '',
+  marketing_opt_in: false,
+  privacy_notice_accepted: false,
+};
 const emptyAddress = {
   alias: 'Casa',
   street: '',
@@ -71,9 +85,9 @@ const emptyAddress = {
   interior_number: '',
   neighborhood: '',
   postal_code: '',
-  city: 'Mazatlán',
-  municipality: 'Mazatlán',
-  state: 'Sinaloa',
+  city: '',
+  municipality: '',
+  state: '',
   notes: '',
   is_default: false,
 };
@@ -159,6 +173,11 @@ const Customers = () => {
       name: customer.name,
       email: customer.email || '',
       phone: primaryPhone,
+      birthday_day: customer.birthday_day ? String(customer.birthday_day) : '',
+      birthday_month: customer.birthday_month ? String(customer.birthday_month) : '',
+      birthday_year: customer.birthday_year ? String(customer.birthday_year) : '',
+      marketing_opt_in: Boolean(customer.marketing_opt_in),
+      privacy_notice_accepted: Boolean(customer.privacy_notice_accepted_at),
     });
     setError('');
     setCustomerModal(true);
@@ -166,6 +185,8 @@ const Customers = () => {
 
   const saveCustomer = async () => {
     setSaving(true);
+    setError('');
+    const hasBirthday = Boolean(customerForm.birthday_day.trim() && customerForm.birthday_month.trim());
     try {
       if (editingCustomer) {
         await fetchApi(`/customers/${editingCustomer.id}`, {
@@ -174,6 +195,11 @@ const Customers = () => {
             branch_id: branchId,
             name: customerForm.name.trim(),
             email: customerForm.email.trim() || null,
+            birthday_day: customerForm.birthday_day.trim() ? Number(customerForm.birthday_day) : null,
+            birthday_month: customerForm.birthday_month.trim() ? Number(customerForm.birthday_month) : null,
+            birthday_year: customerForm.birthday_year.trim() ? Number(customerForm.birthday_year) : null,
+            marketing_opt_in: customerForm.marketing_opt_in,
+            privacy_notice_accepted: customerForm.privacy_notice_accepted,
           }),
         });
       } else {
@@ -186,6 +212,17 @@ const Customers = () => {
             phones: customerForm.phone.trim()
               ? [{ number: customerForm.phone.trim(), is_primary: true, whatsapp_enabled: true }]
               : [],
+            ...(hasBirthday
+              ? {
+                  birthday_day: Number(customerForm.birthday_day),
+                  birthday_month: Number(customerForm.birthday_month),
+                  birthday_year: customerForm.birthday_year.trim()
+                    ? Number(customerForm.birthday_year)
+                    : null,
+                }
+              : {}),
+            marketing_opt_in: customerForm.marketing_opt_in,
+            privacy_notice_accepted: customerForm.privacy_notice_accepted,
           }),
         });
       }
@@ -203,10 +240,24 @@ const Customers = () => {
   const saveAddress = async () => {
     if (!addressCustomer) return;
     setSaving(true);
+    setError('');
     try {
       await fetchApi(`/customers/${addressCustomer.id}/addresses`, {
         method: 'POST',
-        body: JSON.stringify({ branch_id: branchId, ...addressForm }),
+        body: JSON.stringify({
+          branch_id: branchId,
+          alias: addressForm.alias.trim() || 'Casa',
+          street: addressForm.street.trim(),
+          exterior_number: addressForm.exterior_number.trim(),
+          ...(addressForm.interior_number.trim() ? { interior_number: addressForm.interior_number.trim() } : {}),
+          neighborhood: addressForm.neighborhood.trim(),
+          ...(addressForm.postal_code.trim() ? { postal_code: addressForm.postal_code.trim() } : {}),
+          ...(addressForm.city.trim() ? { city: addressForm.city.trim() } : {}),
+          ...(addressForm.municipality.trim() ? { municipality: addressForm.municipality.trim() } : {}),
+          ...(addressForm.state.trim() ? { state: addressForm.state.trim() } : {}),
+          ...(addressForm.notes.trim() ? { notes: addressForm.notes.trim() } : {}),
+          is_default: addressForm.is_default,
+        }),
       });
       setAddressCustomer(null);
       setAddressForm(emptyAddress);
@@ -632,6 +683,56 @@ const Customers = () => {
             />
           </label>
 
+          <fieldset style={{ border: '1px solid #cbd5e1', borderRadius: 8, padding: 10 }}>
+            <legend style={{ fontSize: '0.82rem', fontWeight: 600 }}>Cumpleaños (año opcional)</legend>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1.4fr', gap: 8 }}>
+              <Input
+                type="number"
+                min={1}
+                max={31}
+                placeholder="Día"
+                value={customerForm.birthday_day}
+                onChange={(e) => setCustomerForm({ ...customerForm, birthday_day: e.target.value })}
+              />
+              <Input
+                type="number"
+                min={1}
+                max={12}
+                placeholder="Mes"
+                value={customerForm.birthday_month}
+                onChange={(e) => setCustomerForm({ ...customerForm, birthday_month: e.target.value })}
+              />
+              <Input
+                type="number"
+                min={1900}
+                max={new Date().getFullYear()}
+                placeholder="Año (opcional)"
+                value={customerForm.birthday_year}
+                onChange={(e) => setCustomerForm({ ...customerForm, birthday_year: e.target.value })}
+              />
+            </div>
+          </fieldset>
+
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.85rem' }}>
+            <input
+              type="checkbox"
+              checked={customerForm.marketing_opt_in}
+              onChange={(e) => setCustomerForm({ ...customerForm, marketing_opt_in: e.target.checked })}
+            />
+            <span>Acepta recibir promociones y cortesía de cumpleaños</span>
+          </label>
+
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.85rem' }}>
+            <input
+              type="checkbox"
+              checked={customerForm.privacy_notice_accepted}
+              onChange={(e) => setCustomerForm({ ...customerForm, privacy_notice_accepted: e.target.checked })}
+            />
+            <span>Aceptó aviso de privacidad (LFPDPPP)</span>
+          </label>
+
+          {error && <p role="alert" style={{ color: '#b91c1c', fontSize: '0.84rem', margin: 0 }}>{error}</p>}
+
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '16px' }}>
             <Button variant="secondary" onClick={() => setCustomerModal(false)}>
               Cancelar
@@ -656,18 +757,18 @@ const Customers = () => {
         <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', paddingTop: '6px' }}>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
             <label style={{ display: 'grid', gap: '4px' }}>
-              <span style={{ fontWeight: 600, fontSize: '0.85rem', color: '#334155' }}>Alias (Ej. Casa, Trabajo)</span>
+              <span style={{ fontWeight: 600, fontSize: '0.85rem', color: '#334155' }}>Alias (Ej. Casa, Oficina, Otro)</span>
               <Input
                 value={addressForm.alias}
                 onChange={(e) => setAddressForm({ ...addressForm, alias: e.target.value })}
               />
             </label>
             <label style={{ display: 'grid', gap: '4px' }}>
-              <span style={{ fontWeight: 600, fontSize: '0.85rem', color: '#334155' }}>Código Postal</span>
+              <span style={{ fontWeight: 600, fontSize: '0.85rem', color: '#334155' }}>Código Postal (opcional)</span>
               <Input
                 value={addressForm.postal_code}
                 onChange={(e) => setAddressForm({ ...addressForm, postal_code: e.target.value })}
-                placeholder="82000"
+                placeholder="80000"
               />
             </label>
           </div>

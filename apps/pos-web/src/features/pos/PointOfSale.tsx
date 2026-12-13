@@ -53,7 +53,25 @@ import {
   parseCartQuantity,
   requiredGroupsFirst,
   requiresCheckoutPaymentMethod,
+  showsCheckoutPaymentMethods,
 } from './cashierCapture';
+import {
+  canSwitchOrderModePreservingCart,
+  formatDeliveryChangePreview,
+  getOrderFlowStage,
+  isValidPickupTime,
+  mapRecentOrderToCart,
+  normalizeTenDigitPhone,
+  resetFieldsOnOrderModeChange,
+  shouldShowClosingActions,
+  type OneOffDeliveryAddress,
+  type PosBirthdayStatus,
+  type PosOrderMode,
+  type PosRecentOrder,
+} from './posOrderFlow';
+import { OrderModeStartPanel, type PanelPosCustomer } from './OrderModeStartPanel';
+import { CustomerInlineEditModal } from './CustomerInlineEditModal';
+import { CustomerRecentOrdersModal } from './CustomerRecentOrdersModal';
 import { CashTenderFields } from './CashTenderFields';
 import { useCashTenderPreview } from './useCashTenderPreview';
 import {
@@ -159,6 +177,10 @@ interface OrderQuote {
   subtotal_cents: number;
   adjustment_cents: number;
   adjustment_reason: string | null;
+  birthday_courtesy_applied?: boolean;
+  birthday_discount_cents?: number;
+  delivery_cash_tender_cents?: number | null;
+  delivery_change_cents?: number | null;
   tax_cents: number | null;
   total_cents: number;
 }
@@ -237,17 +259,12 @@ interface PosCustomerAddress {
   status: string;
 }
 
-interface PosCustomer {
-  id: string;
-  name: string;
-  addresses: PosCustomerAddress[];
-  legacy_address_reference?: string | null;
-  phones?: { captured_number?: string; normalized_number?: string }[];
-}
+type PosCustomer = PanelPosCustomer;
 
-interface PosCustomerPage {
+interface PosCustomerLookupResponse {
+  branch_id: string;
+  exact_match?: PosCustomer | null;
   items: PosCustomer[];
-  total: number;
 }
 
 interface DeliveryDriver {
@@ -261,10 +278,11 @@ type CustomerLookupStatus = 'idle' | 'searching' | 'found' | 'not-found' | 'erro
 type BrowserSpeechRecognition = { lang: string; interimResults: boolean; continuous: boolean; onresult: ((event: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null; onend: (() => void) | null; onerror: ((event: { error?: string }) => void) | null; start: () => void; stop: () => void; };
 type BrowserSpeechRecognitionConstructor = new () => BrowserSpeechRecognition;
 
-const ORDER_TYPES = [
-  { value: 'takeout', label: 'Recoger en caja' },
-  { value: 'delivery', label: 'Domicilio' },
-] as const;
+const ORDER_TYPES: ReadonlyArray<{ value: PosOrderMode; label: string }> = [
+  { value: 'delivery', label: 'A domicilio' },
+  { value: 'takeout', label: 'Para recoger' },
+  { value: 'dine-in', label: 'En tienda' },
+];
 
 const PAYMENT_METHODS = [
   { value: 'cash', label: 'Efectivo', description: 'Pago en caja', icon: Banknote },
@@ -471,7 +489,15 @@ const PointOfSale = () => {
   const [confirmedCashTender, setConfirmedCashTender] = useState<{ receivedCents: number; changeCents: number } | null>(null);
   const [confirmedReceiptOpen, setConfirmedReceiptOpen] = useState(false);
   const [autoPrintStatus, setAutoPrintStatus] = useState('');
-  const [orderType, setOrderType] = useState('takeout');
+  const [orderType, setOrderType] = useState<PosOrderMode>('takeout');
+  const [orderModeSelected, setOrderModeSelected] = useState(false);
+  const [estimatedPickupTime, setEstimatedPickupTime] = useState('');
+  const [deliveryCashTender, setDeliveryCashTender] = useState('');
+  const [deliveryAddressOverride, setDeliveryAddressOverride] = useState<OneOffDeliveryAddress | null>(null);
+  const [applyBirthdayCourtesy, setApplyBirthdayCourtesy] = useState(false);
+  const [inlineEditCustomerOpen, setInlineEditCustomerOpen] = useState(false);
+  const [recentOrdersOpen, setRecentOrdersOpen] = useState(false);
+  const [recentRepeatNotice, setRecentRepeatNotice] = useState('');
   const [isScheduled, setIsScheduled] = useState(false);
   const [scheduledDate, setScheduledDate] = useState(() => new Date().toLocaleDateString('en-CA'));
   const [scheduledTime, setScheduledTime] = useState('');
@@ -489,6 +515,13 @@ const PointOfSale = () => {
   const [customerSearchError, setCustomerSearchError] = useState('');
   const [newCustomerName, setNewCustomerName] = useState('');
   const [newCustomerEmail, setNewCustomerEmail] = useState('');
+  const [newCustomerBirthdayDay, setNewCustomerBirthdayDay] = useState('');
+  const [newCustomerBirthdayMonth, setNewCustomerBirthdayMonth] = useState('');
+  const [newCustomerBirthdayYear, setNewCustomerBirthdayYear] = useState('');
+  const [newCustomerMarketingOptIn, setNewCustomerMarketingOptIn] = useState(false);
+  const [newCustomerPrivacyAccepted, setNewCustomerPrivacyAccepted] = useState(false);
+  const [takeoutWantsLoyalty, setTakeoutWantsLoyalty] = useState(false);
+  const [dineInWantsLoyalty, setDineInWantsLoyalty] = useState(false);
   const [creatingCustomer, setCreatingCustomer] = useState(false);
   const [createCustomerError, setCreateCustomerError] = useState('');
   const [isCourtesyModalOpen, setIsCourtesyModalOpen] = useState(false);
@@ -558,6 +591,8 @@ const PointOfSale = () => {
           ...(splitCashLegsPresent && receivedCash.trim() ? { received_cash: receivedCash } : {}),
           adjustment_authorization_id: adjustmentAuthorizationId || undefined,
           order_type: orderType,
+          customer_id: selectedCustomer?.id || undefined,
+          apply_birthday_courtesy: applyBirthdayCourtesy && !editingOrder && !localOrderConfig ? true : undefined,
         }
         : null)
       : (paymentMethod === 'cash' && receivedCash.trim()
@@ -566,6 +601,8 @@ const PointOfSale = () => {
           lines: buildOrderLines(cart),
           received_cash: receivedCash,
           adjustment_authorization_id: adjustmentAuthorizationId || undefined,
+          customer_id: selectedCustomer?.id || undefined,
+          apply_birthday_courtesy: applyBirthdayCourtesy && !editingOrder && !localOrderConfig ? true : undefined,
         }
         : null))
     : null;
@@ -666,9 +703,12 @@ const PointOfSale = () => {
           body: JSON.stringify({
             branch_id: branchId,
             lines: editingOrder ? buildOrderLines(cart).map((line) => ({ ...line, source_line_id: line.source_line_id ?? null })) : buildOrderLines(cart),
+            customer_id: selectedCustomer?.id || undefined,
             adjustment_authorization_id: adjustmentAuthorizationId || undefined,
+            apply_birthday_courtesy: applyBirthdayCourtesy && !editingOrder && !localOrderConfig ? true : undefined,
             order_type: orderType,
             delivery_selection: orderType === 'delivery' ? deliverySelection : undefined,
+            delivery_cash_tender: orderType === 'delivery' && !isScheduled && paymentMethod === 'cash' && deliveryCashTender.trim() ? deliveryCashTender.trim() : undefined,
             order_id: editingOrder?.id,
           }),
         });
@@ -681,6 +721,17 @@ const PointOfSale = () => {
           setAdjustmentAuthorizationId(null);
           setCourtesyReason('');
         }
+        if (
+          applyBirthdayCourtesy
+          && error instanceof ApiError
+          && (
+            error.code === 'birthday_courtesy_adjustment_conflict'
+            || error.code === 'birthday_courtesy_already_redeemed'
+            || error.code === 'birthday_courtesy_not_eligible'
+          )
+        ) {
+          setApplyBirthdayCourtesy(false);
+        }
         setOrderQuote(null);
         setQuoteState('error');
         setQuoteError(
@@ -692,7 +743,7 @@ const PointOfSale = () => {
       window.clearTimeout(timeout);
       controller.abort();
     };
-  }, [adjustmentAuthorizationId, branchId, cart, orderType, deliverySelection, deliveryQuoteRefresh, editingOrder?.id, session?.user.id, operationalConfig?.gatewayUrl, operationalConfig?.deviceId]);
+  }, [adjustmentAuthorizationId, applyBirthdayCourtesy, branchId, cart, orderType, isScheduled, paymentMethod, deliveryCashTender, deliverySelection, deliveryQuoteRefresh, editingOrder?.id, selectedCustomer?.id, session?.user.id, operationalConfig?.gatewayUrl, operationalConfig?.deviceId]);
 
   useEffect(() => {
     if (!orderQuote?.delivery_quote_reference || checkoutState === 'submitting') return;
@@ -721,15 +772,25 @@ const PointOfSale = () => {
     phones: selectedCustomer.phones?.map((phone) => ({ captured_number: phone.captured_number, normalized_number: phone.normalized_number })),
   } : null;
   const drafts = useCashierDrafts<CartItem>(draftScope, !editOrderId && sessionState.status === 'ok',
-    { cart, ownerName, orderType: orderType as 'dine-in' | 'takeout' | 'delivery', paymentMethod,
+    { cart, ownerName, orderType, paymentMethod,
       customerId: selectedCustomer?.id || '', addressId: selectedAddressId, driverId: selectedDriverId, customer: draftCustomer,
       deliverySelection,
+      orderModeSelected,
+      estimatedPickupTime,
+      deliveryCashTender,
+      deliveryAddressOverride,
+      applyBirthdayCourtesy,
       requiresAdjustmentReview: Boolean(adjustmentAuthorizationId) },
     (draft) => {
       clearCustomer(); setAvailableDrivers([]); setModifierProduct(null); setExtraModalOpen(false); setLineEditor(null);
       setCart(draft?.cart || []); setOwnerName(draft?.ownerName || ''); setOrderType(draft?.orderType || 'takeout');
+      setOrderModeSelected(Boolean(draft && (draft.orderModeSelected || draft.cart.length > 0)));
       setPaymentMethod(draft?.paymentMethod || null); setReceivedCash(''); setSelectedCustomer(draft?.customer || null);
       setSelectedAddressId(draft?.addressId || ''); setSelectedDriverId(draft?.driverId || '');
+      setEstimatedPickupTime(draft?.estimatedPickupTime || '');
+      setDeliveryCashTender(draft?.deliveryCashTender || '');
+      setDeliveryAddressOverride(draft?.deliveryAddressOverride ?? null);
+      setApplyBirthdayCourtesy(Boolean(draft?.applyBirthdayCourtesy));
       setDeliverySelection(deliverySelectionFromDraft(draft?.deliverySelection));
       setCustomerPhone(draft?.customer?.phones?.[0]?.captured_number || '');
       setAdjustmentAuthorizationId(null); setCourtesyReason(''); setPaymentOpen(false);
@@ -985,7 +1046,8 @@ const PointOfSale = () => {
         setDeliverySelection(deliverySelectionFromDraft(order.delivery_charge?.selection));
         setCart(restored);
         setOwnerName(order.owner_name || '');
-        setOrderType(order.order_type);
+        setOrderType((order.order_type as PosOrderMode) || 'takeout');
+        setOrderModeSelected(true);
         setPaymentMethod(order.payment_method_intent || null);
       })
       .catch((error) => {
@@ -1004,10 +1066,76 @@ const PointOfSale = () => {
     }
   }, [orderType]);
 
-  // Búsqueda exacta por teléfono con debounce y AbortController
+  const selectOrderMode = useCallback((nextMode: PosOrderMode) => {
+    if (editingOrder || !canSwitchOrderModePreservingCart()) return;
+    setOrderModeSelected(true);
+    setOrderType((prevMode) => {
+      if (prevMode === nextMode) return prevMode;
+      const updated = resetFieldsOnOrderModeChange(nextMode, {
+        paymentMethod,
+        isScheduled,
+        deliveryCashTender,
+        deliveryAddressOverride,
+        selectedDriverId,
+        estimatedPickupTime,
+      });
+      setPaymentMethod(updated.paymentMethod);
+      setIsScheduled(updated.isScheduled);
+      setDeliveryCashTender(updated.deliveryCashTender);
+      setDeliveryAddressOverride(updated.deliveryAddressOverride);
+      setSelectedDriverId(updated.selectedDriverId);
+      setEstimatedPickupTime(updated.estimatedPickupTime);
+      return updated.orderType;
+    });
+    setShowAddressForm(false);
+    setScheduleError('');
+  }, [editingOrder, paymentMethod, isScheduled, deliveryCashTender, deliveryAddressOverride, selectedDriverId, estimatedPickupTime]);
+
+  const selectCustomer = useCallback((customer: PosCustomer) => {
+    setSelectedCustomer(customer);
+    setOwnerName(customer.name || '');
+    setDeliveryAddressOverride(null);
+    setApplyBirthdayCourtesy(false);
+    setSearchResults([]);
+    setCustomerLookupStatus('idle');
+    setNewCustomerName('');
+    setNewCustomerEmail('');
+    setNewCustomerBirthdayDay('');
+    setNewCustomerBirthdayMonth('');
+    setNewCustomerBirthdayYear('');
+    setNewCustomerMarketingOptIn(false);
+    setNewCustomerPrivacyAccepted(false);
+    setCreateCustomerError('');
+    setShowAddressForm(false);
+    const activeAddresses = (customer.addresses || []).filter((a) => a.status === 'active');
+    const defaultAddr = activeAddresses.find((a) => a.is_default);
+    if (defaultAddr) {
+      setSelectedAddressId(defaultAddr.id);
+    } else if (activeAddresses.length === 1) {
+      setSelectedAddressId(activeAddresses[0].id);
+    } else {
+      setSelectedAddressId('');
+    }
+  }, []);
+
+  const handleCustomerInlineUpdated = useCallback((updated: PosCustomer) => {
+    setSelectedCustomer((prev) => ({
+      ...(prev || {}),
+      ...updated,
+      addresses: updated.addresses || prev?.addresses || [],
+    }));
+    setOwnerName(updated.name || '');
+    if (!updated.birthday_status?.eligible) {
+      setApplyBirthdayCourtesy(false);
+    }
+  }, []);
+
+  // Búsqueda exacta por teléfono compartido entre sucursales (/pos/customers/lookup)
   useEffect(() => {
     const phone = validMexicanPhone(customerPhone);
-    if (!branchId || !phone) {
+    const lookupActiveForMode =
+      orderType === 'delivery' || orderType === 'takeout' || (orderType === 'dine-in' && dineInWantsLoyalty);
+    if (!branchId || !phone || !lookupActiveForMode || selectedCustomer) {
       searchControllerRef.current?.abort();
       setSearchResults([]);
       setCustomerLookupStatus('idle');
@@ -1023,13 +1151,16 @@ const PointOfSale = () => {
       const params = new URLSearchParams({
         branch_id: branchId,
         phone,
-        limit: '20',
       });
-      fetchApi<PosCustomerPage>(`/customers?${params.toString()}`, {
+      fetchApi<PosCustomerLookupResponse>(`/pos/customers/lookup?${params.toString()}`, {
         signal: controller.signal,
       })
-        .then((page) => {
-          const items = page.items || [];
+        .then((res) => {
+          const items = res.items || [];
+          if (res.exact_match) {
+            selectCustomer(res.exact_match);
+            return;
+          }
           if (items.length === 1) {
             selectCustomer(items[0]);
             return;
@@ -1047,38 +1178,26 @@ const PointOfSale = () => {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [customerPhone, branchId]);
-
-  const selectCustomer = useCallback((customer: PosCustomer) => {
-    setSelectedCustomer(customer);
-    setOwnerName(customer.name || '');
-    setSearchResults([]);
-    setCustomerLookupStatus('idle');
-    setNewCustomerName('');
-    setNewCustomerEmail('');
-    setCreateCustomerError('');
-    setShowAddressForm(false);
-    // Seleccionar domicilio predeterminado o el único activo
-    const activeAddresses = (customer.addresses || []).filter((a) => a.status === 'active');
-    const defaultAddr = activeAddresses.find((a) => a.is_default);
-    if (defaultAddr) {
-      setSelectedAddressId(defaultAddr.id);
-    } else if (activeAddresses.length === 1) {
-      setSelectedAddressId(activeAddresses[0].id);
-    } else {
-      setSelectedAddressId('');
-    }
-  }, []);
+  }, [customerPhone, branchId, orderType, dineInWantsLoyalty, selectedCustomer, selectCustomer]);
 
   const clearCustomer = useCallback(() => {
     setSelectedCustomer(null);
     setOwnerName('');
     setSelectedAddressId('');
+    setDeliveryAddressOverride(null);
+    setApplyBirthdayCourtesy(false);
     setCustomerPhone('');
     setSearchResults([]);
     setCustomerLookupStatus('idle');
     setNewCustomerName('');
     setNewCustomerEmail('');
+    setNewCustomerBirthdayDay('');
+    setNewCustomerBirthdayMonth('');
+    setNewCustomerBirthdayYear('');
+    setNewCustomerMarketingOptIn(false);
+    setNewCustomerPrivacyAccepted(false);
+    setTakeoutWantsLoyalty(false);
+    setDineInWantsLoyalty(false);
     setCreateCustomerError('');
     setShowAddressForm(false);
   }, []);
@@ -1122,10 +1241,24 @@ const PointOfSale = () => {
   })();
 
   const registerCustomer = async () => {
-    const phone = validMexicanPhone(customerPhone);
+    const phone = normalizeTenDigitPhone(customerPhone);
     const name = newCustomerName.trim();
     if (!phone || !name || !branchId) {
-      setCreateCustomerError('Captura un teléfono válido y el nombre del cliente.');
+      setCreateCustomerError('Captura un celular válido de 10 dígitos y el nombre completo.');
+      return;
+    }
+    const wantsBirthday =
+      orderType === 'delivery' ||
+      (orderType === 'takeout' && takeoutWantsLoyalty) ||
+      (orderType === 'dine-in' && dineInWantsLoyalty);
+    const hasDay = Boolean(newCustomerBirthdayDay.trim());
+    const hasMonth = Boolean(newCustomerBirthdayMonth.trim());
+    if (orderType === 'delivery' && (!hasDay || !hasMonth)) {
+      setCreateCustomerError('En domicilio, el día y mes de cumpleaños son obligatorios.');
+      return;
+    }
+    if (wantsBirthday && hasDay !== hasMonth) {
+      setCreateCustomerError('Captura día y mes completos del cumpleaños.');
       return;
     }
     setCreatingCustomer(true);
@@ -1137,15 +1270,41 @@ const PointOfSale = () => {
           branch_id: branchId,
           name,
           email: newCustomerEmail.trim() || undefined,
-          phones: [{ number: phone, is_primary: true, type: 'mobile' }],
+          phones: [{ number: phone, is_primary: true, whatsapp_enabled: true }],
+          ...(wantsBirthday && hasDay && hasMonth
+            ? {
+                birthday_day: Number(newCustomerBirthdayDay),
+                birthday_month: Number(newCustomerBirthdayMonth),
+                birthday_year: newCustomerBirthdayYear.trim()
+                  ? Number(newCustomerBirthdayYear)
+                  : null,
+              }
+            : {}),
+          marketing_opt_in: wantsBirthday ? newCustomerMarketingOptIn : false,
+          privacy_notice_accepted: wantsBirthday ? newCustomerPrivacyAccepted : false,
         }),
       });
-      selectCustomer(customer);
+      let enrichedCustomer: PosCustomer = customer;
+      try {
+        const lookup = await fetchApi<PosCustomerLookupResponse>(
+          `/pos/customers/lookup?branch_id=${encodeURIComponent(branchId)}&phone=${encodeURIComponent(phone)}`,
+        );
+        if (lookup.exact_match) {
+          enrichedCustomer = lookup.exact_match;
+        }
+      } catch {
+        // Fallback cleanly to freshly created profile if lookup enrichment fails transiently.
+      }
+      selectCustomer(enrichedCustomer);
       if (orderType === 'delivery') setShowAddressForm(true);
     } catch (err) {
-      setCreateCustomerError(
-        err instanceof ApiError ? err.message : 'No se pudo registrar al cliente.',
-      );
+      if (err instanceof ApiError && err.code === 'customer_phone_already_exists') {
+        setCreateCustomerError('Ya existe un cliente activo con ese celular.');
+      } else {
+        setCreateCustomerError(
+          err instanceof ApiError ? err.message : 'No se pudo registrar al cliente.',
+        );
+      }
     } finally {
       setCreatingCustomer(false);
     }
@@ -1358,7 +1517,10 @@ const PointOfSale = () => {
     }
     if (assistedDraft.customer_name) setOwnerName(assistedDraft.customer_name);
     if (assistedDraft.phone) setCustomerPhone(assistedDraft.phone);
-    if (assistedDraft.order_type) setOrderType(assistedDraft.order_type);
+    if (assistedDraft.order_type) {
+      setOrderType(assistedDraft.order_type as PosOrderMode);
+      setOrderModeSelected(true);
+    }
     resolved.forEach(({ line, product }) => {
       const comments = line.selected_options.filter((option) => option.kind === 'comment')
         .map((option) => ({ id: option.option_id, text: option.option_name }));
@@ -1711,6 +1873,25 @@ const PointOfSale = () => {
       return;
     }
 
+    const deliveryChangePreviewNow = formatDeliveryChangePreview(
+      deliveryCashTender,
+      orderQuote?.total_cents ?? 0,
+    );
+    if (
+      !schedulingNow &&
+      orderType === 'delivery' &&
+      paymentMethod === 'cash' &&
+      deliveryCashTender.trim() &&
+      !deliveryChangePreviewNow.valid
+    ) {
+      alert(deliveryChangePreviewNow.error || 'Monto de efectivo a recibir inválido.');
+      return;
+    }
+    if (!schedulingNow && orderType === 'takeout' && !isValidPickupTime(estimatedPickupTime)) {
+      alert('La hora aproximada de recolección debe tener formato HH:MM.');
+      return;
+    }
+
     const scheduledIso = schedulingNow
       ? new Date(`${scheduledDate}T${scheduledTime}:00`).toISOString()
       : undefined;
@@ -1719,8 +1900,24 @@ const PointOfSale = () => {
       owner_name: ownerName || 'Cliente General',
       customer_id: selectedCustomer?.id || undefined,
       customer_phone: schedulingNow ? effectiveScheduledPhone : undefined,
-      delivery_address_id: selectedAddressId || undefined,
-      payment_method_intent: schedulingNow || orderType === 'dine-in' ? undefined : (paymentMethod || undefined),
+      delivery_address_id:
+        orderType === 'delivery' && !deliveryAddressOverride
+          ? (selectedAddressId || undefined)
+          : undefined,
+      delivery_address_override:
+        orderType === 'delivery' && deliveryAddressOverride
+          ? deliveryAddressOverride
+          : undefined,
+      payment_method_intent:
+        schedulingNow || orderType !== 'delivery' ? undefined : (paymentMethod || undefined),
+      delivery_cash_tender:
+        !schedulingNow && orderType === 'delivery' && paymentMethod === 'cash' && deliveryCashTender.trim()
+          ? deliveryCashTender.trim()
+          : undefined,
+      estimated_pickup_time:
+        !schedulingNow && orderType === 'takeout' && estimatedPickupTime.trim()
+          ? estimatedPickupTime.trim()
+          : undefined,
       driver_id: !schedulingNow && orderType === 'delivery' && selectedDriverId ? selectedDriverId : undefined,
       order_type: schedulingNow && orderType === 'dine-in' ? 'takeout' : orderType,
       delivery_selection: orderType === 'delivery' ? deliverySelection : undefined,
@@ -1728,6 +1925,8 @@ const PointOfSale = () => {
       branch_id: branchId || undefined,
       register_id: registerId,
       adjustment_authorization_id: adjustmentAuthorizationId || undefined,
+      apply_birthday_courtesy:
+        !editingOrder && !localOrderConfig && applyBirthdayCourtesy ? true : undefined,
       scheduled_for: scheduledIso,
       lines: buildOrderLines(cart),
     };
@@ -1810,10 +2009,20 @@ const PointOfSale = () => {
           selectedCustomer?.phones?.[0]?.normalized_number ||
           customerPhone ||
           null,
-        delivery_address: selectedAddr?.street || null,
-        colonia: selectedAddr?.neighborhood || null,
+        delivery_address: deliveryAddressOverride
+          ? `${deliveryAddressOverride.street} ${deliveryAddressOverride.exterior_number}`
+          : (selectedAddr?.street || null),
+        colonia: deliveryAddressOverride?.neighborhood || selectedAddr?.neighborhood || null,
         order_type: orderType,
         driver_name: selectedDriverObj?.name || null,
+        estimated_pickup_time:
+          !schedulingNow && orderType === 'takeout' && estimatedPickupTime.trim()
+            ? estimatedPickupTime.trim()
+            : null,
+        delivery_cash_tender_cents: orderQuote?.delivery_cash_tender_cents ?? null,
+        delivery_change_cents: orderQuote?.delivery_change_cents ?? null,
+        birthday_courtesy_applied: orderQuote?.birthday_courtesy_applied,
+        birthday_discount_cents: orderQuote?.birthday_discount_cents ?? null,
         subtotal_cents: orderQuote?.subtotal_cents ?? undefined,
         tax_cents: orderQuote?.tax_cents ?? undefined,
         total_cents: orderQuote?.total_cents || totalVal,
@@ -1898,7 +2107,8 @@ const PointOfSale = () => {
         setConfirmedCashTender(null);
         setAutoPrintStatus('');
         setConfirmation({ id: orderData.id, folio: orderData.folio, paid: false, scheduledFor: scheduledIso });
-        setCart([]); setOrderType('takeout');
+        setCart([]); setOrderType('takeout'); setOrderModeSelected(false);
+        setEstimatedPickupTime(''); setDeliveryCashTender('');
         setIsScheduled(false);
         setScheduledTime('');
         setScheduledPhone('');
@@ -1924,7 +2134,8 @@ const PointOfSale = () => {
         clearPendingCheckout(checkoutIntent.key);
         checkoutIntentRef.current = null;
         setConfirmation({ id: orderData.id, folio: orderData.folio, paid: false });
-        setCart([]); setOrderType('takeout');
+        setCart([]); setOrderType('takeout'); setOrderModeSelected(false);
+        setEstimatedPickupTime(''); setDeliveryCashTender('');
         setDeliverySelection({ mode: 'AUTO' });
         setAdjustmentAuthorizationId(null);
         setCourtesyReason('');
@@ -1974,7 +2185,9 @@ const PointOfSale = () => {
         const msg = payErr instanceof ApiError ? payErr.message : 'Error desconocido';
         if (paymentWasDefinitelyRejected(payErr)) {
           drafts.clearActive(); clearPendingCheckout(checkoutIntent.key); checkoutIntentRef.current = null;
-          setCart([]); setOrderType('takeout'); setPaymentOpen(false); setPaymentMethod(null); setReceivedCash('');
+          setCart([]); setOrderType('takeout'); setOrderModeSelected(false);
+          setEstimatedPickupTime(''); setDeliveryCashTender('');
+          setPaymentOpen(false); setPaymentMethod(null); setReceivedCash('');
           setSplitMode(false); setSplitDrafts(createDefaultSplitDrafts()); clearCustomer();
           setConfirmation({ id: orderData.id, folio: orderData.folio, paid: false, warning: `El cobro fue rechazado: ${msg}. Abre este pedido en Pedidos para revisar su pago. No crees otra venta.` });
           setCheckoutState('idle'); return;
@@ -1996,7 +2209,8 @@ const PointOfSale = () => {
       drafts.clearActive();
       clearPendingCheckout(checkoutIntent.key);
       checkoutIntentRef.current = null;
-      setCart([]); setOrderType('takeout');
+      setCart([]); setOrderType('takeout'); setOrderModeSelected(false);
+      setEstimatedPickupTime(''); setDeliveryCashTender('');
       setAdjustmentAuthorizationId(null);
       setCourtesyReason('');
       setPaymentOpen(false);
@@ -2028,6 +2242,8 @@ const PointOfSale = () => {
   const totalCents = orderQuote?.total_cents ?? 0;
   const subtotalCents = orderQuote?.subtotal_cents ?? 0;
   const effectiveCourtesyCents = orderQuote?.adjustment_cents ?? 0;
+  const birthdayDiscountCents = orderQuote?.birthday_discount_cents ?? 0;
+  const deliveryChangePreview = formatDeliveryChangePreview(deliveryCashTender, totalCents);
 
   const handleApplyCourtesy = async () => {
     if (editingOrder) return;
@@ -2058,6 +2274,7 @@ const PointOfSale = () => {
           },
         }),
       });
+      setApplyBirthdayCourtesy(false);
       setAdjustmentAuthorizationId(authorization.authorization_id);
       setOrderQuote(authorization.quote);
       setQuoteState('ready');
@@ -2081,13 +2298,53 @@ const PointOfSale = () => {
     setPinError('');
   };
 
+  const repeatRecentOrder = (recentOrder: PosRecentOrder) => {
+    const productById = new Map(products.map((product) => [product.id, product]));
+    const { available, unavailable } = mapRecentOrderToCart(recentOrder, productById);
+    for (const line of available) {
+      const prod = productById.get(line.product_id);
+      if (!prod) continue;
+      addToCart(
+        prod,
+        (line.modifiers || []).map((mod) => ({
+          option_id: mod.option_id,
+          option_name: mod.option_name,
+          price_delta_cents: mod.price_delta_cents || 0,
+          text: mod.text,
+        })),
+        [],
+        [],
+        line.quantity,
+      );
+    }
+    setOrderModeSelected(true);
+    setRecentRepeatNotice(
+      unavailable.length > 0
+        ? `Se agregaron ${available.length} producto(s). No disponibles en esta sucursal: ${unavailable.map((u) => u.product_name).join(', ')}.`
+        : available.length > 0
+          ? `Se cargaron ${available.length} línea(s) del pedido #${recentOrder.folio}.`
+          : 'Ningún producto de ese pedido está disponible en esta sucursal.',
+    );
+  };
+
   const activeAddresses = (selectedCustomer?.addresses || []).filter((a) => a.status === 'active');
   const selectedDriver = availableDrivers.find((driver) => driver.id === selectedDriverId);
   const canCheckout = Boolean(
     editingOrder ||
-      orderType !== 'delivery' ||
-      (selectedCustomer && selectedAddressId),
+      (orderType === 'delivery'
+        ? selectedCustomer &&
+          (selectedAddressId || deliveryAddressOverride) &&
+          (!(!isScheduled && paymentMethod === 'cash' && deliveryCashTender.trim()) ||
+            deliveryChangePreview.valid)
+        : orderType === 'takeout'
+          ? isValidPickupTime(estimatedPickupTime) &&
+            Boolean(selectedCustomer || ownerName.trim())
+          : true),
   );
+  const closingActionsVisible = shouldShowClosingActions({
+    cartLength: cart.length,
+    editingOrder: Boolean(editingOrder),
+  });
   const visibleUpsellRecs = getVisibleUpsellRecommendations(
     upsellRecs,
     dismissedUpsellProductIds,
@@ -2355,49 +2612,127 @@ const PointOfSale = () => {
           <div className="pos-sale-cart-heading">
             <div><span>Cuenta actual</span><strong>Detalle del pedido</strong></div>
             <div className="pos-sale-cart-actions">
+              {!closingActionsVisible && !editOrderId && drafts.held.length > 0 && (
+                <button
+                  type="button"
+                  disabled={!drafts.ready || checkoutState === 'submitting'}
+                  onClick={() => setHeldOpen(true)}
+                >
+                  <span>En espera ({drafts.held.length})</span>
+                </button>
+              )}
               <button type="button" title={selectedCustomer?.name || 'Seleccionar cliente'} onClick={() => setPaymentOpen(true)}><Users size={17} /><span>{selectedCustomer?.name || 'Cliente'}</span></button>
               <button type="button" aria-label="Adicionales" title="Agregar adicionales" onClick={() => void openIngredientExtras()} disabled={cart.length === 0 || extrasLoading}><Plus size={17} /></button>
             </div>
           </div>
 
-          <div className="pos-sale-order-types">
-            {ORDER_TYPES.map((type) => (
-              <button key={type.value} type="button" disabled={Boolean(editingOrder)} aria-pressed={type.value === 'takeout' ? orderType !== 'delivery' : orderType === 'delivery'} className={(type.value === 'takeout' ? orderType !== 'delivery' : orderType === 'delivery') ? 'active' : ''} onClick={() => setOrderType(type.value)}>{type.label}</button>
-            ))}
-          </div>
-          <div className="pos-sale-order-tools">
-            {!editOrderId && <div className="pos-cashier-hold-actions">
-              <button type="button" disabled={!drafts.ready || !cart.length || checkoutState === 'submitting'}
-                onClick={() => { try { drafts.hold(); setDraftActionError(''); } catch (reason) {
-                  setDraftActionError(reason instanceof Error ? reason.message : 'No se pudo dejar en espera.');
-                } }}>Dejar en espera</button>
-              <button type="button" disabled={!drafts.ready || !drafts.held.length || checkoutState === 'submitting'}
-                onClick={() => setHeldOpen(true)}>En espera ({drafts.held.length})</button>
-            </div>}
-            <button type="button" className="pos-sale-discount"
-              disabled={Boolean(editingOrder) || cart.length === 0 || quoteState !== 'ready'}
-              aria-label={effectiveCourtesyCents > 0 ? 'Modificar Cortesía / Ajuste' : 'Aplicar Cortesía / Descuento'}
-              onClick={() => setIsCourtesyModalOpen(true)}>
-              {effectiveCourtesyCents > 0 ? 'Descuento ✓' : 'Descuento'}
-            </button>
-          </div>
-          {!editingOrder && (
-            <div className="pos-cashier-collection-mode" aria-label="Cuándo se cobra o programa">
-              {orderType !== 'delivery' ? (
-                <>
-                  <button type="button" aria-pressed={!isScheduled && orderType === 'takeout'} onClick={() => { setIsScheduled(false); setScheduleError(''); setOrderType('takeout'); }}>Cobrar al entregar</button>
-                  <button type="button" disabled={!hasPermission('payments.confirm')} aria-pressed={!isScheduled && orderType === 'dine-in'} onClick={() => { setIsScheduled(false); setScheduleError(''); setOrderType('dine-in'); }}>Cobrar ahora</button>
-                </>
-              ) : (
-                <button type="button" aria-pressed={!isScheduled} onClick={() => { setIsScheduled(false); setScheduleError(''); }}>Entrega inmediata</button>
-              )}
+          <OrderModeStartPanel
+            modeSelected={orderModeSelected}
+            orderType={orderType}
+            editingOrder={Boolean(editingOrder)}
+            isScheduled={isScheduled}
+            isLocalOffline={Boolean(localOrderConfig)}
+            cartLength={cart.length}
+            branchId={branchId}
+            ownerName={ownerName}
+            onChangeOwnerName={setOwnerName}
+            onSelectMode={selectOrderMode}
+            customerPhone={customerPhone}
+            onChangeCustomerPhone={(value) => {
+              setCustomerPhone(value);
+              setNewCustomerName('');
+              setNewCustomerEmail('');
+              setCreateCustomerError('');
+            }}
+            validPhoneDigits={validMexicanPhone(customerPhone)}
+            customerLookupStatus={customerLookupStatus}
+            customerSearchError={customerSearchError}
+            searchResults={searchResults}
+            selectedCustomer={selectedCustomer}
+            onSelectCustomer={selectCustomer}
+            onClearCustomer={clearCustomer}
+            selectedAddressId={selectedAddressId}
+            onSelectAddressId={setSelectedAddressId}
+            deliveryAddressOverride={deliveryAddressOverride}
+            onSetDeliveryAddressOverride={setDeliveryAddressOverride}
+            showAddressForm={showAddressForm}
+            onSetShowAddressForm={setShowAddressForm}
+            onAddressSaved={(addr) => {
+              setSelectedCustomer((prev) =>
+                prev ? { ...prev, addresses: [...(prev.addresses || []), addr] } : prev,
+              );
+              setSelectedAddressId(addr.id);
+            }}
+            newCustomerName={newCustomerName}
+            onChangeNewCustomerName={setNewCustomerName}
+            newCustomerEmail={newCustomerEmail}
+            onChangeNewCustomerEmail={setNewCustomerEmail}
+            newCustomerBirthdayDay={newCustomerBirthdayDay}
+            onChangeNewCustomerBirthdayDay={setNewCustomerBirthdayDay}
+            newCustomerBirthdayMonth={newCustomerBirthdayMonth}
+            onChangeNewCustomerBirthdayMonth={setNewCustomerBirthdayMonth}
+            newCustomerBirthdayYear={newCustomerBirthdayYear}
+            onChangeNewCustomerBirthdayYear={setNewCustomerBirthdayYear}
+            newCustomerMarketingOptIn={newCustomerMarketingOptIn}
+            onChangeNewCustomerMarketingOptIn={setNewCustomerMarketingOptIn}
+            newCustomerPrivacyAccepted={newCustomerPrivacyAccepted}
+            onChangeNewCustomerPrivacyAccepted={setNewCustomerPrivacyAccepted}
+            takeoutWantsLoyalty={takeoutWantsLoyalty}
+            onChangeTakeoutWantsLoyalty={setTakeoutWantsLoyalty}
+            dineInWantsLoyalty={dineInWantsLoyalty}
+            onChangeDineInWantsLoyalty={setDineInWantsLoyalty}
+            creatingCustomer={creatingCustomer}
+            createCustomerError={createCustomerError}
+            onRegisterCustomer={() => void registerCustomer()}
+            estimatedPickupTime={estimatedPickupTime}
+            onChangeEstimatedPickupTime={setEstimatedPickupTime}
+            applyBirthdayCourtesy={applyBirthdayCourtesy}
+            onToggleBirthdayCourtesy={() => {
+              if (!applyBirthdayCourtesy && adjustmentAuthorizationId) {
+                setAdjustmentAuthorizationId(null);
+                setCourtesyReason('');
+              }
+              setApplyBirthdayCourtesy((prev) => !prev);
+            }}
+            onOpenInlineEdit={() => setInlineEditCustomerOpen(true)}
+            onOpenRecentOrders={() => setRecentOrdersOpen(true)}
+          />
+
+          {recentRepeatNotice && (
+            <div role="status" className="pos-cashier-draft-warning" style={{ background: '#ecfdf5', color: '#065f46', fontSize: '0.8rem', marginTop: 6 }}>
+              {recentRepeatNotice}
+            </div>
+          )}
+
+          {closingActionsVisible && (
+            <div className="pos-sale-order-tools">
+              {!editOrderId && <div className="pos-cashier-hold-actions">
+                <button type="button" disabled={!drafts.ready || !cart.length || checkoutState === 'submitting'}
+                  onClick={() => { try { drafts.hold(); setDraftActionError(''); } catch (reason) {
+                    setDraftActionError(reason instanceof Error ? reason.message : 'No se pudo dejar en espera.');
+                  } }}>Dejar en espera</button>
+                <button type="button" disabled={!drafts.ready || !drafts.held.length || checkoutState === 'submitting'}
+                  onClick={() => setHeldOpen(true)}>En espera ({drafts.held.length})</button>
+              </div>}
+              <button type="button" className="pos-sale-discount"
+                disabled={Boolean(editingOrder) || cart.length === 0 || quoteState !== 'ready'}
+                aria-label={effectiveCourtesyCents > 0 ? 'Modificar Cortesía / Ajuste' : 'Aplicar Cortesía / Descuento'}
+                onClick={() => setIsCourtesyModalOpen(true)}>
+                {effectiveCourtesyCents > 0 ? 'Descuento ✓' : 'Descuento'}
+              </button>
+            </div>
+          )}
+          {!editingOrder && orderModeSelected && orderType !== 'dine-in' && (
+            <div className="pos-cashier-collection-mode" aria-label="Programación del pedido">
+              <button type="button" aria-pressed={!isScheduled} onClick={() => { setIsScheduled(false); setScheduleError(''); }}>
+                {orderType === 'delivery' ? 'Entrega inmediata' : 'Para recoger hoy'}
+              </button>
               <button
                 type="button"
                 aria-pressed={isScheduled}
                 onClick={() => {
                   setIsScheduled(true);
                   setScheduleError('');
-                  if (orderType === 'dine-in') setOrderType('takeout');
                 }}
                 style={isScheduled ? { background: '#eff6ff', color: '#1d4ed8', borderColor: '#3b82f6' } : undefined}
               >
@@ -2514,7 +2849,7 @@ const PointOfSale = () => {
               <div className="pos-sale-empty-cart">
                 <span><ShoppingBag size={32} /></span>
                 <strong>La cuenta está vacía</strong>
-                <p>Toca un producto para agregarlo</p>
+                <p>Elige el tipo de pedido y toca productos del menú</p>
               </div>
             ) : (
               cart.map((item, index) => (
@@ -2564,40 +2899,48 @@ const PointOfSale = () => {
             )}
           </div>
 
-          <div className="pos-sale-checkout">
-            {orderType === 'delivery' && branchId && <DeliveryFeeControl branchId={branchId}
-              selection={deliverySelection} charge={orderQuote?.delivery_charge || null}
-              onChange={(selection) => { setOrderQuote(null); setQuoteState('loading'); setDeliverySelection(selection); }} />}
-          <div className="pos-sale-summary">
-            <div><span>Subtotal de productos</span><span>{orderQuote ? formatMxnCents(subtotalCents) : '—'}</span></div>
-            {effectiveCourtesyCents > 0 && (
-              <div style={{ color: '#059669', fontWeight: 600 }}>
-                <span>Cortesía / Descuento ({courtesyReason})</span>
-                <span>-{formatMxnCents(effectiveCourtesyCents)}</span>
+          {closingActionsVisible && (
+            <div className="pos-sale-checkout">
+              {orderType === 'delivery' && branchId && <DeliveryFeeControl branchId={branchId}
+                selection={deliverySelection} charge={orderQuote?.delivery_charge || null}
+                onChange={(selection) => { setOrderQuote(null); setQuoteState('loading'); setDeliverySelection(selection); }} />}
+              <div className="pos-sale-summary">
+                <div><span>Subtotal de productos</span><span>{orderQuote ? formatMxnCents(subtotalCents) : '—'}</span></div>
+                {birthdayDiscountCents > 0 && (
+                  <div style={{ color: '#b45309', fontWeight: 700 }}>
+                    <span>🎂 Cortesía de cumpleaños</span>
+                    <span>-{formatMxnCents(birthdayDiscountCents)}</span>
+                  </div>
+                )}
+                {effectiveCourtesyCents > 0 && (
+                  <div style={{ color: '#059669', fontWeight: 600 }}>
+                    <span>Cortesía / Descuento ({courtesyReason})</span>
+                    <span>-{formatMxnCents(effectiveCourtesyCents)}</span>
+                  </div>
+                )}
+                <div><span>Impuesto</span><span>{orderQuote?.tax_cents == null ? 'No determinado' : formatMxnCents(orderQuote.tax_cents)}</span></div>
+                <div className="total"><strong>Total</strong><strong>{orderQuote ? formatMxnCents(totalCents) : '—'}</strong></div>
+                {quoteState === 'loading' && <div><span>Calculando total en servidor…</span></div>}
+                {quoteState === 'error' && <div role="alert"><span>{quoteError}</span></div>}
               </div>
-            )}
-            <div><span>Impuesto</span><span>{orderQuote?.tax_cents == null ? 'No determinado' : formatMxnCents(orderQuote.tax_cents)}</span></div>
-            <div className="total"><strong>Total</strong><strong>{orderQuote ? formatMxnCents(totalCents) : '—'}</strong></div>
-            {quoteState === 'loading' && <div><span>Calculando total en servidor…</span></div>}
-            {quoteState === 'error' && <div role="alert"><span>{quoteError}</span></div>}
-          </div>
 
-          <button
-            type="button"
-            className="pos-sale-pay"
-            onClick={() => {
-              setPaymentOpen(true);
-            }}
-            disabled={cart.length === 0 || quoteState !== 'ready' || (!editOrderId && !drafts.ready)}
-          >
-            {editingOrder
-              ? 'Guardar cambios'
-              : orderType === 'dine-in'
-                ? `Cobrar y confirmar ${cart.length > 0 && orderQuote ? formatMxnCents(totalCents) : ''}`
-                : `Confirmar pedido ${cart.length > 0 && orderQuote ? formatMxnCents(totalCents) : ''}`}
-          </button>
-          {!editingOrder && <p className="pos-cashier-next-action">{orderType === 'dine-in' ? 'Cobro inmediato. La confirmación crea el pedido y sus tareas de cocina.' : 'Pasa a cocina y queda pendiente de pago.'}</p>}
-          </div>
+              <button
+                type="button"
+                className="pos-sale-pay"
+                onClick={() => {
+                  setPaymentOpen(true);
+                }}
+                disabled={cart.length === 0 || quoteState !== 'ready' || (!editOrderId && !drafts.ready)}
+              >
+                {editingOrder
+                  ? 'Guardar cambios'
+                  : orderType === 'dine-in'
+                    ? `Cobrar y confirmar ${cart.length > 0 && orderQuote ? formatMxnCents(totalCents) : ''}`
+                    : `Confirmar pedido ${cart.length > 0 && orderQuote ? formatMxnCents(totalCents) : ''}`}
+              </button>
+              {!editingOrder && <p className="pos-cashier-next-action">{orderType === 'dine-in' ? 'Cobro inmediato. La confirmación crea el pedido y sus tareas de cocina.' : 'Pasa a cocina y queda pendiente de pago.'}</p>}
+            </div>
+          )}
         </aside>
       </div>
       <Modal isOpen={Boolean(confirmation)} onClose={() => setConfirmation(null)} title="Pedido confirmado">
@@ -2889,23 +3232,58 @@ const PointOfSale = () => {
         onClose={()=>setExceptionCommand(null)} onApplied={()=>{window.location.href='/pos/history';}}>
         <ul>{cart.map(line=><li key={line.lineId}>{line.quantity} × {line.name}{line.notes ? ` · ${line.notes}`:''}</li>)}</ul>
       </OrderExceptionDialog>}
-      <Modal isOpen={isPaymentOpen} onClose={() => setPaymentOpen(false)} title={editingOrder ? 'Revisar cambios del pedido' : orderType === 'dine-in' ? 'Cobrar y confirmar pedido' : 'Revisar pedido'}>
+      <Modal isOpen={isPaymentOpen} onClose={() => setPaymentOpen(false)} title={editingOrder ? 'Revisar cambios del pedido' : orderType === 'dine-in' ? 'Cobrar y confirmar pedido' : 'Revisar y confirmar pedido'}>
         {/* Cliente seleccionado o búsqueda */}
         {!editingOrder && (selectedCustomer ? (
           <div style={{ marginBottom: 16, padding: 12, borderRadius: 8, border: '1px solid #e2e8f0', background: '#f8fafc' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
               <strong>{selectedCustomer.name}</strong>
-              <button
-                onClick={clearCustomer}
-                aria-label="Quitar cliente seleccionado"
-                style={{ border: 'none', background: 'transparent', cursor: 'pointer', color: '#64748b' }}
-              >
-                <X size={16} />
-              </button>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <button
+                  type="button"
+                  onClick={() => setInlineEditCustomerOpen(true)}
+                  style={{ border: '1px solid #cbd5e1', borderRadius: 6, background: '#fff', padding: '3px 8px', fontSize: '0.78rem', cursor: 'pointer' }}
+                >
+                  Editar datos
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRecentOrdersOpen(true)}
+                  style={{ border: '1px solid #cbd5e1', borderRadius: 6, background: '#fff', padding: '3px 8px', fontSize: '0.78rem', cursor: 'pointer' }}
+                >
+                  Repetir pedido
+                </button>
+                <button
+                  onClick={clearCustomer}
+                  aria-label="Quitar cliente seleccionado"
+                  style={{ border: 'none', background: 'transparent', cursor: 'pointer', color: '#64748b' }}
+                >
+                  <X size={16} />
+                </button>
+              </div>
             </div>
             {selectedCustomer.phones && selectedCustomer.phones.length > 0 && (
               <div style={{ fontSize: '0.8rem', color: '#64748b' }}>
                 {selectedCustomer.phones[0].captured_number || selectedCustomer.phones[0].normalized_number}
+              </div>
+            )}
+            {selectedCustomer.birthday_status?.eligible && (
+              <div style={{ marginTop: 8, padding: '6px 8px', borderRadius: 6, background: '#fffbeb', border: '1px solid #fcd34d', fontSize: '0.8rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                <span>🎂 {selectedCustomer.birthday_status.policy.benefit_description}</span>
+                <button
+                  type="button"
+                  disabled={Boolean(localOrderConfig)}
+                  onClick={() => {
+                    if (!applyBirthdayCourtesy && adjustmentAuthorizationId) {
+                      setAdjustmentAuthorizationId(null);
+                      setCourtesyReason('');
+                    }
+                    setApplyBirthdayCourtesy((prev) => !prev);
+                  }}
+                  style={{ border: '1px solid #d97706', borderRadius: 6, background: applyBirthdayCourtesy ? '#16a34a' : '#fff', color: applyBirthdayCourtesy ? '#fff' : '#b45309', padding: '3px 8px', fontSize: '0.78rem', fontWeight: 700, cursor: 'pointer' }}
+                >
+                  {applyBirthdayCourtesy ? 'Aplicada ✓' : 'Aplicar cortesía'}
+                </button>
               </div>
             )}
             {selectedCustomer.legacy_address_reference && (
@@ -2917,7 +3295,7 @@ const PointOfSale = () => {
               </div>
             )}
           </div>
-        ) : (
+        ) : orderType === 'dine-in' ? null : (
           <div style={{ marginBottom: 16 }}>
             <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 600, marginBottom: 8 }}>
               Teléfono del cliente
@@ -2978,14 +3356,14 @@ const PointOfSale = () => {
                   Teléfono no registrado
                 </strong>
                 <p style={{ margin: '4px 0 10px', color: '#64748b', fontSize: '0.8rem' }}>
-                  Captura el nombre para dar de alta al cliente sin perder esta venta.
+                  Captura los datos para dar de alta al cliente sin perder esta venta.
                 </p>
                 <div style={{ display: 'grid', gap: 8 }}>
                   <input
                     type="text"
                     value={newCustomerName}
                     onChange={(e) => setNewCustomerName(e.target.value)}
-                    placeholder="Nombre completo"
+                    placeholder="Nombre completo *"
                     autoComplete="name"
                     style={{ width: '100%', padding: '10px 12px', borderRadius: 8, border: '1px solid #d1d5db', boxSizing: 'border-box' }}
                   />
@@ -3018,7 +3396,19 @@ const PointOfSale = () => {
         {orderType === 'delivery' && selectedCustomer && !editingOrder && (
           <div style={{ marginBottom: 16 }}>
             <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 600, marginBottom: 8 }}>Domicilio de entrega</label>
-            {activeAddresses.length === 0 ? (
+            {deliveryAddressOverride ? (
+              <div style={{ padding: '10px 12px', borderRadius: 8, border: '1px solid #3b82f6', background: '#eff6ff', display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                <div>
+                  <strong>Solo este pedido · {deliveryAddressOverride.alias || 'Entrega'}</strong>
+                  <div style={{ fontSize: '0.82rem', color: '#334155' }}>
+                    {deliveryAddressOverride.street} {deliveryAddressOverride.exterior_number}, {deliveryAddressOverride.neighborhood}
+                  </div>
+                </div>
+                <button type="button" onClick={() => setDeliveryAddressOverride(null)} style={{ border: '1px solid #93c5fd', borderRadius: 6, background: '#fff', padding: '4px 8px', cursor: 'pointer' }}>
+                  Quitar
+                </button>
+              </div>
+            ) : activeAddresses.length === 0 ? (
               <p style={{ color: '#64748b', fontSize: '0.85rem' }}>Este cliente todavía no tiene domicilios confirmados.</p>
             ) : (
               <div style={{ display: 'grid', gap: 8 }}>
@@ -3026,7 +3416,10 @@ const PointOfSale = () => {
                   <button
                     key={a.id}
                     type="button"
-                    onClick={() => setSelectedAddressId(a.id)}
+                    onClick={() => {
+                      setDeliveryAddressOverride(null);
+                      setSelectedAddressId(a.id);
+                    }}
                     style={{
                       padding: '10px 12px',
                       borderRadius: 8,
@@ -3059,6 +3452,7 @@ const PointOfSale = () => {
                 branchId={branchId}
                 legacyAddressReference={selectedCustomer.legacy_address_reference || ''}
                 onSaved={(addr) => {
+                  setDeliveryAddressOverride(null);
                   setSelectedCustomer((prev) => prev ? { ...prev, addresses: [...(prev.addresses || []), addr] } : prev);
                   setSelectedAddressId(addr.id);
                   setShowAddressForm(false);
@@ -3130,11 +3524,14 @@ const PointOfSale = () => {
           </section>
         )}
 
-        {/* Validación delivery */}
-        {orderType === 'delivery' && !editingOrder && !canCheckout && (
+        {/* Validación delivery / takeout */}
+        {!editingOrder && !canCheckout && (
           <div style={{ marginBottom: 12, color: '#b91c1c', fontSize: '0.85rem' }}>
-            {!selectedCustomer ? 'Falta seleccionar cliente. ' : ''}
-            {!selectedAddressId ? 'Falta seleccionar domicilio de entrega.' : ''}
+            {orderType === 'delivery' && !selectedCustomer ? 'Falta seleccionar cliente. ' : ''}
+            {orderType === 'delivery' && !(selectedAddressId || deliveryAddressOverride) ? 'Falta domicilio de entrega. ' : ''}
+            {orderType === 'delivery' && paymentMethod === 'cash' && deliveryCashTender.trim() && deliveryChangePreview.error ? deliveryChangePreview.error : ''}
+            {orderType === 'takeout' && !isValidPickupTime(estimatedPickupTime) ? 'Hora aproximada de recolección inválida. ' : ''}
+            {orderType === 'takeout' && !selectedCustomer && !ownerName.trim() ? 'Captura cliente o nombre para recoger.' : ''}
           </div>
         )}
 
@@ -3149,9 +3546,9 @@ const PointOfSale = () => {
             style={{ width: '100%', padding: '12px 16px', borderRadius: '12px', border: '1px solid var(--glass-border)', fontSize: '1rem', outline: 'none' }}
           />
         </div>
-        {!editingOrder && !isScheduled && <section className="pos-payment-methods" aria-labelledby="payment-method-title">
+        {showsCheckoutPaymentMethods({ orderType, isScheduled, editingOrder: Boolean(editingOrder) }) && <section className="pos-payment-methods" aria-labelledby="payment-method-title">
           <div className="pos-payment-heading">
-            <div><span>{orderType === 'dine-in' ? 'Confirmar cobro' : orderType === 'takeout' ? 'Opcional · no confirma pago' : 'Método previsto; no confirma pago'}</span><strong id="payment-method-title">{orderType === 'takeout' ? '¿Cómo pagará el cliente? (opcional)' : '¿Cómo pagará el cliente?'}</strong></div>
+            <div><span>{orderType === 'dine-in' ? 'Confirmar cobro' : 'Pago contra entrega · no confirma cobro'}</span><strong id="payment-method-title">¿Cómo pagará el cliente?</strong></div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               {orderType === 'dine-in' && (
                 <button
@@ -3215,6 +3612,31 @@ const PointOfSale = () => {
         {!editingOrder && !isScheduled && orderType === 'dine-in' && !immediateSplitActive && paymentMethod === 'cash' && <CashTenderFields
           received={receivedCash} onChange={setReceivedCash} tender={cashPreview?.data?.cash_tender}
           error={cashPreview?.error} disabled={checkoutState === 'submitting'} />}
+        {!editingOrder && !isScheduled && orderType === 'delivery' && paymentMethod === 'cash' && (
+          <div className="pos-cash-tender">
+            <label>
+              ¿Con cuánto efectivo paga al repartidor? (opcional)
+              <input
+                type="text"
+                inputMode="decimal"
+                placeholder={`Ej. 500.00 (Total ${formatMxnCents(totalCents)})`}
+                value={deliveryCashTender}
+                onChange={(e) => setDeliveryCashTender(e.target.value)}
+                disabled={checkoutState === 'submitting'}
+              />
+            </label>
+            {deliveryCashTender.trim() && (
+              deliveryChangePreview.error ? (
+                <p role="alert">{deliveryChangePreview.error}</p>
+              ) : deliveryChangePreview.changeCents !== null ? (
+                <div>
+                  <span>Cambio a mandar con repartidor</span>
+                  <strong>{formatMxnCents(deliveryChangePreview.changeCents)}</strong>
+                </div>
+              ) : null
+            )}
+          </div>
+        )}
         <button
           onClick={() => void processTransaction()}
           disabled={checkoutState === 'submitting' || (!editingOrder && !drafts.ready) || !canCheckout || quoteState !== 'ready' || (requiresCheckoutPaymentMethod({ orderType, isScheduled, editingOrder: Boolean(editingOrder), immediateSplitActive }) && !paymentMethod) || (!isScheduled && !editingOrder && orderType === 'dine-in' && ((immediateSplitActive && !splitReady) || (!immediateSplitActive && paymentMethod === 'cash' && !cashReady)))}
@@ -3232,12 +3654,27 @@ const PointOfSale = () => {
           })}
         </button>
       </Modal>
+      <CustomerInlineEditModal
+        isOpen={inlineEditCustomerOpen}
+        customer={selectedCustomer}
+        branchId={branchId}
+        onClose={() => setInlineEditCustomerOpen(false)}
+        onUpdated={handleCustomerInlineUpdated}
+      />
+      <CustomerRecentOrdersModal
+        isOpen={recentOrdersOpen}
+        customerId={selectedCustomer?.id || ''}
+        customerName={selectedCustomer?.name || ''}
+        branchId={branchId}
+        onClose={() => setRecentOrdersOpen(false)}
+        onRepeatOrder={repeatRecentOrder}
+      />
     </div>
   );
 };
 
 // ---------------------------------------------------------------------------
-// CustomerAddressForm — crear domicilio desde el checkout
+// CustomerAddressForm — crear domicilio ágil desde el checkout
 // ---------------------------------------------------------------------------
 
 interface CustomerAddressFormProps {
@@ -3256,7 +3693,7 @@ function CustomerAddressForm({
   onCancel,
 }: CustomerAddressFormProps) {
   const [form, setForm] = useState({
-    alias: '',
+    alias: 'Casa',
     street: '',
     exterior_number: '',
     interior_number: '',
@@ -3277,9 +3714,9 @@ function CustomerAddressForm({
     setForm((prev) => ({ ...prev, [key]: value }));
 
   const submit = async () => {
-    const required = ['alias', 'street', 'exterior_number', 'neighborhood', 'postal_code', 'city', 'municipality', 'state'];
+    const required = ['alias', 'street', 'exterior_number', 'neighborhood'];
     if (required.some((f) => !String(form[f as keyof typeof form]).trim())) {
-      setError('Completa todos los campos obligatorios.');
+      setError('Completa etiqueta, calle, número exterior y colonia.');
       return;
     }
     setSaving(true);
@@ -3287,7 +3724,25 @@ function CustomerAddressForm({
     try {
       const result = await fetchApi<PosCustomerAddress>(
         `/customers/${encodeURIComponent(customerId)}/addresses`,
-        { method: 'POST', body: JSON.stringify({ ...form, branch_id: branchId }) },
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            branch_id: branchId,
+            alias: form.alias.trim(),
+            street: form.street.trim(),
+            exterior_number: form.exterior_number.trim(),
+            ...(form.interior_number.trim() ? { interior_number: form.interior_number.trim() } : {}),
+            neighborhood: form.neighborhood.trim(),
+            ...(form.postal_code.trim() ? { postal_code: form.postal_code.trim() } : {}),
+            ...(form.city.trim() ? { city: form.city.trim() } : {}),
+            ...(form.municipality.trim() ? { municipality: form.municipality.trim() } : {}),
+            ...(form.state.trim() ? { state: form.state.trim() } : {}),
+            ...(form.cross_streets.trim() ? { cross_streets: form.cross_streets.trim() } : {}),
+            ...(form.references.trim() ? { references: form.references.trim() } : {}),
+            ...(form.delivery_instructions.trim() ? { delivery_instructions: form.delivery_instructions.trim() } : {}),
+            is_default: form.is_default,
+          }),
+        },
       );
       onSaved(result);
     } catch (err) {
@@ -3312,17 +3767,13 @@ function CustomerAddressForm({
 
   return (
     <div style={{ marginTop: 8, padding: 12, border: '1px solid #e2e8f0', borderRadius: 8, display: 'grid', gap: 8 }}>
-      <input placeholder="Alias (ej. Casa)" value={form.alias} onChange={(e) => set('alias', e.target.value)} style={inputStyle} />
-      <input placeholder="Calle" value={form.street} onChange={(e) => set('street', e.target.value)} style={inputStyle} />
+      <input placeholder="Etiqueta (Casa, Oficina, Otro)" value={form.alias} onChange={(e) => set('alias', e.target.value)} style={inputStyle} />
+      <input placeholder="Calle *" value={form.street} onChange={(e) => set('street', e.target.value)} style={inputStyle} />
       <div style={{ display: 'flex', gap: 8 }}>
-        <input placeholder="No. exterior" value={form.exterior_number} onChange={(e) => set('exterior_number', e.target.value)} style={inputStyle} />
+        <input placeholder="No. exterior *" value={form.exterior_number} onChange={(e) => set('exterior_number', e.target.value)} style={inputStyle} />
         <input placeholder="No. interior (opcional)" value={form.interior_number} onChange={(e) => set('interior_number', e.target.value)} style={inputStyle} />
       </div>
-      <input placeholder="Colonia" value={form.neighborhood} onChange={(e) => set('neighborhood', e.target.value)} style={inputStyle} />
-      <input placeholder="Código postal" value={form.postal_code} onChange={(e) => set('postal_code', e.target.value)} style={inputStyle} />
-      <input placeholder="Ciudad" value={form.city} onChange={(e) => set('city', e.target.value)} style={inputStyle} />
-      <input placeholder="Municipio" value={form.municipality} onChange={(e) => set('municipality', e.target.value)} style={inputStyle} />
-      <input placeholder="Estado" value={form.state} onChange={(e) => set('state', e.target.value)} style={inputStyle} />
+      <input placeholder="Colonia *" value={form.neighborhood} onChange={(e) => set('neighborhood', e.target.value)} style={inputStyle} />
       <input placeholder="Entre calles (opcional)" value={form.cross_streets} onChange={(e) => set('cross_streets', e.target.value)} style={inputStyle} />
       <input placeholder="Referencias (opcional)" value={form.references} onChange={(e) => set('references', e.target.value)} style={inputStyle} />
       {legacyAddressReference && form.references !== legacyAddressReference && (

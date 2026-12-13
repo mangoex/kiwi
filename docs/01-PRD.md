@@ -2003,3 +2003,72 @@ Alcance aprobado por el usuario para `R3` (cobro atómico, N métodos, regla SAT
   compras en efectivo), compras sin pago de caja informativas del periodo por método y arqueo
   completo (esperado, contado, diferencia, fondo que se deja y efectivo retirado), fiel al
   snapshot congelado del corte.
+
+## POS-ORDER-CRM-001 Flujo guiado de pedidos por modalidad, CRM global por celular único y programa de cumpleaños
+
+- `PRD-FR-315`: Al tomar un pedido nuevo en POS (`PointOfSale`), la pantalla inicial debe presentar
+  primero la selección de las tres modalidades (**A domicilio** / `delivery`, **Para recoger** /
+  `takeout`, **En tienda** / `dine-in`) y desplegar únicamente los datos requeridos para la modalidad
+  elegida. La identificación o alta del cliente es un paso obligatorio inmediato después de elegir la
+  modalidad (`A domicilio` y `Para recoger`: búsqueda por celular de 10 dígitos; `En tienda`: nombre
+  obligatorio para llamarlo sin frenar la fila, más invitación opcional para registrarse con celular
+  y cumpleaños). Las acciones finales de cierre (*Descuento*, *Dejar en espera*, *Confirmar / Cobrar*)
+  no deben mostrarse con la cuenta vacía ni sin contexto de cliente; además, el cajero puede editar
+  los datos del cliente inline o cambiar de modalidad sin perder los productos ya capturados.
+- `PRD-FR-316`: El padrón de clientes es único por celular dentro de la organización y compartido
+  entre todas las sucursales:
+  1. **Unicidad de celular**: un número celular activo (normalizado a 10 dígitos / `+52XXXXXXXXXX`)
+     pertenece como máximo a un cliente `active` de la organización; todo intento de alta, cambio de
+     teléfono o reactivación que colisione con otro cliente activo se rechaza con
+     `409 customer_phone_already_exists` bajo lock organizacional.
+  2. **Prohibición de cumpleaños sin celular**: el sistema rechaza (`422 customer_birthday_requires_phone`)
+     guardar `birthday_day`/`birthday_month` cuando el cliente no tiene teléfono celular válido (y
+     `birthday_day`/`birthday_month` son obligatorios juntos mientras `birthday_year` es opcional).
+  3. **Búsqueda y operación multisucursal**: el POS consulta clientes en toda la organización mediante
+     `GET /api/v1/pos/customers/lookup` (autorizado por `orders.create` en la sucursal activa,
+     operando tanto en modo legacy como bajo `CORTE-CIEGO-001` sin fuga financiera) y puede agregar
+     direcciones o editar perfil operativo (`PUT /api/v1/customers/{id}/pos-profile`) desde cualquier
+     sucursal activa, preservando `origin_branch_id` como dato histórico de captación y las guardas de
+     `customers.manage` para eliminación, fusión y reseteo de contraseña móvil.
+  4. **Consentimiento de privacidad y promociones**: los clientes registran `marketing_opt_in`
+     (casilla explícita de *"acepta recibir promociones"*), `marketing_opt_in_at` y
+     `privacy_notice_accepted_at`.
+- `PRD-FR-317`: En pedidos **A domicilio** (`delivery`), el cajero debe poder elegir una dirección
+  guardada con un toque (con etiquetas rápidas *Casa*, *Oficina* u *Otro*, mostrando primero la
+  predeterminada), capturar una dirección ágil en el perfil (obligatorios sólo `alias`, `street`,
+  `exterior_number` y `neighborhood`; `city`, `municipality` y `state` prellenados desde la sucursal
+  cuando falten; `postal_code`, `cross_streets`, `references`, `delivery_instructions` y coordenadas
+  opcionales), o capturar una dirección temporal **sólo para este pedido** (`delivery_address_override`)
+  que se congela en `delivery_address_snapshot` (`one_off: true`) sin insertarse en `customer_addresses`.
+- `PRD-FR-318`: La captura del método de pago previsto (`payment_method_intent`) durante la toma de
+  pedido aplica únicamente a **A domicilio** (no programado); en **Para recoger** el pedido se
+  confirma sin preguntar método de pago y se cobra cuando el cliente pasa en caja, mientras **En tienda**
+  cobra al finalizar el pedido en caja (efectivo, tarjeta, transferencia o pago mixto). Cuando un pedido
+  **A domicilio** tiene método previsto `cash`, el cajero puede capturar opcionalmente con cuánto paga
+  el cliente (`delivery_cash_tender` / `delivery_cash_tender_cents`, máx. 2 decimales y `>= total_cents`),
+  calculando el servidor `delivery_change_cents` para imprimir `CANTIDAD A RECIBIR` y `CAMBIO REPARTIDOR`
+  en el ticket térmico y mostrarlo en despacho/historial.
+- `PRD-FR-319`: La programación de pedidos (`scheduled_for` -> estado `SCHEDULED`) se integra dentro de
+  las modalidades **A domicilio** y **Para recoger** reutilizando el celular capturado en el perfil del
+  pedido sin duplicar campos telefónicos; para **Para recoger** inmediato se habilita opcionalmente la
+  hora aproximada de recolección (`estimated_pickup_time` en formato `HH:MM`), proyectada en Historial,
+  comanda y ticket térmico.
+- `PRD-FR-320`: Las tres modalidades preservan intactos los invariantes de inventario por receta: la
+  reserva (`SALE_RESERVATION`) ocurre únicamente al confirmar el pedido inmediato (nunca al cobrar y
+  nunca en borradores *En espera* ni pedidos `SCHEDULED`); cancelar antes de preparar libera la reserva
+  (`RESERVATION_RELEASE`) y cancelar tras producir exige merma o recuperación (`WASTE`/`RECOVERY`).
+- `PRD-FR-321`: La organización puede configurar una **política de cortesía de cumpleaños**
+  (`organization_birthday_policies`: `enabled`, `window_mode` en `day`/`week`/`month`, `benefit_type` en
+  `percent`/`fixed`/`courtesy`/`product`, `benefit_value` con máx. 2 decimales, `benefit_product_id`,
+  `benefit_description`, `requires_supervisor`). Al identificar a un cliente elegible según la fecha
+  local de la sucursal, el POS muestra el aviso de cortesía; su aplicación descuenta en servidor antes de
+  tarifa de envío (no acumulable con ajuste manual) y registra una fila inmutable en
+  `customer_birthday_redemptions` con índice único parcial `(organization_id, customer_id, redemption_year)`
+  en estado `REDEEMED` para garantizar un máximo de una cortesía por año calendario. En modo offline se
+  rechaza de forma segura (`birthday_courtesy_requires_online`). Cancelar el pedido revierte la redención
+  a `REVERSED` dentro de la misma transacción, rehabilitando la elegibilidad del año.
+- `PRD-FR-322`: Administración debe ofrecer un **reporte mensual de cumpleañeros**
+  (`GET /api/v1/customers/birthdays`, formatos JSON y CSV seguro con filtro de `marketing_opt_in`,
+  estado de uso anual y acceso directo a WhatsApp), y el POS debe consultar los **últimos pedidos del
+  cliente** (`GET /api/v1/customers/{id}/recent-orders`) para repetir un pedido con un toque en el
+  carrito actual, recalculando precios vigentes y señalando productos no disponibles en la sucursal.

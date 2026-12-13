@@ -321,6 +321,14 @@ cancelación nueva retirada; recorrido KDS enmendado corregido y probado en SQLi
 | PRD-FR-312 | CASH-HUB-CUT-PRINT-001 SDD §74.2; bloqueo de retiro manual en caja con concepto reservado de compra en efectivo (`cash_purchase_requires_document`) | BDD-FEAT-163, BDD-SC-843 | TDD-TS-166, TDD-TC-513 | Probado |
 | PRD-FR-313 | CASH-HUB-CUT-PRINT-001 SDD §74.1; captura de `retained_fund_cents`, cálculo de `withdrawn_cash_cents` y prellenado `suggested_opening_cash_cents` en turno siguiente | BDD-FEAT-163, BDD-SC-844 | TDD-TS-166, TDD-TC-514 | Probado |
 | PRD-FR-314 | CASH-HUB-CUT-PRINT-001 SDD §74.3; resumen de impresión de corte exclusivo de `FINALIZED` (`CORTE-CIEGO-001`) y plantilla térmica 42 columnas | BDD-FEAT-163, BDD-SC-845 | TDD-TS-166, TDD-TC-515, TDD-TC-516 | Probado |
+| PRD-FR-315 | POS-ORDER-CRM-001 SDD §75.5; flujo inicial POS por 3 modalidades, captura contextual de cliente, acciones finales ocultas con cuenta vacía y cambio de modalidad sin perder carrito | BDD-FEAT-164, BDD-SC-847 | TDD-TS-167, TDD-TC-520 | Probado |
+| PRD-FR-316 | POS-ORDER-CRM-001 SDD §75.2; celular único activo por organización, prohibición de cumpleaños sin celular, lookup multisucursal `/api/v1/pos/customers/lookup`, edición inline POS y consentimiento promocional | BDD-FEAT-164, BDD-SC-848 | TDD-TS-167, TDD-TC-517, TDD-TC-518, TDD-TC-526 | Probado |
+| PRD-FR-317 | POS-ORDER-CRM-001 SDD §75.3; captura ágil de domicilio con defaults de sucursal y dirección temporal `delivery_address_override` (`one_off`) | BDD-FEAT-164, BDD-SC-849 | TDD-TS-167, TDD-TC-519 | Probado |
+| PRD-FR-318 | POS-ORDER-CRM-001 SDD §75.3; método previsto y cambio para repartidor (`delivery_cash_tender_cents`) exclusivo en domicilio; Para recoger sin pregunta previa de pago y En tienda cobro en caja | BDD-FEAT-164, BDD-SC-850 | TDD-TS-167, TDD-TC-520 | Probado |
+| PRD-FR-319 | POS-ORDER-CRM-001 SDD §75.3; pedidos programados integrados reutilizando celular del cliente y hora aproximada `estimated_pickup_time` en Para recoger | BDD-FEAT-164, BDD-SC-851 | TDD-TS-167, TDD-TC-521 | Probado |
+| PRD-FR-320 | POS-ORDER-CRM-001 SDD §75; reserva de inventario al confirmar en las 3 modalidades, cero descuento en espera/programados y reversión/merma al cancelar | BDD-FEAT-164, BDD-SC-852 | TDD-TS-167, TDD-TC-522 | Probado |
+| PRD-FR-321 | POS-ORDER-CRM-001 SDD §75.1/75.4; política organizacional de cortesía de cumpleaños, aviso en POS, redención atómica 1/año, bloqueo offline y reversión `REVERSED` al cancelar | BDD-FEAT-164, BDD-SC-853, BDD-SC-854 | TDD-TS-167, TDD-TC-523, TDD-TC-526 | Probado |
+| PRD-FR-322 | POS-ORDER-CRM-001 SDD §75.5; reporte mensual de cumpleañeros JSON/CSV con WhatsApp e historial reciente de cliente en POS para repetir pedido a un toque | BDD-FEAT-164, BDD-SC-855, BDD-SC-856 | TDD-TS-167, TDD-TC-524, TDD-TC-525 | Probado |
 
 ## Requisitos no funcionales
 

@@ -806,6 +806,52 @@
       "default": null,
       "title": "Payment Method Intent"
     },
+    "delivery_cash_tender_cents": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Delivery Cash Tender Cents"
+    },
+    "delivery_change_cents": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Delivery Change Cents"
+    },
+    "estimated_pickup_time": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Estimated Pickup Time"
+    },
+    "birthday_courtesy_applied": {
+      "default": false,
+      "title": "Birthday Courtesy Applied",
+      "type": "boolean"
+    },
+    "birthday_discount_cents": {
+      "default": 0,
+      "title": "Birthday Discount Cents",
+      "type": "integer"
+    },
     "payment_status": {
       "title": "Payment Status",
       "type": "string"

@@ -21,6 +21,19 @@ export interface DraftLine {
   ingredientExtras: Array<{ extra_id: string; name: string; portions: number; portion_quantity: string; sale_price_cents: number; station: string }>;
 }
 
+export interface OneOffDeliveryDraftAddress {
+  alias?: string;
+  street: string;
+  exterior_number: string;
+  interior_number?: string;
+  neighborhood: string;
+  cross_streets?: string;
+  references?: string;
+  delivery_instructions?: string;
+  latitude?: number | null;
+  longitude?: number | null;
+}
+
 export interface CashierDraft<T extends DraftLine = DraftLine> {
   deliverySelection?: { mode: 'AUTO' | 'REMOVED' | 'SELECTED'; tariff_id?: string };
   id: string;
@@ -34,6 +47,11 @@ export interface CashierDraft<T extends DraftLine = DraftLine> {
   addressId: string;
   driverId: string;
   requiresAdjustmentReview?: boolean;
+  orderModeSelected?: boolean;
+  estimatedPickupTime?: string;
+  deliveryCashTender?: string;
+  deliveryAddressOverride?: OneOffDeliveryDraftAddress | null;
+  applyBirthdayCourtesy?: boolean;
   customer?: {
     id: string; name: string;
     addresses: Array<{ id: string; alias: string; street: string; exterior_number: string;
@@ -64,6 +82,14 @@ const string = (value: unknown, limit = 500): value is string => typeof value ==
 const positive = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 const cents = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 
+function validAddressOverride(value: unknown): boolean {
+  if (!object(value)) return false;
+  return string(value.street, 200) && string(value.exterior_number, 60) && string(value.neighborhood, 200)
+    && ['alias', 'interior_number', 'cross_streets', 'references', 'delivery_instructions'].every(
+      (field) => value[field] === undefined || value[field] === null || string(value[field]),
+    );
+}
+
 function validLine(value: unknown): boolean {
   if (!object(value) || !string(value.id, 200) || !string(value.lineId, 200) || !string(value.name, 300)
     || !positive(value.quantity) || !string(value.notes) || !Array.isArray(value.modifiers)
@@ -90,6 +116,11 @@ function validDraft(value: unknown): value is CashierDraft {
       && ['AUTO', 'REMOVED', 'SELECTED'].includes(String(value.deliverySelection.mode))
       && (value.deliverySelection.mode !== 'SELECTED' || string(value.deliverySelection.tariff_id, 36))))
     && (value.requiresAdjustmentReview === undefined || typeof value.requiresAdjustmentReview === 'boolean')
+    && (value.orderModeSelected === undefined || typeof value.orderModeSelected === 'boolean')
+    && (value.estimatedPickupTime === undefined || string(value.estimatedPickupTime, 10))
+    && (value.deliveryCashTender === undefined || string(value.deliveryCashTender, 30))
+    && (value.deliveryAddressOverride === undefined || value.deliveryAddressOverride === null || validAddressOverride(value.deliveryAddressOverride))
+    && (value.applyBirthdayCourtesy === undefined || typeof value.applyBirthdayCourtesy === 'boolean')
     && (value.customer === undefined || value.customer === null || validCustomer(value.customer, value.customerId));
 }
 

@@ -144,6 +144,45 @@ try {
   assert.ok(formattedKitchen.includes('* NOTA: ADEREZO APARTE'));
   assert.ok(!formattedKitchen.includes('$'), 'La comanda de cocina no debe incluir signos de precio');
 
+  const crmTicketData = buildModule.buildTicketPrintData({
+    folio: '103001',
+    created_at: '2026-12-13T18:00:00Z',
+    customer_name: 'Ana Cumpleañera',
+    customer_phone: '6671234567',
+    order_type: 'delivery',
+    driver_name: 'Carlos',
+    delivery_address: 'Av. Obregón 120',
+    colonia: 'Centro',
+    estimated_pickup_time: '14:30',
+    subtotal_cents: 20000,
+    birthday_discount_cents: 3000,
+    tax_cents: 0,
+    total_cents: 17000,
+    delivery_cash_tender_cents: 50000,
+    delivery_change_cents: 33000,
+    lines: [{ quantity: 1, product_name: 'ENSALADA VERDE', line_total_cents: 20000 }],
+  });
+  const crmTicketText = fmtModule.formatTicketText(crmTicketData, 42);
+  assert.ok(crmTicketText.includes('PASA APROX.: 14:30'));
+  assert.ok(crmTicketText.includes('CORTESIA CUMPLEANOS:') && crmTicketText.includes('-$30.00'));
+  assert.ok(crmTicketText.includes('CANTIDAD A RECIBIR:') && crmTicketText.includes('$500.00'));
+  assert.ok(crmTicketText.includes('CAMBIO REPARTIDOR:') && crmTicketText.includes('$330.00'));
+  for (const row of crmTicketText.split('\n')) {
+    assert.ok(row.length <= 42, `Línea excede 42 columnas: "${row}" (${row.length})`);
+  }
+  const crmKitchenText = fmtModule.formatKitchenText(
+    buildModule.buildKitchenPrintData({
+      folio: '103001',
+      created_at: '2026-12-13T18:00:00Z',
+      order_type: 'takeout',
+      customer_name: 'Ana',
+      estimated_pickup_time: '14:30',
+      lines: [{ quantity: 1, product_name: 'ENSALADA VERDE', line_total_cents: 20000 }],
+    }),
+    42,
+  );
+  assert.ok(crmKitchenText.includes('PASA APROX.: 14:30'));
+
   console.log('4. Probando comandos binarios ESC/POS...');
   const ticketEscPos = generateEscPosTicket(ticketData, true);
   assert.equal(ticketEscPos[0], ESCPOS.INIT[0]);

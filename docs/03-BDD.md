@@ -466,6 +466,90 @@ Feature: Hub de movimientos en POS, compra con nota obligatoria, fondo retenido 
     Then los accesos directos a Gasto, Compra en efectivo y Compra a crédito sólo son visibles para actores con esas capacidades
 ```
 
+### BDD-FEAT-164 Flujo guiado de pedidos por modalidad, CRM global y cortesía de cumpleaños
+
+```gherkin
+Feature: Flujo guiado de pedidos por modalidad, padrón único por celular y cortesía de cumpleaños
+
+  @BDD-SC-847
+  Scenario: Selección inicial de modalidad, captura contextual y preservación del carrito
+    Given un cajero que inicia un pedido nuevo en el POS
+    When abre la toma de pedido
+    Then ve primero los tres botones A domicilio, Para recoger y En tienda sin acciones finales sobre cuenta vacía
+    And al elegir En tienda solicita únicamente el nombre y permite invitación opcional de cumpleaños con celular
+    And al cambiar de modalidad o editar datos del cliente los productos del carrito se conservan
+
+  @BDD-SC-848
+  Scenario: Unicidad de celular, prohibición de cumpleaños sin celular y búsqueda multisucursal
+    Given un cliente registrado en la sucursal A con un celular de 10 dígitos y fecha de nacimiento
+    When otra sucursal B busca ese celular mediante el lookup operativo del POS
+    Then recupera al cliente existente sin exponer información financiera ni romper el directorio de CORTE-CIEGO-001
+    When se intenta crear o editar otro cliente activo con el mismo celular
+    Then el sistema rechaza la operación con customer_phone_already_exists
+    When se intenta guardar cumpleaños sin un teléfono celular válido
+    Then el sistema rechaza la operación con customer_birthday_requires_phone
+
+  @BDD-SC-849
+  Scenario: Captura ágil de domicilio y dirección temporal sólo para este pedido
+    Given un cliente activo en un pedido A domicilio
+    When el cajero registra un domicilio ágil con alias, calle, número exterior y colonia
+    Then el servidor prellena ciudad, municipio y estado desde la sucursal si se omiten
+    When el cajero captura una dirección con la opción sólo para este pedido
+    Then el pedido congela el snapshot con one_off igual a true y no modifica customer_addresses del cliente
+
+  @BDD-SC-850
+  Scenario: Método de pago previsto y cambio exclusivo en domicilio; sin pregunta previa en recoger
+    Given un pedido A domicilio inmediato con método previsto efectivo
+    When el cajero captura con cuánto paga el cliente y confirma el pedido
+    Then el sistema calcula delivery_change_cents y lo incluye en el ticket térmico y detalle del pedido
+    And en un pedido Para recoger el POS omite preguntar método de pago durante la captura
+    And en En tienda el cobro se realiza al finalizar en caja
+
+  @BDD-SC-851
+  Scenario: Programar integrado en domicilio o recoger y hora aproximada de recolección
+    Given un cliente identificado por celular en modalidad A domicilio o Para recoger
+    When el cajero marca el pedido como Programar
+    Then reutiliza el celular del cliente sin duplicar campo telefónico
+    When un pedido Para recoger inmediato incluye hora aproximada HH:MM
+    Then el pedido persiste estimated_pickup_time y lo muestra en Pedidos, ticket y comanda
+
+  @BDD-SC-852
+  Scenario: Invariantes de inventario al confirmar, esperar, programar y cancelar en las tres modalidades
+    Given productos con receta activa en una sucursal con inventario inicial
+    When el cajero guarda un borrador En espera o un pedido SCHEDULED
+    Then no se generan reservas ni movimientos de inventario
+    When confirma pedidos inmediatos A domicilio, Para recoger o En tienda
+    Then todos reservan insumos al confirmar y liberar o mermar al cancelar según el avance de producción
+
+  @BDD-SC-853
+  Scenario: Política de cortesía de cumpleaños, aviso en POS y uso único anual
+    Given una política organizacional de cumpleaños vigente y un cliente elegible dentro de la ventana
+    When el cajero selecciona al cliente y aplica la cortesía de cumpleaños en un pedido
+    Then el servidor aplica el descuento antes de tarifa de envío y registra la redención REDEEMED para ese año
+    When se intenta aplicar otra cortesía de cumpleaños para el mismo cliente en el mismo año
+    Then el servidor rechaza la operación con birthday_courtesy_already_redeemed
+
+  @BDD-SC-854
+  Scenario: Reversión de cortesía de cumpleaños al cancelar y bloqueo en modo offline
+    Given un pedido con una cortesía de cumpleaños aplicada en estado aceptado
+    When un actor autorizado cancela el pedido
+    Then la redención pasa a REVERSED y el cliente recupera su elegibilidad para ese año
+    And si un comando offline intenta aplicar cortesía de cumpleaños se rechaza con birthday_courtesy_requires_online
+
+  @BDD-SC-855
+  Scenario: Reporte mensual de cumpleañeros con consentimiento y descarga CSV
+    Given clientes registrados con distintas fechas de nacimiento y preferencias de marketing_opt_in
+    When un usuario autorizado consulta el reporte de cumpleañeros de un mes filtrando por promociones
+    Then recibe únicamente los cumpleañeros que cumplen el filtro junto con su celular y estado de cortesía
+    And la exportación CSV neutraliza fórmulas peligrosas y un usuario sin permiso recibe 403
+
+  @BDD-SC-856
+  Scenario: Historial reciente del cliente y repetir pedido en POS con precios vigentes
+    Given un cliente con pedidos anteriores donde un producto ya no está disponible en la sucursal actual
+    When el cajero consulta los últimos pedidos del cliente y pulsa Repetir
+    Then carga al carrito los productos disponibles con precios vigentes y señala el producto no disponible omitido
+```
+
 ## Regla de expansión
 
 Cada historia nueva deberá incluir:

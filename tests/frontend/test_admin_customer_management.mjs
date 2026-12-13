@@ -211,6 +211,22 @@ try {
   assert.match(state.mapCustomerAdminError({ code: 'confirmation_mismatch' }), /4 dígitos/i);
   assert.match(state.mapCustomerAdminError({ code: 'mobile_identity_belongs_to_other_customer' }), /otro cliente/i);
   assert.match(state.mapCustomerAdminError({ code: 'invalid_customer_status' }), /Estado de cliente/i);
+  assert.match(state.mapCustomerAdminError({ code: 'customer_phone_already_exists' }), /celular/i);
+  assert.match(state.mapCustomerAdminError({ code: 'customer_birthday_requires_phone' }), /cumpleaños/i);
+
+  const optedInUpdate = state.buildUpdateCustomerPayload({
+    name: 'Clara',
+    phone: '6672013019',
+    email: '',
+    birthday_day: '10',
+    birthday_month: '4',
+    birthday_year: '',
+    branch_id: 'branch-a',
+    marketing_opt_in: true,
+    privacy_notice_accepted: true,
+  }, 'branch-a', { initialPhone: '6672013019', canEditPhone: true });
+  assert.equal(optedInUpdate.marketing_opt_in, true);
+  assert.equal(optedInUpdate.privacy_notice_accepted, true);
 
   // Structural verification of CustomersList.tsx
   const listSource = readFileSync(join(root, 'apps/admin-web/src/features/customers/CustomersList.tsx'), 'utf8');

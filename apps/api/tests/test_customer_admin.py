@@ -382,7 +382,22 @@ def test_tc509_reset_creates_identity_if_phone_exists_and_blocks_inactive_or_con
     )
 
     # 2. Duplicate customer sharing same phone cannot overwrite first customer's linked identity
-    dup = _customer(client, "Duplicado Teléfono", phone="6693334444")
+    dup = _customer(client, "Duplicado Teléfono", phone=None)
+    with _test_session_factory(client)() as session:
+        now = datetime.now(UTC)
+        session.execute(
+            models.customer_phones.insert().values(
+                id=str(uuid4()),
+                customer_id=dup["id"],
+                captured_number="6693334444",
+                normalized_number="+526693334444",
+                is_primary=True,
+                status="active",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.commit()
     conflict = _reset(client, dup["id"], last4="4444")
     assert conflict.status_code == 409, conflict.text
     assert conflict.json()["detail"]["code"] == "mobile_identity_belongs_to_other_customer"

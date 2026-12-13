@@ -2197,6 +2197,9 @@ customers = sa.Table(
     sa.Column("notes", sa.String(600), nullable=True),
     sa.Column("status", sa.String(32), nullable=False, server_default="active"),
     sa.Column("origin_branch_id", sa.String(36), sa.ForeignKey("branches.id"), nullable=True),
+    sa.Column("marketing_opt_in", sa.Boolean(), nullable=False, server_default=sa.false()),
+    sa.Column("marketing_opt_in_at", sa.DateTime(timezone=True), nullable=True),
+    sa.Column("privacy_notice_accepted_at", sa.DateTime(timezone=True), nullable=True),
     sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
     sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
 )
@@ -2359,6 +2362,8 @@ orders = sa.Table(
     sa.Column("owner_name", sa.String(160), nullable=True),
     sa.Column("order_type", sa.String(32), nullable=False, server_default="dine-in"),
     sa.Column("payment_method_intent", sa.String(32), nullable=True),
+    sa.Column("delivery_cash_tender_cents", sa.Integer(), nullable=True),
+    sa.Column("estimated_pickup_time", sa.String(5), nullable=True),
     sa.Column("version", sa.Integer(), nullable=False, server_default="1"),
     sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
     sa.Column("accepted_at", sa.DateTime(timezone=True), nullable=True),
@@ -2372,6 +2377,14 @@ orders = sa.Table(
     ),
     sa.UniqueConstraint("branch_id", "folio", name="uq_orders_branch_folio"),
     sa.Index("ix_orders_branch_status_scheduled_for", "branch_id", "status", "scheduled_for"),
+    sa.CheckConstraint(
+        "delivery_cash_tender_cents IS NULL OR delivery_cash_tender_cents >= 0",
+        name="ck_orders_delivery_cash_tender_non_negative",
+    ),
+    sa.CheckConstraint(
+        "estimated_pickup_time IS NULL OR length(estimated_pickup_time) = 5",
+        name="ck_orders_estimated_pickup_time_len",
+    ),
     sa.CheckConstraint(
         "cash_shift_id IS NOT NULL "
         "OR status = 'SCHEDULED' "
@@ -4217,3 +4230,85 @@ mobile_customer_credentials, mobile_auth_attempts = _mobile_password_tables(meta
     owner_alert_recipients,
     operational_control_events,
 ) = blind_cash_phase2_tables(metadata)
+
+organization_birthday_policies = sa.Table(
+    "organization_birthday_policies",
+    metadata,
+    sa.Column(
+        "organization_id",
+        sa.String(36),
+        sa.ForeignKey("organizations.id"),
+        primary_key=True,
+    ),
+    sa.Column("enabled", sa.Boolean(), nullable=False, server_default=sa.true()),
+    sa.Column("window_mode", sa.String(16), nullable=False, server_default="month"),
+    sa.Column("benefit_type", sa.String(16), nullable=False, server_default="percent"),
+    sa.Column("benefit_value", sa.Numeric(12, 2), nullable=False, server_default="100.00"),
+    sa.Column("benefit_product_id", sa.String(36), sa.ForeignKey("products.id"), nullable=True),
+    sa.Column(
+        "benefit_description",
+        sa.String(200),
+        nullable=False,
+        server_default="Cortesía de cumpleaños",
+    ),
+    sa.Column("requires_supervisor", sa.Boolean(), nullable=False, server_default=sa.false()),
+    sa.Column("updated_by_user_id", sa.String(36), sa.ForeignKey("users.id"), nullable=True),
+    sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+    sa.CheckConstraint(
+        "window_mode IN ('day', 'week', 'month')",
+        name="ck_org_birthday_policies_window_mode",
+    ),
+    sa.CheckConstraint(
+        "benefit_type IN ('percent', 'fixed', 'courtesy', 'product')",
+        name="ck_org_birthday_policies_benefit_type",
+    ),
+    sa.CheckConstraint(
+        "benefit_value >= 0",
+        name="ck_org_birthday_policies_benefit_value",
+    ),
+)
+
+customer_birthday_redemptions = sa.Table(
+    "customer_birthday_redemptions",
+    metadata,
+    sa.Column("id", sa.String(36), primary_key=True),
+    sa.Column("organization_id", sa.String(36), sa.ForeignKey("organizations.id"), nullable=False),
+    sa.Column("branch_id", sa.String(36), sa.ForeignKey("branches.id"), nullable=False),
+    sa.Column("customer_id", sa.String(36), sa.ForeignKey("customers.id"), nullable=False),
+    sa.Column("order_id", sa.String(36), sa.ForeignKey("orders.id"), nullable=False, unique=True),
+    sa.Column("redemption_year", sa.Integer(), nullable=False),
+    sa.Column("status", sa.String(16), nullable=False, server_default="REDEEMED"),
+    sa.Column("discount_cents", sa.Integer(), nullable=False),
+    sa.Column("policy_snapshot", sa.JSON(), nullable=False),
+    sa.Column("redeemed_by_user_id", sa.String(36), sa.ForeignKey("users.id"), nullable=False),
+    sa.Column("redeemed_at", sa.DateTime(timezone=True), nullable=False),
+    sa.Column("reversed_at", sa.DateTime(timezone=True), nullable=True),
+    sa.Column("reversed_by_user_id", sa.String(36), sa.ForeignKey("users.id"), nullable=True),
+    sa.Column("reversal_reason", sa.String(240), nullable=True),
+    sa.CheckConstraint(
+        "redemption_year >= 2020 AND redemption_year <= 2100",
+        name="ck_birthday_redemptions_year_range",
+    ),
+    sa.CheckConstraint(
+        "status IN ('REDEEMED', 'REVERSED')",
+        name="ck_birthday_redemptions_status",
+    ),
+    sa.CheckConstraint(
+        "discount_cents >= 0",
+        name="ck_birthday_redemptions_discount_non_negative",
+    ),
+)
+sa.Index(
+    "uq_birthday_redemption_active_customer_year",
+    customer_birthday_redemptions.c.organization_id,
+    customer_birthday_redemptions.c.customer_id,
+    customer_birthday_redemptions.c.redemption_year,
+    unique=True,
+    sqlite_where=sa.text("status = 'REDEEMED'"),
+    postgresql_where=sa.text("status = 'REDEEMED'"),
+)
+sa.Index(
+    "ix_birthday_redemptions_customer_year",
+    customer_birthday_redemptions.c.customer_id,
+    customer_birthday_redemptions.c.redemption_year,
+)

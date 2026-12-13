@@ -143,19 +143,37 @@ def test_mobile_reuses_unique_customer_and_blocks_ambiguous_without_pii() -> Non
     ).json()
     assert complete_profile(client)["id"] == customer["id"]
     client.post(BASE + "/logout", headers=HEADERS)
-    for name in ("Privado uno", "Privado dos"):
-        assert (
-            client.post(
-                "/api/v1/customers",
-                headers=_admin_headers(),
-                json={
-                    "name": name,
-                    "branch_id": BRANCH_ID,
-                    "phones": [{"number": "6697654321"}],
-                },
-            ).status_code
-            == 200
-        )
+    from restaurant_os import models
+    from restaurant_os.operations import ORGANIZATION_ID
+
+    with _test_session_factory(client)() as session:
+        now = datetime.now(timezone.utc)
+        for idx, name in enumerate(("Privado uno", "Privado dos"), start=1):
+            cid = f"cust-priv-ambig-{idx}"
+            session.execute(
+                models.customers.insert().values(
+                    id=cid,
+                    organization_id=ORGANIZATION_ID,
+                    origin_branch_id=BRANCH_ID,
+                    name=name,
+                    status="active",
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            session.execute(
+                models.customer_phones.insert().values(
+                    id=f"phone-priv-ambig-{idx}",
+                    customer_id=cid,
+                    captured_number="6697654321",
+                    normalized_number="+526697654321",
+                    is_primary=True,
+                    status="active",
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        session.commit()
     start = client.post(BASE + "/access/start", headers=HEADERS, json={"phone": "6697654321"})
     result = client.post(
         BASE + "/access/verify",
@@ -247,6 +265,7 @@ def test_admin_can_edit_optional_birthday_without_changing_other_clients() -> No
         json={
             "name": "Cliente admin",
             "branch_id": BRANCH_ID,
+            "phones": [{"number": "6695550101", "is_primary": True}],
             "birthday_day": 1,
             "birthday_month": 10,
         },

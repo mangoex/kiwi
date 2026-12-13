@@ -1881,3 +1881,67 @@ body {
 .pos-cashier-held-actions button.pos-cashier-held-delete,
 .pos-cashier-held-actions button.pos-cashier-held-delete-confirm { border-color: #fecaca; color: #b91c1c; background: #fef2f2; }
 .pos-cashier-draft-warning { color: #b45309; background: #fffbeb; padding: 10px; border-radius: 8px; }
+
+.pos-sale-order-types--three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.pos-crm-start-panel { display: grid; gap: 10px; margin-top: 10px; padding: 12px; border: 1px solid #d1fae5; border-radius: 14px; background: #f0fdf4; }
+.pos-crm-start-panel > strong { font-size: 14px; color: #065f46; }
+.pos-crm-start-panel > p { margin: 0; font-size: 12px; color: #475467; line-height: 1.4; }
+.pos-crm-start-cards { display: grid; gap: 8px; }
+.pos-crm-start-card { display: flex; align-items: center; gap: 10px; width: 100%; padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 12px; background: #fff; text-align: left; cursor: pointer; transition: border-color .15s, background .15s; }
+.pos-crm-start-card:hover { border-color: #10b981; background: #ecfdf5; }
+.pos-crm-start-card > span { width: 38px; height: 38px; display: grid; place-items: center; border-radius: 10px; background: #ecfdf5; color: #047857; flex-shrink: 0; }
+.pos-crm-start-card strong { display: block; font-size: 13px; color: #0f172a; }
+.pos-crm-start-card small { font-size: 11px; color: #64748b; }
+.pos-crm-flow { display: grid; gap: 8px; }
+.pos-crm-panel { display: grid; gap: 8px; padding: 10px; border: 1px solid #e2e8f0; border-radius: 12px; background: #f8fafc; max-height: 290px; overflow-y: auto; }
+.pos-crm-field-group { display: grid; gap: 6px; }
+.pos-crm-label { display: grid; gap: 4px; font-size: 12px; font-weight: 600; color: #334155; }
+.pos-crm-label input { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff; font: inherit; font-size: 13px; }
+.pos-crm-invite-btn { display: inline-flex; align-items: center; gap: 6px; padding: 7px 10px; border: 1px dashed #10b981; border-radius: 8px; background: #ecfdf5; color: #047857; font-size: 11px; font-weight: 600; text-align: left; cursor: pointer; }
+.pos-crm-customer-card { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 10px; background: #fff; }
+.pos-crm-customer-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+.pos-crm-customer-header strong { display: block; font-size: 13px; color: #0f172a; }
+.pos-crm-customer-header small { font-size: 11px; color: #64748b; }
+.pos-crm-customer-actions { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.pos-crm-customer-actions button { display: inline-flex; align-items: center; gap: 3px; padding: 4px 7px; border: 1px solid #e2e8f0; border-radius: 7px; background: #fff; color: #334155; font-size: 11px; font-weight: 600; cursor: pointer; }
+.pos-crm-birthday-banner { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 7px 9px; border: 1px solid #f59e0b; border-radius: 8px; background: #fffbeb; font-size: 11px; color: #92400e; }
+.pos-crm-birthday-banner button { padding: 5px 8px; border: 1px solid #d97706; border-radius: 7px; background: #fff; color: #b45309; font-size: 11px; font-weight: 700; cursor: pointer; white-space: nowrap; }
+.pos-crm-birthday-banner button.active { background: #16a34a; border-color: #16a34a; color: #fff; }
+.pos-crm-birthday-banner button:disabled { opacity: .5; cursor: not-allowed; }
+.pos-crm-phone-lookup { display: grid; gap: 6px; }
+.pos-crm-lookup-results { display: grid; gap: 4px; }
+.pos-crm-lookup-results button { text-align: left; padding: 7px 9px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff; cursor: pointer; }
+.pos-crm-lookup-results strong { display: block; font-size: 12px; }
+.pos-crm-lookup-results small { font-size: 11px; color: #64748b; }
+.pos-crm-new-customer { display: grid; gap: 6px; padding: 8px; border: 1px solid #bbf7d0; border-radius: 9px; background: #f0fdf4; }
+.pos-crm-new-customer-title { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #166534; }
+.pos-crm-new-customer input[type="text"], .pos-crm-new-customer input[type="email"], .pos-crm-new-customer input[type="number"] { width: 100%; box-sizing: border-box; padding: 7px 9px; border: 1px solid #cbd5e1; border-radius: 7px; background: #fff; font: inherit; font-size: 12px; }
+.pos-crm-birthday-inputs { display: grid; gap: 5px; }
+.pos-crm-sublabel { font-size: 11px; font-weight: 600; color: #334155; }
+.pos-crm-birthday-grid { display: grid; grid-template-columns: 1fr 1fr 1.2fr; gap: 5px; }
+.pos-crm-checkbox { display: flex; align-items: flex-start; gap: 6px; font-size: 11px; color: #334155; cursor: pointer; }
+.pos-crm-register-btn { padding: 8px 10px; border: 0; border-radius: 8px; background: #10b981; color: #fff; font-weight: 700; font-size: 12px; cursor: pointer; }
+.pos-crm-register-btn:disabled { opacity: .55; cursor: not-allowed; }
+.pos-crm-addresses { display: grid; gap: 6px; }
+.pos-crm-addresses-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 600; color: #334155; }
+.pos-crm-addresses-head button { padding: 4px 8px; border: 1px solid #10b981; border-radius: 6px; background: #fff; color: #047857; font-size: 11px; font-weight: 600; cursor: pointer; }
+.pos-crm-address-list { display: grid; gap: 5px; }
+.pos-crm-address-list button { display: grid; gap: 2px; padding: 7px 9px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff; text-align: left; cursor: pointer; font-size: 11px; }
+.pos-crm-address-list button.active { border-color: #10b981; background: #ecfdf5; }
+.pos-crm-default-pill { margin-left: 6px; padding: 1px 5px; border-radius: 4px; background: #d1fae5; color: #065f46; font-size: 10px; font-weight: 700; }
+.pos-crm-oneoff-badge { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 7px 9px; border: 1px solid #3b82f6; border-radius: 8px; background: #eff6ff; font-size: 11px; color: #1e40af; }
+.pos-crm-oneoff-badge small { display: block; color: #334155; }
+.pos-crm-oneoff-badge button { padding: 4px 7px; border: 1px solid #93c5fd; border-radius: 6px; background: #fff; color: #1d4ed8; font-size: 11px; cursor: pointer; }
+.pos-crm-address-form { display: grid; gap: 6px; padding: 8px; border: 1px solid #cbd5e1; border-radius: 9px; background: #fff; }
+.pos-crm-address-form input[type="text"] { width: 100%; box-sizing: border-box; padding: 7px 9px; border: 1px solid #cbd5e1; border-radius: 7px; font-size: 12px; }
+.pos-crm-address-grid { display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 5px; }
+.pos-crm-toggle-row, .pos-crm-alias-chips { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; }
+.pos-crm-toggle-row button, .pos-crm-alias-chips button { padding: 5px 8px; border: 1px solid #cbd5e1; border-radius: 7px; background: #f8fafc; font-size: 11px; font-weight: 600; cursor: pointer; }
+.pos-crm-toggle-row button.active, .pos-crm-alias-chips button.active { border-color: #10b981; background: #ecfdf5; color: #047857; }
+.pos-crm-link-btn { justify-self: start; border: 0; background: transparent; color: #047857; font-size: 11px; font-weight: 600; text-decoration: underline; cursor: pointer; }
+.pos-crm-map-details summary { font-size: 11px; color: #475467; cursor: pointer; }
+.pos-crm-form-actions { display: flex; gap: 6px; }
+.pos-crm-form-actions button { padding: 7px 10px; border: 1px solid #cbd5e1; border-radius: 7px; background: #fff; font-size: 12px; font-weight: 600; cursor: pointer; }
+.pos-crm-form-actions button.primary { flex: 1; border: 0; background: #10b981; color: #fff; }
+.pos-crm-muted-note { font-size: 11px; color: #64748b; }
+.pos-crm-error { font-size: 11px; color: #b91c1c; font-weight: 600; }

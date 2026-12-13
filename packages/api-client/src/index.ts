@@ -300,4 +300,29 @@ export async function downloadFiscalInvoice(invoiceId: string, format: 'pdf' | '
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 }
+
+export async function downloadBirthdaysCsv(
+  month: number,
+  options?: { marketingOptInOnly?: boolean; year?: number },
+): Promise<void> {
+  const params = new URLSearchParams({
+    month: String(month),
+    format: 'csv',
+  });
+  if (options?.marketingOptInOnly) params.set('marketing_opt_in', 'true');
+  if (options?.year) params.set('year', String(options.year));
+  const response = await requestApi(`/customers/birthdays?${params.toString()}`, {}, 'v1');
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  try {
+    link.href = url;
+    link.download = `cumpleaneros-mes-${String(month).padStart(2, '0')}.csv`;
+    document.body.append(link);
+    link.click();
+  } finally {
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}
 export * from './deliveryFee';

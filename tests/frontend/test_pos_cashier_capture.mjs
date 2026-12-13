@@ -50,6 +50,22 @@ try {
   assert.equal(flow.nextCheckoutPaymentMethod('cash', 'cash', 'dine-in'), 'cash');
   assert.equal(flow.nextCheckoutPaymentMethod('cash', 'cash', 'delivery'), 'cash');
 
+  assert.equal(flow.showsCheckoutPaymentMethods({
+    orderType: 'delivery', isScheduled: false, editingOrder: false,
+  }), true);
+  assert.equal(flow.showsCheckoutPaymentMethods({
+    orderType: 'dine-in', isScheduled: false, editingOrder: false,
+  }), true);
+  assert.equal(flow.showsCheckoutPaymentMethods({
+    orderType: 'takeout', isScheduled: false, editingOrder: false,
+  }), false);
+  assert.equal(flow.showsCheckoutPaymentMethods({
+    orderType: 'delivery', isScheduled: true, editingOrder: false,
+  }), false);
+  assert.equal(flow.showsCheckoutPaymentMethods({
+    orderType: 'delivery', isScheduled: false, editingOrder: true,
+  }), false);
+
   assert.equal(flow.checkoutConfirmButtonLabel({
     checkoutState: 'idle', editingOrder: false, isScheduled: false, immediateSplitActive: false,
     splitReady: false, paymentMethod: null, orderType: 'takeout', formattedTotal: '$95.00',
@@ -77,9 +93,9 @@ try {
 
   const posSource = readFileSync(join(root, 'apps/pos-web/src/features/pos/PointOfSale.tsx'), 'utf8');
   assert.match(posSource, /requiresCheckoutPaymentMethod/);
+  assert.match(posSource, /showsCheckoutPaymentMethods/);
   assert.match(posSource, /nextCheckoutPaymentMethod/);
   assert.match(posSource, /checkoutConfirmButtonLabel/);
-  assert.match(posSource, /Opcional · no confirma pago/);
 } finally {
   assert.equal(dirname(temporaryDirectory), tmpdir());
   rmSync(temporaryDirectory, { recursive: true, force: true });

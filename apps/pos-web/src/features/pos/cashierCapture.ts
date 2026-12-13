@@ -9,6 +9,19 @@ export function requiredGroupsFirst<T extends { minimum_selections: number }>(gr
   return [...groups].sort((left, right) => Number(right.minimum_selections > 0) - Number(left.minimum_selections > 0));
 }
 
+export function showsCheckoutPaymentMethods({
+  orderType,
+  isScheduled,
+  editingOrder,
+}: {
+  orderType: string;
+  isScheduled: boolean;
+  editingOrder: boolean;
+}): boolean {
+  if (isScheduled || editingOrder) return false;
+  return orderType === 'delivery' || orderType === 'dine-in';
+}
+
 export function requiresCheckoutPaymentMethod({
   orderType,
   isScheduled,

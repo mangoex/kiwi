@@ -6953,9 +6953,17 @@ def test_customer_multiple_addresses_and_delivery_order_snapshot() -> None:
         headers=_admin_headers(),
         json={"branch_id": branch_id, "name": "Coincidencia", "phones": [{"number": "6691234567"}]},
     )
-    assert duplicate_response.status_code == 200
-    duplicate = duplicate_response.json()
-    assert duplicate["id"] != customer["id"]
+    assert duplicate_response.status_code == 409
+    assert duplicate_response.json()["detail"]["code"] == "customer_phone_already_exists"
+
+    other_response = client.post(
+        "/api/v1/customers",
+        headers=_admin_headers(),
+        json={"branch_id": branch_id, "name": "Otro Cliente", "phones": [{"number": "6699998888"}]},
+    )
+    assert other_response.status_code == 200
+    other_customer = other_response.json()
+    assert other_customer["id"] != customer["id"]
 
     exact_phone_page = client.get(
         "/api/v1/customers",
@@ -6964,14 +6972,8 @@ def test_customer_multiple_addresses_and_delivery_order_snapshot() -> None:
     )
     assert exact_phone_page.status_code == 200
     exact_page = exact_phone_page.json()
-    assert {row["id"] for row in exact_page["items"]} == {
-        customer["id"],
-        duplicate["id"],
-    }
-    assert {row["name"] for row in exact_page["items"]} == {
-        "Renata Cliente",
-        "Coincidencia",
-    }
+    assert {row["id"] for row in exact_page["items"]} == {customer["id"]}
+    assert {row["name"] for row in exact_page["items"]} == {"Renata Cliente"}
 
     missing_phone_page = client.get(
         "/api/v1/customers",
@@ -7061,7 +7063,7 @@ def test_customer_multiple_addresses_and_delivery_order_snapshot() -> None:
         headers=_admin_headers(),
         params={"branch_id": branch_id, "q": "6691234567", "limit": 20},
     ).json()
-    assert {customer["id"], duplicate["id"]} <= {
+    assert {customer["id"]} <= {
         row["id"] for row in shared_phone_search["items"]
     }
 
@@ -7069,7 +7071,7 @@ def test_customer_multiple_addresses_and_delivery_order_snapshot() -> None:
         f"/api/v1/customers?phone=6691234567&branch_id={branch_id}", headers=_admin_headers()
     )
     assert search.status_code == 200
-    assert {row["id"] for row in search.json()} == {customer["id"], duplicate["id"]}
+    assert {row["id"] for row in search.json()} == {customer["id"]}
     selected = next(row for row in search.json() if row["id"] == customer["id"])
     assert len(selected["addresses"]) == 3
 
@@ -7169,7 +7171,7 @@ def test_customer_multiple_addresses_and_delivery_order_snapshot() -> None:
             "branch_id": branch_id,
             "order_type": "delivery",
             "payment_method_intent": "cash",
-            "customer_id": duplicate["id"],
+            "customer_id": other_customer["id"],
             "delivery_address_id": addresses[0]["id"],
             "lines": [{"product_id": "018f6f73-2d0a-74f0-8f1c-000000000111", "quantity": 1}],
         },

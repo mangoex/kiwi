@@ -13,6 +13,8 @@ export interface CustomerFormState {
   birthday_month: string;
   birthday_year: string;
   branch_id: string;
+  marketing_opt_in?: boolean;
+  privacy_notice_accepted?: boolean;
 }
 
 export interface CustomerDeleteCandidate {
@@ -117,6 +119,12 @@ export function buildUpdateCustomerPayload(
     email: form.email.trim() || null,
     branch_id: options?.isGlobalCustomer ? undefined : form.branch_id || fallbackBranchId || undefined,
   };
+  if (form.marketing_opt_in !== undefined) {
+    payload.marketing_opt_in = form.marketing_opt_in;
+  }
+  if (form.privacy_notice_accepted === true) {
+    payload.privacy_notice_accepted = true;
+  }
   const normalizedPhone = formatTenDigitPhone(form.phone);
   const phoneDirty =
     options?.initialPhone === undefined ||
@@ -139,6 +147,11 @@ export function mapCustomerAdminError(err: unknown): string {
       'Este teléfono ya está vinculado a la cuenta móvil de otro cliente duplicado. Fusiónalos primero o edita el otro registro.',
     customer_phone_required:
       'El cliente necesita un teléfono móvil activo de 10 dígitos para restablecer su acceso.',
+    customer_phone_already_exists: 'Ya existe un cliente activo registrado con ese número de celular.',
+    customer_birthday_requires_phone:
+      'No se puede guardar fecha de cumpleaños sin un número de celular activo.',
+    birthday_policy_invalid: 'La configuración de cortesía de cumpleaños tiene valores inválidos.',
+    birthday_courtesy_already_redeemed: 'Este cliente ya utilizó su cortesía de cumpleaños este año.',
     customer_inactive: 'El cliente está inactivo y no admite esta operación.',
     invalid_customer_status: 'Estado de cliente inválido.',
     mobile_phone_in_use: 'Ese teléfono ya pertenece a otra cuenta móvil.',
