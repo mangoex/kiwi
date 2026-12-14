@@ -7,7 +7,7 @@ import PointOfSale from './features/pos/PointOfSale';
 import PhysicalCountCapturePage from './features/inventory/PhysicalCountCapturePage';
 import Customers from './features/customers/Customers';
 import History from './features/history/History';
-import { UberOrdersView, DidiOrdersView, RappiOrdersView } from './features/uber_orders/UberOrdersView';
+import { UberOrdersView, DidiOrdersView, RappiOrdersView, WhatsAppOrdersView } from './features/uber_orders/UberOrdersView';
 import InvoicingView from './features/invoicing/InvoicingView';
 import Settings from './features/settings/Settings';
 import AdminHub from './features/admin/AdminHub';
@@ -230,6 +230,7 @@ const App = () => {
                 <Route path="uber-orders" element={<PosModuleRoute module="uber_eats"><UberOrdersView /></PosModuleRoute>} />
                 <Route path="didi-orders" element={<PosModuleRoute module="didi_food"><DidiOrdersView /></PosModuleRoute>} />
                 <Route path="rappi-orders" element={<PosModuleRoute module="rappi"><RappiOrdersView /></PosModuleRoute>} />
+                <Route path="whatsapp-orders" element={<PosModuleRoute module="whatsapp"><WhatsAppOrdersView /></PosModuleRoute>} />
                 <Route path="invoicing" element={<PosModuleRoute module="invoicing"><InvoicingView /></PosModuleRoute>} />
                 <Route path="cash-movements" element={
                   <AnyPermissionRoute permissions={[

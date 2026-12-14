@@ -57,3 +57,19 @@ Feature: Integración omnicanal con Asistto para atención de clientes y pedidos
     Then el contexto del catálogo para KiwiBot refleja la autoridad vigente de la sucursal de pedidos (La Primavera o sucursal activa de respaldo), aplicando branch_modifier_options (ocultando opciones con is_enabled=False y usando price_delta_cents de sucursal), excluyendo opciones legadas de ingredientes (ingredient_variation_products.add_option_id/remove_option_id) y duplicados de preset_instruction, e incluyendo modificadores anidados de componentes seleccionables (component_product_id)
     And tanto render_system_prompt como el fallback conversacional de generate_ai_reply preguntan por cada producto solicitado todos sus grupos de modificadores configurados (obligatorios y opcionales) enumerando todas las opciones disponibles y sus costos extra, así como los modificadores anidados de componentes elegibles, extras y comentarios
     And al registrar una orden WhatsApp (process_webhook_order), si falta algún modificador obligatorio (directo, compartido o anidado de un componente elegido) o se excede el máximo de selecciones de un grupo, Kiwi rechaza fail-closed sin persistir órdenes ni líneas parciales y registra el error en la bitácora del webhook
+
+  @BDD-SC-857
+  Scenario: Confirmación conversacional de pedido por WhatsApp registra orden PENDING en POS con precios autoritativos e idempotencia
+    Given una sucursal autorizada para pedidos WhatsApp (La Primavera) sin turno de caja abierto y productos activos con precios y modificadores en BD
+    When el cliente confirma su pedido en la conversación de WhatsApp y el agente invoca la herramienta de registro estructurado
+    Then Kiwi recalcula los precios de productos y modificadores en centavos desde la base de datos ignorando importes alucinados
+    And persiste la orden en models.orders con channel WHATSAPP, status PENDING, order_type real (takeout o delivery) y cash_shift_id nulo
+    And si falla algún modificador obligatorio, la dirección en delivery o la sucursal no está autorizada, rechaza fail-closed sin crear órdenes parciales
+    And un reintento idéntico con el mismo message_id no duplica el pedido y devuelve la referencia existente
+
+  @BDD-SC-858
+  Scenario: Visibilidad inmediata de pedidos WhatsApp en el POS y bandeja dedicada /whatsapp-orders
+    Given la integración WHATSAPP está habilitada y mapeada a la sucursal activa en channel_store_mappings
+    When el POS consulta el perfil de sesión, el conteo de pendientes, la vista Pedidos y la bandeja /whatsapp-orders
+    Then _pos_module_availability expone whatsapp en True
+    And la orden WHATSAPP en estado PENDING se refleja en /orders/pending-count, en /orders/accounts con etiqueta WhatsApp y en /pos/whatsapp/orders

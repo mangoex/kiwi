@@ -31402,6 +31402,7 @@ def _pos_module_availability(session: Session, branch_id: str) -> dict[str, bool
         "uber_eats": "UBER_EATS" in active_channels,
         "didi_food": "DIDI_FOOD" in active_channels,
         "rappi": "RAPPI" in active_channels,
+        "whatsapp": "WHATSAPP" in active_channels,
         "invoicing": invoicing_enabled,
     }
 

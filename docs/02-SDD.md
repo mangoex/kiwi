@@ -7008,6 +7008,32 @@ como Meta Tech Provider y Kiwi como motor de inteligencia de restaurante y fuent
      `PAUSED` de forma conservadora durante una ventana de tiempo configurable, preservando el estado del pedido
      sin colisionar con la conversación humana.
 
+### 65.2 WHATSAPP-ORDER-BRIDGE-001 — Puente conversacional de confirmación de pedidos y visibilidad POS
+
+Para cerrar la brecha entre la conversación de IA y la persistencia transaccional en POS (`PRD-FR-277`, riesgo `R3` sin migración de esquema):
+
+1. **Confirmación estructurada vía tool calling (`WhatsAppAdapter.generate_ai_turn`)**:
+   - `WhatsAppAdapter.generate_ai_turn` invoca el proveedor LLM con la herramienta OpenAI-compatible `register_whatsapp_order` (y soporta fallback `<KIWI_ORDER_CONFIRM>{...}</KIWI_ORDER_CONFIRM>`).
+   - El prompt del sistema prohíbe explícitamente afirmar al cliente que un pedido quedó levantado o registrado sin haber invocado `register_whatsapp_order`.
+   - `generate_ai_reply` delega en `generate_ai_turn` para preservar compatibilidad hacia atrás.
+
+2. **Precios autoritativos en servidor y validación fail-closed (`IntegrationsService.process_webhook_order`)**:
+   - El LLM nunca fija precios: cuando `provider == "WHATSAPP"` y `_authoritative_pricing=True` (o `unit_price_cents <= 0`), el servidor consulta `price_versions` (`valid_to IS NULL`) y `branch_modifier_options`/`modifier_options` en centavos enteros para recalcular `unit_price_cents`, `modifier_total_cents`, `line_total_cents` y `total_cents`.
+   - Si falta un precio activo, un modificador obligatorio o se excede un límite máximo (`validate_whatsapp_line_modifiers`), o si la sucursal solicitada es `SOLO CONSULTA` o falta dirección en `delivery`, se rechaza fail-closed sin persistir órdenes ni líneas parciales.
+
+3. **Enrutamiento de sucursal, modalidad e idempotencia**:
+   - Se resuelve `channel_store_mappings` o `branch_id` explícito validado contra la sucursal autorizada para pedidos WhatsApp (`La Primavera` en lanzamiento) antes de cualquier fallback genérico.
+   - `process_webhook_order` respeta `order_type` (`takeout` o `delivery`) y pasa ese `order_type` real a `require_compatible_channel` y a `models.orders`.
+   - Cada confirmación conversacional usa `external_order_id = f"wa_msg_{event_id}"` verificado en `channel_orders_meta` para garantizar idempotencia ante reintentos del webhook.
+
+4. **Visibilidad inmediata en POS (`apps/pos-web`)**:
+   - Las órdenes `channel="WHATSAPP"`, `status="PENDING"`, `cash_shift_id=None` se contabilizan en `GET /api/v1/orders/pending-count`, aparecen en `Pedidos` (`GET /api/v1/orders/accounts`) con etiqueta `💬 WhatsApp`, y `_pos_module_availability` expone `"whatsapp"` para habilitar la bandeja dedicada `/whatsapp-orders` sobre `GET /api/v1/pos/whatsapp/orders` y `POST /api/v1/pos/whatsapp/orders/{order_id}/status` (respetando `OperationalChannelOrders` de `CORTE-CIEGO-001`).
+
+5. **Preguntas operativas y señales**:
+   - *¿Qué tasa de confirmaciones conversacionales se convierten en pedido `PENDING` vs rechazos fail-closed (modificador faltante, sucursal no autorizada, dirección faltante)?* → `integration_webhook_logs` (`event_type="conversational_order_created"` con `status="processed"` vs `event_type="conversational_order_rejected"` con `status="error"` y `error_message` acotado sin PII cruda en etiquetas).
+   - *¿Se están deduplicando reintentos del mismo `message_id` sin crear órdenes duplicadas?* → `result["status"] == "already_processed"` y `external_order_id="wa_msg_<event_id>"`.
+   - *¿Los pedidos `WHATSAPP` llegan a la sucursal correcta y aparecen inmediatamente en el POS sin requerir caja abierta?* → auditoría `channel.orders.read` + `orders.branch_id` + `orders.cash_shift_id IS NULL` + conteo `/orders/pending-count`.
+
 ### PILOT-UX-2026-10-15 — diagnóstico visible de selección
 
 El perfil de sesión expone `scope.branch_selection_block_reason` nullable: `single_branch`,

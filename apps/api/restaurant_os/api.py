@@ -9466,12 +9466,16 @@ async def post_whatsapp_webhook(
 
         reply_text = None
         dispatched = False
+        order_created = False
+        order_id: str | None = None
+        folio: str | None = None
+        order_status: str | None = None
         if incoming_text:
             settings = get_settings()
             master_prompt = (config.get("master_prompt") if config else None) or ""
             menu_preview = str(runtime_ctx.get("menu_items") or "")
 
-            reply_text = channel_service.whatsapp_adapter.generate_ai_reply(
+            ai_turn = channel_service.whatsapp_adapter.generate_ai_turn(
                 incoming_text=incoming_text,
                 system_prompt=master_prompt,
                 customer_name=customer_name,
@@ -9480,6 +9484,155 @@ async def post_whatsapp_webhook(
                 context=runtime_ctx,
                 conversation_history=runtime_ctx.get("conversation_history"),
             )
+            reply_text = ai_turn.get("reply")
+            order_payload = ai_turn.get("order_payload")
+
+            if isinstance(order_payload, dict):
+                authorized_branch_id = str(runtime_ctx.get("order_branch_id") or "").strip()
+                requested_branch_id = str(order_payload.get("branch_id") or "").strip()
+                raw_order_type = str(order_payload.get("order_type") or "delivery").strip().lower()
+                resolved_order_type = (
+                    "takeout"
+                    if raw_order_type in ("takeout", "pickup", "recoger", "para_llevar")
+                    else "delivery"
+                )
+                raw_addr = str(order_payload.get("delivery_address") or "").strip()
+                ctx_addr = str(runtime_ctx.get("delivery_address") or "").strip()
+                if not raw_addr and ctx_addr and "sin domicilio" not in ctx_addr.lower():
+                    raw_addr = ctx_addr
+
+                if (
+                    requested_branch_id
+                    and authorized_branch_id
+                    and requested_branch_id != authorized_branch_id
+                ):
+                    channel_service.log_webhook(
+                        session,
+                        ORGANIZATION_ID,
+                        "WHATSAPP",
+                        "conversational_order_rejected",
+                        f"order_rej_{event_id}",
+                        None,
+                        {
+                            "reason": "unauthorized_branch",
+                            "requested_branch_id": requested_branch_id,
+                            "authorized_branch_id": authorized_branch_id,
+                        },
+                        "error",
+                        "Sucursal no habilitada para pedidos por WhatsApp.",
+                    )
+                    reply_text = (
+                        f"Por el momento únicamente podemos levantar pedidos por WhatsApp para "
+                        f"la sucursal *{runtime_ctx.get('order_branch_name') or 'La Primavera'}*. "
+                        "¿Deseas que registremos tu pedido en esa sucursal?"
+                    )
+                elif resolved_order_type == "delivery" and not raw_addr:
+                    channel_service.log_webhook(
+                        session,
+                        ORGANIZATION_ID,
+                        "WHATSAPP",
+                        "conversational_order_rejected",
+                        f"order_rej_{event_id}",
+                        None,
+                        {"reason": "delivery_address_missing"},
+                        "error",
+                        "Falta dirección de entrega para pedido a domicilio.",
+                    )
+                    reply_text = (
+                        "Para registrar tu pedido a domicilio necesito que me confirmes tu "
+                        "dirección completa (calle, número, colonia y referencias), por favor."
+                    )
+                else:
+                    structured_order = {
+                        "external_order_id": f"wa_msg_{event_id}",
+                        "branch_id": authorized_branch_id or None,
+                        "external_store_id": (
+                            payload.get("bot_id") or payload.get("external_store_id") or ""
+                        ),
+                        "customer": {
+                            "name": str(
+                                order_payload.get("customer_name") or customer_name
+                            ).strip(),
+                            "phone": sender_phone or "",
+                        },
+                        "order_type": resolved_order_type,
+                        "delivery_address": raw_addr,
+                        "delivery_notes": str(order_payload.get("delivery_notes") or "").strip(),
+                        "items": order_payload.get("items") or [],
+                        "_authoritative_pricing": True,
+                    }
+                    try:
+                        order_res = channel_service.process_webhook_order(
+                            session, ORGANIZATION_ID, "WHATSAPP", structured_order
+                        )
+                        order_created = True
+                        order_id = str(order_res.get("order_id") or "") or None
+                        folio = str(order_res.get("folio") or "") or None
+                        order_status = str(order_res.get("order_status") or "PENDING")
+                        total_cents_val = int(order_res.get("total_cents") or 0)
+                        total_fmt = f"${total_cents_val / 100:,.2f} MXN"
+                        mode_label = (
+                            "Para recoger en sucursal"
+                            if resolved_order_type == "takeout"
+                            else f"A domicilio ({raw_addr})"
+                        )
+                        branch_label = str(
+                            runtime_ctx.get("order_branch_name") or "La Primavera"
+                        )
+                        closed_note = (
+                            f"\n\n⏰ Nota: *{branch_label}* está cerrada en este momento, "
+                            "pero tu pedido ya quedó registrado en estado pendiente para que "
+                            "el equipo lo atienda en cuanto abran."
+                            if runtime_ctx.get("order_branch_closed")
+                            else ""
+                        )
+                        reply_text = (
+                            f"✅ ¡Tu pedido ha sido registrado en el POS de *{branch_label}*!\n\n"
+                            f"• Folio: *{folio}*\n"
+                            f"• Estado: *{order_status}*\n"
+                            f"• Modalidad: {mode_label}\n"
+                            f"• Total confirmado: *{total_fmt}*{closed_note}"
+                        )
+                        try:
+                            channel_service.log_webhook(
+                                session,
+                                ORGANIZATION_ID,
+                                "WHATSAPP",
+                                "conversational_order_created",
+                                f"order_ok_{event_id}",
+                                None,
+                                {
+                                    "order_id": order_id,
+                                    "folio": folio,
+                                    "order_status": order_status,
+                                    "branch_id": order_res.get("branch_id"),
+                                    "result_status": order_res.get("status"),
+                                },
+                                "processed",
+                            )
+                        except Exception as log_exc:
+                            logger.warning("Error registrando log de orden conversacional: %s", log_exc)
+                    except Exception as order_exc:
+                        session.rollback()
+                        err_msg = str(getattr(order_exc, "message", None) or order_exc)
+                        try:
+                            channel_service.log_webhook(
+                                session,
+                                ORGANIZATION_ID,
+                                "WHATSAPP",
+                                "conversational_order_rejected",
+                                f"order_rej_{event_id}",
+                                None,
+                                {"reason": err_msg[:300]},
+                                "error",
+                                err_msg[:300],
+                            )
+                        except Exception as log_exc:
+                            logger.warning("Error registrando rechazo de orden conversacional: %s", log_exc)
+                        reply_text = (
+                            "Aún no pude registrar tu pedido en el POS porque falta completar o "
+                            f"corregir un detalle: {err_msg}"
+                        )
 
             if reply_text and sender_phone:
                 try:
@@ -9519,6 +9672,10 @@ async def post_whatsapp_webhook(
             "message": reply_text,
             "dispatched": dispatched,
             "acknowledged": True,
+            "order_created": order_created,
+            "order_id": order_id,
+            "folio": folio,
+            "order_status": order_status,
         }
 
     return {"status": "acknowledged", "event_type": event_type}

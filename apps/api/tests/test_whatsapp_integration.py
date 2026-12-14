@@ -2622,3 +2622,449 @@ def test_tc505c_whatsapp_order_registration_enforces_required_direct_shared_and_
     )
     assert r6.status_code == 200
     assert r6.json()["result"]["status"] == "created"
+
+
+def test_tc527a_whatsapp_conversational_confirmation_persists_pending_order_with_db_prices_and_idempotency(  # noqa: E501
+    client, test_db, auth_headers, monkeypatch
+):
+    now = datetime.now(timezone.utc)
+    primavera_id = _seed_primavera_branch(test_db, now)
+
+    cat_id = str(uuid.uuid4())
+    prod_id = str(uuid.uuid4())
+    gid = str(uuid.uuid4())
+    opt_id = str(uuid.uuid4())
+    test_db.execute(
+        models.product_categories.insert().values(
+            id=cat_id,
+            organization_id=ORGANIZATION_ID,
+            name="Bowls 527A",
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.products.insert().values(
+            id=prod_id,
+            organization_id=ORGANIZATION_ID,
+            category_id=cat_id,
+            name="Bowl Proteina 527A",
+            sku="BWL-527A",
+            station="kitchen",
+            catalog_scope="organization",
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.price_versions.insert().values(
+            id=str(uuid.uuid4()),
+            organization_id=ORGANIZATION_ID,
+            product_id=prod_id,
+            price_cents=14500,
+            currency="MXN",
+            valid_from=now,
+            valid_to=None,
+            created_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_groups.insert().values(
+            id=gid,
+            organization_id=ORGANIZATION_ID,
+            product_id=prod_id,
+            name="Base",
+            is_required=True,
+            minimum_selections=1,
+            maximum_selections=1,
+            included_selections=1,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_options.insert().values(
+            id=opt_id,
+            group_id=gid,
+            name="Quinoa",
+            kitchen_text="Quinoa",
+            effect_type="addon",
+            price_delta_cents=1500,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.commit()
+
+    client.post(
+        "/api/v1/integrations/whatsapp/stores",
+        json={"branch_id": primavera_id, "external_store_id": "wa_primavera", "is_active": True},
+        headers=auth_headers,
+    )
+    cfg_resp = client.post(
+        "/api/v1/integrations/whatsapp/config",
+        json={"is_enabled": True, "auto_accept": False},
+        headers=auth_headers,
+    )
+    secret = cfg_resp.json()["webhook_secret"]
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
+
+    class _FakeHttpResp:
+        def __init__(self, data: dict):
+            self._raw = json.dumps(data).encode("utf-8")
+
+        def read(self):
+            return self._raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _fake_urlopen(req, timeout=12.0):
+        return _FakeHttpResp(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_527a",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "register_whatsapp_order",
+                                        "arguments": json.dumps(
+                                            {
+                                                "branch_id": primavera_id,
+                                                "order_type": "takeout",
+                                                "customer_name": "Lucía Pérez",
+                                                "items": [
+                                                    {
+                                                        "product_id": prod_id,
+                                                        "product_name": "Bowl Proteina 527A",
+                                                        "quantity": 2,
+                                                        "price_cents": 100,
+                                                        "modifiers": [
+                                                            {"option_id": opt_id, "name": "Quinoa"}
+                                                        ],
+                                                    }
+                                                ],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr("restaurant_os.integrations.whatsapp.urlopen", _fake_urlopen)
+
+    payload = {
+        "event": "MESSAGE",
+        "message_id": "wamid.conv.527a",
+        "bot_id": "wa_primavera",
+        "from": "5216671234567",
+        "text": "Sí, confirmo mis 2 bowls con quinoa para recoger en sucursal",
+    }
+    resp = client.post(
+        "/api/v1/integrations/whatsapp/webhook",
+        json=payload,
+        headers={"Authorization": f"Bearer {secret}"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["order_created"] is True
+    assert body["order_status"] == "PENDING"
+    assert body["order_id"]
+    assert body["folio"]
+    assert "$320.00" in body["reply"]
+    assert body["folio"] in body["reply"]
+
+    orders = test_db.execute(models.orders.select()).mappings().all()
+    assert len(orders) == 1
+    row = orders[0]
+    assert row["channel"] == "WHATSAPP"
+    assert row["status"] == "PENDING"
+    assert row["cash_shift_id"] is None
+    assert row["order_type"] == "takeout"
+    assert row["branch_id"] == primavera_id
+    assert row["total_cents"] == 32000
+
+    # Idempotent replay with same message_id must not duplicate orders
+    replay = client.post(
+        "/api/v1/integrations/whatsapp/webhook",
+        json=payload,
+        headers={"Authorization": f"Bearer {secret}"},
+    )
+    assert replay.status_code == 200
+    assert replay.json()["order_id"] == body["order_id"]
+    assert test_db.execute(sa.select(sa.func.count()).select_from(models.orders)).scalar_one() == 1
+
+    # Visible in POS pending count and /pos/whatsapp/orders
+    pending = client.get(
+        f"/api/v1/orders/pending-count?branch_id={primavera_id}",
+        headers=auth_headers,
+    )
+    assert pending.status_code == 200
+    assert pending.json()["count"] >= 1
+
+    pos_wa = client.get(
+        f"/api/v1/pos/whatsapp/orders?branch_id={primavera_id}",
+        headers=auth_headers,
+    )
+    assert pos_wa.status_code == 200
+    assert any(o["id"] == body["order_id"] for o in pos_wa.json())
+
+
+def test_tc527b_whatsapp_conversational_order_fails_closed_on_missing_required_modifier_or_wrong_branch(  # noqa: E501
+    client, test_db, auth_headers, monkeypatch
+):
+    now = datetime.now(timezone.utc)
+    primavera_id = _seed_primavera_branch(test_db, now)
+
+    cat_id = str(uuid.uuid4())
+    prod_id = str(uuid.uuid4())
+    gid = str(uuid.uuid4())
+    opt_id = str(uuid.uuid4())
+    test_db.execute(
+        models.product_categories.insert().values(
+            id=cat_id,
+            organization_id=ORGANIZATION_ID,
+            name="Baguettes 527B",
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.products.insert().values(
+            id=prod_id,
+            organization_id=ORGANIZATION_ID,
+            category_id=cat_id,
+            name="Baguette 527B",
+            sku="BAG-527B",
+            station="kitchen",
+            catalog_scope="organization",
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.price_versions.insert().values(
+            id=str(uuid.uuid4()),
+            organization_id=ORGANIZATION_ID,
+            product_id=prod_id,
+            price_cents=12000,
+            currency="MXN",
+            valid_from=now,
+            valid_to=None,
+            created_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_groups.insert().values(
+            id=gid,
+            organization_id=ORGANIZATION_ID,
+            product_id=prod_id,
+            name="Tipo de pan",
+            is_required=True,
+            minimum_selections=1,
+            maximum_selections=1,
+            included_selections=1,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_options.insert().values(
+            id=opt_id,
+            group_id=gid,
+            name="Integral",
+            kitchen_text="Integral",
+            effect_type="addon",
+            price_delta_cents=0,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.commit()
+
+    client.post(
+        "/api/v1/integrations/whatsapp/stores",
+        json={"branch_id": primavera_id, "external_store_id": "wa_primavera", "is_active": True},
+        headers=auth_headers,
+    )
+    cfg_resp = client.post(
+        "/api/v1/integrations/whatsapp/config",
+        json={"is_enabled": True, "auto_accept": False},
+        headers=auth_headers,
+    )
+    secret = cfg_resp.json()["webhook_secret"]
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
+
+    class _FakeHttpResp:
+        def __init__(self, data: dict):
+            self._raw = json.dumps(data).encode("utf-8")
+
+        def read(self):
+            return self._raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    scenario_args = {}
+
+    def _fake_urlopen(req, timeout=12.0):
+        return _FakeHttpResp(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_527b",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "register_whatsapp_order",
+                                        "arguments": json.dumps(scenario_args),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr("restaurant_os.integrations.whatsapp.urlopen", _fake_urlopen)
+
+    # Case A: Missing required modifier
+    scenario_args = {
+        "branch_id": primavera_id,
+        "order_type": "takeout",
+        "items": [
+            {
+                "product_id": prod_id,
+                "product_name": "Baguette 527B",
+                "quantity": 1,
+                "modifiers": [],
+            }
+        ],
+    }
+    r_mod = client.post(
+        "/api/v1/integrations/whatsapp/webhook",
+        json={
+            "event": "MESSAGE",
+            "message_id": "wamid.conv.527b.mod",
+            "bot_id": "wa_primavera",
+            "from": "5216671112233",
+            "text": "Confirmo mi baguette",
+        },
+        headers={"Authorization": f"Bearer {secret}"},
+    )
+    assert r_mod.status_code == 200
+    assert r_mod.json()["order_created"] is False
+    assert "Tipo de pan" in r_mod.json()["reply"]
+    assert test_db.execute(sa.select(sa.func.count()).select_from(models.orders)).scalar_one() == 0
+
+    # Case B: Unauthorized SOLO CONSULTA branch (BRANCH_ID != primavera_id)
+    scenario_args = {
+        "branch_id": BRANCH_ID,
+        "order_type": "takeout",
+        "items": [
+            {
+                "product_id": prod_id,
+                "product_name": "Baguette 527B",
+                "quantity": 1,
+                "modifiers": [{"option_id": opt_id, "name": "Integral"}],
+            }
+        ],
+    }
+    r_branch = client.post(
+        "/api/v1/integrations/whatsapp/webhook",
+        json={
+            "event": "MESSAGE",
+            "message_id": "wamid.conv.527b.branch",
+            "bot_id": "wa_primavera",
+            "from": "5216671112233",
+            "text": "Confirmo para Sucursal Principal",
+        },
+        headers={"Authorization": f"Bearer {secret}"},
+    )
+    assert r_branch.status_code == 200
+    assert r_branch.json()["order_created"] is False
+    assert "La Primavera" in r_branch.json()["reply"]
+    assert test_db.execute(sa.select(sa.func.count()).select_from(models.orders)).scalar_one() == 0
+
+    # Case C: Delivery without address
+    scenario_args = {
+        "branch_id": primavera_id,
+        "order_type": "delivery",
+        "items": [
+            {
+                "product_id": prod_id,
+                "product_name": "Baguette 527B",
+                "quantity": 1,
+                "modifiers": [{"option_id": opt_id, "name": "Integral"}],
+            }
+        ],
+    }
+    r_addr = client.post(
+        "/api/v1/integrations/whatsapp/webhook",
+        json={
+            "event": "MESSAGE",
+            "message_id": "wamid.conv.527b.addr",
+            "bot_id": "wa_primavera",
+            "from": "5216671112233",
+            "text": "Confirmo a domicilio",
+        },
+        headers={"Authorization": f"Bearer {secret}"},
+    )
+    assert r_addr.status_code == 200
+    assert r_addr.json()["order_created"] is False
+    assert "dirección" in r_addr.json()["reply"].lower()
+    assert test_db.execute(sa.select(sa.func.count()).select_from(models.orders)).scalar_one() == 0
+
+
+def test_tc528_pos_module_availability_exposes_whatsapp_when_enabled_and_mapped(
+    client, test_db, auth_headers
+):
+    from restaurant_os.operations import _pos_module_availability
+
+    assert _pos_module_availability(test_db, BRANCH_ID)["whatsapp"] is False
+
+    client.post(
+        "/api/v1/integrations/whatsapp/stores",
+        json={"branch_id": BRANCH_ID, "external_store_id": "wa_528", "is_active": True},
+        headers=auth_headers,
+    )
+    client.post(
+        "/api/v1/integrations/whatsapp/config",
+        json={"is_enabled": True, "auto_accept": False},
+        headers=auth_headers,
+    )
+
+    assert _pos_module_availability(test_db, BRANCH_ID)["whatsapp"] is True

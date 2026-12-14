@@ -816,6 +816,181 @@ def validate_whatsapp_line_modifiers(
         )
 
 
+def compute_whatsapp_line_modifier_cents(
+    session: Session,
+    organization_id: str,
+    branch_id: str | None,
+    product_id: str,
+    selected_modifiers: list[Any] | None,
+    *,
+    allow_product_components: bool = True,
+) -> int:
+    """Compute authoritative modifier price delta in integer cents for a WhatsApp order line."""
+    if not selected_modifiers:
+        return 0
+    catalog = load_whatsapp_modifier_catalog(
+        session, organization_id, branch_id, [str(product_id)]
+    )
+    prod_entry = catalog.get(str(product_id))
+    if not prod_entry:
+        return 0
+    groups: list[dict[str, Any]] = prod_entry.get("modifier_groups") or []
+    if not groups:
+        return 0
+
+    group_by_id: dict[str, dict[str, Any]] = {g["id"]: g for g in groups}
+    group_by_norm_name: dict[str, dict[str, Any]] = {
+        _normalize_match_text(g["name"]): g for g in groups
+    }
+    option_by_id: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    options_by_group_and_name: dict[tuple[str, str], dict[str, Any]] = {}
+    options_by_norm_name: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+
+    for g in groups:
+        for opt in g["options"]:
+            option_by_id[opt["id"]] = (g, opt)
+            norm_opt = _normalize_match_text(opt["name"])
+            options_by_group_and_name[(g["id"], norm_opt)] = opt
+            options_by_norm_name.setdefault(norm_opt, []).append((g, opt))
+
+    total_delta = 0
+    for sel in selected_modifiers:
+        if isinstance(sel, str):
+            sel_opt_id = ""
+            sel_group_id = ""
+            sel_group_name = ""
+            sel_opt_name = sel.strip()
+            raw_comp_mods: list[Any] = []
+        elif isinstance(sel, Mapping):
+            sel_opt_id = str(sel.get("option_id") or sel.get("id") or "").strip()
+            sel_group_id = str(sel.get("group_id") or "").strip()
+            sel_group_name = str(sel.get("group_name") or sel.get("group") or "").strip()
+            sel_opt_name = str(
+                sel.get("name") or sel.get("option_name") or sel.get("option") or ""
+            ).strip()
+            comp_val = sel.get("component_modifiers")
+            raw_comp_mods = comp_val if isinstance(comp_val, list) else []
+        else:
+            continue
+
+        matched_opt: dict[str, Any] | None = None
+        if sel_opt_id and sel_opt_id in option_by_id:
+            cand_group, cand_opt = option_by_id[sel_opt_id]
+            if not sel_group_id or cand_group["id"] == sel_group_id:
+                matched_opt = cand_opt
+        elif sel_opt_name:
+            norm_opt = _normalize_match_text(sel_opt_name)
+            target_gid: str | None = None
+            if sel_group_id and sel_group_id in group_by_id:
+                target_gid = sel_group_id
+            elif sel_group_name:
+                norm_gname = _normalize_match_text(sel_group_name)
+                if norm_gname in group_by_norm_name:
+                    target_gid = group_by_norm_name[norm_gname]["id"]
+            if target_gid is not None:
+                matched_opt = options_by_group_and_name.get((target_gid, norm_opt))
+            else:
+                cands = options_by_norm_name.get(norm_opt, [])
+                if cands:
+                    matched_opt = cands[0][1]
+
+        if matched_opt is not None:
+            total_delta += int(matched_opt.get("price_delta_cents") or 0)
+            if (
+                matched_opt.get("effect_type") == "product_component"
+                and matched_opt.get("component_product_id")
+                and allow_product_components
+                and raw_comp_mods
+            ):
+                total_delta += compute_whatsapp_line_modifier_cents(
+                    session,
+                    organization_id,
+                    branch_id,
+                    str(matched_opt["component_product_id"]),
+                    raw_comp_mods,
+                    allow_product_components=False,
+                )
+    return total_delta
+
+
+_ORDER_CONFIRM_BLOCK_RE = re.compile(
+    r"<KIWI_ORDER_CONFIRM>\s*(\{.*?\})\s*</KIWI_ORDER_CONFIRM>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _extract_order_confirm_block(text: str) -> tuple[str, dict[str, Any] | None]:
+    match = _ORDER_CONFIRM_BLOCK_RE.search(text or "")
+    if not match:
+        return (text or "").strip(), None
+    clean_text = _ORDER_CONFIRM_BLOCK_RE.sub("", text).strip()
+    try:
+        parsed = json.loads(match.group(1))
+        if isinstance(parsed, dict):
+            return clean_text, parsed
+    except Exception:
+        pass
+    return clean_text, None
+
+
+def _build_register_order_tool_schema(order_branch_id: str | None) -> dict[str, Any]:
+    branch_hint = (
+        f" (sucursal autorizada por lanzamiento: {order_branch_id})" if order_branch_id else ""
+    )
+    return {
+        "type": "function",
+        "function": {
+            "name": "register_whatsapp_order",
+            "description": (
+                "Registra un pedido confirmado por el cliente en estado PENDING en el POS de la "
+                f"sucursal{branch_hint}. Invoca esta herramienta SOLO cuando el cliente ya "
+                "confirmó sus platillos, todos los modificadores obligatorios/anidados, la "
+                "modalidad (takeout o delivery) y la dirección si es delivery."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "branch_id": {"type": "string"},
+                    "order_type": {"type": "string", "enum": ["takeout", "delivery"]},
+                    "customer_name": {"type": "string"},
+                    "delivery_address": {"type": "string"},
+                    "delivery_notes": {"type": "string"},
+                    "items": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "product_id": {"type": "string"},
+                                "product_name": {"type": "string"},
+                                "quantity": {"type": "integer", "minimum": 1},
+                                "instructions": {"type": "string"},
+                                "modifiers": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "option_id": {"type": "string"},
+                                            "name": {"type": "string"},
+                                            "group_name": {"type": "string"},
+                                            "component_modifiers": {
+                                                "type": "array",
+                                                "items": {"type": "object"},
+                                            },
+                                        },
+                                    },
+                                },
+                            },
+                            "required": ["product_name", "quantity"],
+                        },
+                    },
+                },
+                "required": ["order_type", "items"],
+            },
+        },
+    }
+
+
 class WhatsAppAdapter(IOrderChannelAdapter):
     def verify_webhook_signature(
         self,
@@ -1422,6 +1597,13 @@ class WhatsAppAdapter(IOrderChannelAdapter):
             "(por ejemplo 'sin queso'), y nunca des por cerrado ni confirmado un platillo "
             "mientras falte elegir alguna variación OBLIGATORIA o quede un grupo configurado "
             "sin preguntar.\n\n"
+            "- REGLAS DE REGISTRO REAL DE PEDIDO EN POS:\n"
+            "  * Cuando el cliente confirme explícitamente sus platillos, todos los modificadores "
+            "obligatorios/anidados, la modalidad ('takeout' para recoger o 'delivery' a domicilio) "
+            "y su dirección (si es delivery) para la sucursal autorizada, DEBES invocar "
+            "`register_whatsapp_order` para registrar el pedido en estado PENDING en el POS.\n"
+            "  * NUNCA afirmes ni prometas que el pedido quedó levantado o registrado si no "
+            "invocaste `register_whatsapp_order` en ese turno.\n\n"
             f"- MENÚ OFICIAL ACTIVO CON PRECIOS Y VARIACIONES:\n{menu_str}\n"
             "============================================================"
         )
@@ -1438,6 +1620,28 @@ class WhatsAppAdapter(IOrderChannelAdapter):
         conversation_history: list[dict[str, str]] | None = None,
     ) -> str:
         """Generate conversational reply using OpenRouter/Gemini with live DB context."""
+        turn = self.generate_ai_turn(
+            incoming_text=incoming_text,
+            system_prompt=system_prompt,
+            customer_name=customer_name,
+            menu_items=menu_items,
+            settings=settings,
+            context=context,
+            conversation_history=conversation_history,
+        )
+        return str(turn.get("reply") or "")
+
+    def generate_ai_turn(
+        self,
+        incoming_text: str,
+        system_prompt: str,
+        customer_name: str,
+        menu_items: str,
+        settings: Any,
+        context: dict[str, Any] | None = None,
+        conversation_history: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Generate conversational turn and optional register_whatsapp_order tool payload."""
         rendered_prompt = self.render_system_prompt(
             system_prompt=system_prompt,
             customer_name=customer_name,
@@ -1448,6 +1652,9 @@ class WhatsAppAdapter(IOrderChannelAdapter):
             conversation_history
             if conversation_history is not None
             else (context.get("conversation_history") if isinstance(context, dict) else None) or []
+        )
+        order_branch_id = (
+            str(context.get("order_branch_id") or "") if isinstance(context, dict) else None
         )
 
         api_key = (
@@ -1474,6 +1681,8 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                 body = {
                     "model": getattr(settings, "openrouter_model", "google/gemini-3.1-flash-lite"),
                     "messages": messages,
+                    "tools": [_build_register_order_tool_schema(order_branch_id or None)],
+                    "tool_choice": "auto",
                     "temperature": 0.3,
                     "max_tokens": 1200,
                 }
@@ -1489,13 +1698,58 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                 )
                 with urlopen(req, timeout=12.0) as resp:
                     envelope = json.loads(resp.read().decode("utf-8"))
-                    content = envelope["choices"][0]["message"]["content"]
-                    if content and isinstance(content, str):
-                        return str(content).strip()
+                    message = envelope["choices"][0]["message"]
+                    tool_calls = message.get("tool_calls") or []
+                    content_str = str(message.get("content") or "").strip()
+                    for tc in tool_calls:
+                        fn = tc.get("function") if isinstance(tc, dict) else None
+                        if isinstance(fn, dict) and fn.get("name") == "register_whatsapp_order":
+                            raw_args = fn.get("arguments")
+                            parsed_args: dict[str, Any] | None = None
+                            if isinstance(raw_args, dict):
+                                parsed_args = raw_args
+                            elif isinstance(raw_args, str) and raw_args.strip():
+                                try:
+                                    cand = json.loads(raw_args)
+                                    if isinstance(cand, dict):
+                                        parsed_args = cand
+                                except json.JSONDecodeError:
+                                    parsed_args = None
+                            if parsed_args is not None:
+                                return {
+                                    "reply": content_str or None,
+                                    "order_payload": parsed_args,
+                                    "tool_name": "register_whatsapp_order",
+                                }
+                    if content_str:
+                        clean_text, block_payload = _extract_order_confirm_block(content_str)
+                        return {
+                            "reply": clean_text,
+                            "order_payload": block_payload,
+                            "tool_name": "register_whatsapp_order" if block_payload else None,
+                        }
             except Exception as e:
                 logger.warning("Error invocando OpenRouter para WhatsApp: %s", e)
 
-        # Conversational fallback for Kiwi Healthy Food using live DB data
+        fallback_reply = self._generate_fallback_reply(
+            incoming_text=incoming_text,
+            customer_name=customer_name,
+            menu_items=menu_items,
+            context=context,
+        )
+        return {
+            "reply": fallback_reply,
+            "order_payload": None,
+            "tool_name": None,
+        }
+
+    def _generate_fallback_reply(
+        self,
+        incoming_text: str,
+        customer_name: str,
+        menu_items: str,
+        context: dict[str, Any] | None = None,
+    ) -> str:
         ctx = context or {}
         effective_menu = str(ctx.get("menu_items") or menu_items or "").strip()
         effective_branches = str(ctx.get("branches") or "").strip()
@@ -1702,6 +1956,9 @@ class WhatsAppAdapter(IOrderChannelAdapter):
             col = delivery_address.get("neighborhood", "")
             addr_str = f"{street} #{ext}, {col}".strip(" ,#")
             delivery_notes = f"{addr_str}. {delivery_notes}".strip(" .")
+        elif isinstance(delivery_address, str) and delivery_address.strip():
+            if delivery_address.strip() not in delivery_notes:
+                delivery_notes = f"{delivery_address.strip()}. {delivery_notes}".strip(" .")
 
         raw_items = payload.get("items") or payload.get("lines") or []
         items: list[NormalizedOrderItem] = []

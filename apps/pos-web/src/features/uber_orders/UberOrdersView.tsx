@@ -17,10 +17,11 @@ import {
   PackageCheck,
   Ban,
   Share2,
+  MessageCircle,
 } from 'lucide-react';
 import { usePosSession } from '../../session';
 
-export type MarketplaceProvider = 'UBER_EATS' | 'DIDI_FOOD' | 'RAPPI';
+export type MarketplaceProvider = 'UBER_EATS' | 'DIDI_FOOD' | 'RAPPI' | 'WHATSAPP';
 
 interface ChannelOrderLine {
   id: string;
@@ -114,6 +115,20 @@ const PROVIDER_CONFIG: Record<
     totalLabel: 'Total Pagado en Rappi:',
     iconBg: '#831843',
     icon: <ShoppingBag size={24} style={{ color: '#ec4899' }} />,
+  },
+  WHATSAPP: {
+    name: 'WhatsApp',
+    shortName: 'WhatsApp',
+    defaultCustomer: 'Cliente WhatsApp',
+    apiPath: 'whatsapp',
+    brandColor: '#14532d',
+    accentColor: '#16a34a',
+    lightBg: '#f0fdf4',
+    borderActive: '#16a34a',
+    emptyText: 'No hay pedidos de WhatsApp en este estado',
+    totalLabel: 'Total del pedido WhatsApp:',
+    iconBg: '#14532d',
+    icon: <MessageCircle size={24} style={{ color: '#16a34a' }} />,
   },
 };
 
@@ -511,4 +526,8 @@ export function DidiOrdersView() {
 
 export function RappiOrdersView() {
   return <ChannelOrdersView provider="RAPPI" />;
+}
+
+export function WhatsAppOrdersView() {
+  return <ChannelOrdersView provider="WHATSAPP" />;
 }

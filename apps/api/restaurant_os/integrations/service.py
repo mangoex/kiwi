@@ -15,7 +15,9 @@ from .rappi import RappiAdapter
 from .uber_eats import UberEatsAdapter
 from .whatsapp import (
     WhatsAppAdapter,
+    _is_whatsapp_order_branch,
     _normalize_match_text,
+    compute_whatsapp_line_modifier_cents,
     validate_whatsapp_line_modifiers,
 )
 
@@ -379,10 +381,26 @@ class ChannelIntegrationService:
         )
 
         if existing_meta:
+            existing_order = (
+                session.execute(
+                    sa.select(
+                        models.orders.c.folio,
+                        models.orders.c.status,
+                        models.orders.c.total_cents,
+                        models.orders.c.branch_id,
+                    ).where(models.orders.c.id == existing_meta["order_id"])
+                )
+                .mappings()
+                .first()
+            )
             return {
                 "status": "already_processed",
                 "order_id": existing_meta["order_id"],
                 "external_order_id": normalized.external_order_id,
+                "folio": existing_order["folio"] if existing_order else None,
+                "order_status": existing_order["status"] if existing_order else None,
+                "total_cents": existing_order["total_cents"] if existing_order else None,
+                "branch_id": existing_order["branch_id"] if existing_order else None,
             }
 
         # Resolve target branch from external_store_id
@@ -399,6 +417,40 @@ class ChannelIntegrationService:
             ).scalar_one_or_none()
             if store_mapping:
                 target_branch_id = str(store_mapping)
+
+        if not target_branch_id and isinstance(payload, dict) and payload.get("branch_id"):
+            explicit_bid = str(payload.get("branch_id")).strip()
+            explicit_branch = session.execute(
+                sa.select(models.branches.c.id).where(
+                    models.branches.c.organization_id == organization_id,
+                    models.branches.c.id == explicit_bid,
+                    models.branches.c.status == "active",
+                )
+            ).scalar_one_or_none()
+            if not explicit_branch:
+                from restaurant_os.operations import BusinessError
+
+                raise BusinessError(
+                    "branch_not_found",
+                    "La sucursal indicada para el pedido no existe o está inactiva.",
+                )
+            target_branch_id = str(explicit_branch)
+
+        if not target_branch_id and provider == "WHATSAPP":
+            active_branches = list(
+                session.execute(
+                    sa.select(models.branches.c.id, models.branches.c.name).where(
+                        models.branches.c.organization_id == organization_id,
+                        models.branches.c.status == "active",
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            for ab in active_branches:
+                if _is_whatsapp_order_branch(ab):
+                    target_branch_id = str(ab["id"])
+                    break
 
         if not target_branch_id:
             # Fallback to first active branch in organization or any branch
@@ -474,9 +526,20 @@ class ChannelIntegrationService:
         payment_intent = (
             "whatsapp_cod" if provider == "WHATSAPP" else f"marketplace_{provider.lower()}"
         )
+        raw_order_type = (
+            str(payload.get("order_type") or "delivery").strip().lower()
+            if isinstance(payload, dict)
+            else "delivery"
+        )
+        order_type = (
+            "takeout"
+            if provider == "WHATSAPP"
+            and raw_order_type in ("takeout", "pickup", "recoger", "para_llevar")
+            else "delivery"
+        )
         from restaurant_os.delivery_fee import require_compatible_channel
 
-        require_compatible_channel(session, target_branch_id, "delivery", provider)
+        require_compatible_channel(session, target_branch_id, order_type, provider)
         delivery_address_str = ""
         if isinstance(normalized.raw_payload, dict):
             delivery_address_str = str(normalized.raw_payload.get("delivery_address") or "")
@@ -515,7 +578,13 @@ class ChannelIntegrationService:
             if isinstance(payload, dict)
             else []
         )
-        prepared_lines: list[tuple[str, Any, str]] = []
+        authoritative_pricing = bool(
+            provider == "WHATSAPP"
+            and isinstance(payload, dict)
+            and payload.get("_authoritative_pricing")
+        )
+        prepared_lines: list[tuple[str, Any, str, int, int, int]] = []
+        recomputed_total_cents = 0
         for idx, line in enumerate(normalized.items):
             prod_id = str(line.product_id or fallback_prod_id)
             if provider == "WHATSAPP":
@@ -557,7 +626,57 @@ class ChannelIntegrationService:
                     line.product_name,
                     line.selected_modifiers,
                 )
-            prepared_lines.append((str(uuid.uuid4()), line, str(prod_id)))
+
+            unit_price_cents = int(line.unit_price_cents)
+            mod_total_cents = 0
+            line_total_cents = int(line.line_total_cents)
+            if provider == "WHATSAPP" and (authoritative_pricing or unit_price_cents <= 0):
+                db_price = session.execute(
+                    sa.select(models.price_versions.c.price_cents)
+                    .where(
+                        models.price_versions.c.organization_id == organization_id,
+                        models.price_versions.c.product_id == str(prod_id),
+                        models.price_versions.c.valid_to.is_(None),
+                    )
+                    .order_by(models.price_versions.c.valid_from.desc())
+                    .limit(1)
+                ).scalar_one_or_none()
+                if db_price is None:
+                    raise BusinessError(
+                        "product_price_missing",
+                        f"El producto '{line.product_name}' no tiene precio vigente en la BD.",
+                    )
+                unit_price_cents = int(db_price)
+                if not is_fixed_combo:
+                    mod_total_cents = compute_whatsapp_line_modifier_cents(
+                        session,
+                        organization_id,
+                        target_branch_id,
+                        str(prod_id),
+                        line.selected_modifiers,
+                    )
+                line_total_cents = (unit_price_cents + mod_total_cents) * int(line.quantity)
+            recomputed_total_cents += line_total_cents
+            prepared_lines.append(
+                (
+                    str(uuid.uuid4()),
+                    line,
+                    str(prod_id),
+                    unit_price_cents,
+                    mod_total_cents,
+                    line_total_cents,
+                )
+            )
+
+        is_wa_authoritative = (
+            provider == "WHATSAPP"
+            and (authoritative_pricing or int(normalized.total_cents) <= 0)
+        )
+        order_total_cents = (
+            recomputed_total_cents
+            if is_wa_authoritative
+            else int(normalized.total_cents)
+        )
 
         session.execute(
             models.orders.insert().values(
@@ -580,10 +699,10 @@ class ChannelIntegrationService:
                 folio=daily_folio,
                 channel=provider,
                 status=order_status,
-                total_cents=normalized.total_cents,
+                total_cents=order_total_cents,
                 currency=normalized.currency,
                 owner_name=normalized.customer_name,
-                order_type="delivery",
+                order_type=order_type,
                 payment_method_intent=payment_intent,
                 version=1,
                 created_at=now,
@@ -592,7 +711,14 @@ class ChannelIntegrationService:
         )
 
         # Insert lines
-        for line_id, line, prod_id in prepared_lines:
+        for (
+            line_id,
+            line,
+            prod_id,
+            unit_price_cents,
+            mod_total_cents,
+            line_total_cents,
+        ) in prepared_lines:
             persisted_line = {
                 "id": line_id,
                 "product_id": prod_id,
@@ -606,11 +732,11 @@ class ChannelIntegrationService:
                     product_id=prod_id,
                     product_name=line.product_name,
                     quantity=line.quantity,
-                    unit_price_cents=line.unit_price_cents,
-                    line_total_cents=line.line_total_cents,
+                    unit_price_cents=unit_price_cents,
+                    line_total_cents=line_total_cents,
                     station="kitchen",
                     selected_modifiers=line.selected_modifiers,
-                    modifier_total_cents=0,
+                    modifier_total_cents=mod_total_cents,
                     line_notes=line.special_instructions,
                     status="active",
                     revision=1,
@@ -665,6 +791,7 @@ class ChannelIntegrationService:
             "display_code": normalized.display_code,
             "branch_id": target_branch_id,
             "order_status": order_status,
+            "total_cents": order_total_cents,
         }
 
     def list_pos_orders(

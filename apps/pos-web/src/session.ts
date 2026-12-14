@@ -46,6 +46,7 @@ export interface PosModuleAvailability {
   uber_eats: boolean;
   didi_food: boolean;
   rappi: boolean;
+  whatsapp: boolean;
   invoicing: boolean;
 }
 

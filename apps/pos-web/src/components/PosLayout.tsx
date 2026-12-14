@@ -21,6 +21,7 @@ import {
   ClipboardCheck,
   Utensils,
   Bell,
+  MessageCircle,
 } from 'lucide-react';
 import { usePosSession, clearPosSession } from '../session';
 import AttendanceClockModal from '../features/attendance/AttendanceClockModal';
@@ -44,6 +45,7 @@ const PosLayout = () => {
     uber_eats: false,
     didi_food: false,
     rappi: false,
+    whatsapp: false,
     invoicing: false,
   };
   const canReadOrders = hasPermission('orders.read');
@@ -52,6 +54,7 @@ const PosLayout = () => {
   const [uberOrderCount, setUberOrderCount] = useState(0);
   const [didiOrderCount, setDidiOrderCount] = useState(0);
   const [rappiOrderCount, setRappiOrderCount] = useState(0);
+  const [whatsappOrderCount, setWhatsappOrderCount] = useState(0);
   const pendingOrderRequestSequence = useRef(0);
 
   const refreshPendingOrderCount = useCallback(async () => {
@@ -62,6 +65,7 @@ const PosLayout = () => {
       setUberOrderCount(0);
       setDidiOrderCount(0);
       setRappiOrderCount(0);
+      setWhatsappOrderCount(0);
       return;
     }
     try {
@@ -125,12 +129,26 @@ const PosLayout = () => {
     } catch {
       // Ignore transient errors
     }
+
+    if (posModules.whatsapp) try {
+      const whatsappOrders = await fetchApi<Array<{ status: string }>>(
+        `/pos/whatsapp/orders?branch_id=${encodeURIComponent(branchId)}`,
+        { headers: { 'Cache-Control': 'no-cache' } }
+      );
+      if (Array.isArray(whatsappOrders)) {
+        const activeCount = whatsappOrders.filter((o) => ['PENDING', 'ACCEPTED', 'PREPARING', 'READY'].includes(o.status)).length;
+        setWhatsappOrderCount(activeCount);
+      }
+    } catch {
+      // Ignore transient errors
+    }
   }, [
     branchId,
     canReadOrders,
     posModules.uber_eats,
     posModules.didi_food,
     posModules.rappi,
+    posModules.whatsapp,
   ]);
 
   useEffect(() => {
@@ -138,6 +156,7 @@ const PosLayout = () => {
     setUberOrderCount(0);
     setDidiOrderCount(0);
     setRappiOrderCount(0);
+    setWhatsappOrderCount(0);
     void refreshPendingOrderCount();
     const interval = window.setInterval(() => void refreshPendingOrderCount(), PENDING_ORDER_REFRESH_MS);
     const refreshOnFocus = () => void refreshPendingOrderCount();
@@ -169,6 +188,7 @@ const PosLayout = () => {
     ...(posModules.uber_eats ? [{ path: '/uber-orders', label: 'Uber Eats', icon: <Share2 size={22} style={{ color: '#10b981' }} /> }] : []),
     ...(posModules.didi_food ? [{ path: '/didi-orders', label: 'DiDi Food', icon: <Bike size={22} style={{ color: '#f97316' }} /> }] : []),
     ...(posModules.rappi ? [{ path: '/rappi-orders', label: 'Rappi', icon: <ShoppingBag size={22} style={{ color: '#ec4899' }} /> }] : []),
+    ...(posModules.whatsapp ? [{ path: '/whatsapp-orders', label: 'WhatsApp', icon: <MessageCircle size={22} style={{ color: '#16a34a' }} /> }] : []),
     ...(posModules.invoicing ? [{ path: '/invoicing', label: 'Facturación', icon: <FileText size={22} /> }] : []),
     { path: '__attendance__', label: 'Checador', icon: <Timer size={22} /> },
     ...(hasPermission('inventory.count.capture') || hasPermission('inventory.count')
@@ -227,6 +247,7 @@ const PosLayout = () => {
             const isUberItem = item.path === '/uber-orders';
             const isDidiItem = item.path === '/didi-orders';
             const isRappiItem = item.path === '/rappi-orders';
+            const isWhatsappItem = item.path === '/whatsapp-orders';
             const badgeCount = isOrdersItem
               ? pendingOrderCount
               : isUberItem
@@ -235,6 +256,8 @@ const PosLayout = () => {
               ? didiOrderCount
               : isRappiItem
               ? rappiOrderCount
+              : isWhatsappItem
+              ? whatsappOrderCount
               : 0;
             const dueAlarmCount = isOrdersItem ? scheduledDueCount : 0;
             const accessibleLabel = [
