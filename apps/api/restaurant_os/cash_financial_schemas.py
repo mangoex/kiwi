@@ -28,6 +28,13 @@ class CashSummaryV2(FinancialRecord):
     sales_total_cents: int | None = None
     payment_total_cents: int | None = None
     cash_payment_cents: int | None = None
+    debit_payment_cents: int | None = None
+    credit_payment_cents: int | None = None
+    transfer_payment_cents: int | None = None
+    platform_payment_cents: int | None = None
+    gross_sales_cents: int | None = None
+    tax_total_cents: int | None = None
+    net_sales_cents: int | None = None
     opening_cash_cents: int | None = None
     expected_cash_cents: int | None = None
     deposit_cents: int | None = None

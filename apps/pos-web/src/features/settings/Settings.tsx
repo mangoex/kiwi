@@ -538,17 +538,31 @@ const Settings = () => {
                     </time>.
                   </p>
                   <dl>
-                    <div><dt>Venta</dt><dd>{money(summary.sales_total_cents)}</dd></div>
-                    <div><dt>Pagos</dt><dd>{money(summary.payment_total_cents)}</dd></div>
+                    <div><dt>Venta bruta</dt><dd>{money(summary.gross_sales_cents ?? summary.sales_total_cents)}</dd></div>
+                    <div><dt>Impuestos</dt><dd>{money(summary.tax_total_cents ?? (summary.sales_total_cents !== undefined ? 0 : undefined))}</dd></div>
+                    <div><dt>Venta neta</dt><dd>{money(summary.net_sales_cents ?? summary.sales_total_cents)}</dd></div>
+                    <div><dt>Pagos totales</dt><dd>{money(summary.payment_total_cents)}</dd></div>
                     <div><dt>Efectivo esperado</dt><dd>{money(summary.expected_cash_cents)}</dd></div>
                     <div><dt>Fondo inicial</dt><dd>{money(summary.opening_cash_cents)}</dd></div>
+                  </dl>
+                  <h4 className="shift-closure-subtitle">Desglose de pagos y operación</h4>
+                  <dl>
+                    <div><dt>Efectivo</dt><dd>{money(summary.cash_payment_cents)}</dd></div>
+                    <div><dt>Tarjeta débito</dt><dd>{money(summary.debit_payment_cents)}</dd></div>
+                    <div><dt>Tarjeta crédito</dt><dd>{money(summary.credit_payment_cents)}</dd></div>
+                    <div><dt>Transferencia</dt><dd>{money(summary.transfer_payment_cents)}</dd></div>
+                    {(summary.platform_payment_cents ?? 0) > 0 && (
+                      <div><dt>Plataforma</dt><dd>{money(summary.platform_payment_cents)}</dd></div>
+                    )}
                     <div><dt>Pagos confirmados</dt><dd>{summary.confirmed_payment_count ?? 'No disponible'}</dd></div>
                     <div><dt>Pedidos cerrados</dt><dd>{summary.closed_order_count ?? 'No disponible'}</dd></div>
                   </dl>
                   {canReadUserCuts && (
-                    <Button variant="secondary" onClick={() => setActiveTab('user-cuts')}>
-                      Contar efectivo, fondo e imprimir corte
-                    </Button>
+                    <div className="shift-closure-actions">
+                      <Button variant="secondary" onClick={() => setActiveTab('user-cuts')}>
+                        Contar efectivo, fondo e imprimir corte
+                      </Button>
+                    </div>
                   )}
                 </section>
               )}

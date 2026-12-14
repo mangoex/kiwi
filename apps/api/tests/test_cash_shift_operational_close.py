@@ -932,3 +932,49 @@ def test_payment_snapshot_failure_rolls_back_all_payment_artifacts() -> None:
         for table in protected_tables:
             count = session.execute(sa.select(sa.func.count()).select_from(table)).scalar_one()
             assert count == before_counts[table.name]
+
+
+def test_operational_close_summary_includes_payment_methods_and_gross_tax_net() -> None:
+    client = _client_with_seeded_database()
+    open_resp = _open_shift(client, 50000)
+    assert open_resp.status_code == 200
+    shift_id = open_resp.json()["id"]
+
+    for method in ("cash", "debit_card", "credit_card", "transfer"):
+        order_resp = client.post(
+            "/api/v1/orders",
+            headers=_admin_headers(),
+            json={"lines": [{"product_id": "018f6f73-2d0a-74f0-8f1c-000000000111", "quantity": 1}]},
+        )
+        assert order_resp.status_code == 200
+        order = order_resp.json()
+        pay_resp = client.post(
+            f"/api/v1/orders/{order['id']}/payments",
+            headers=_admin_headers(),
+            json={
+                "method": method,
+                "amount_cents": order["total_cents"],
+                "register_id": "CAJA-01",
+            },
+        )
+        assert pay_resp.status_code == 200
+
+    close_resp = client.post(
+        f"/api/v1/cash/shifts/{shift_id}/close-operationally",
+        headers={**_admin_headers(), "Idempotency-Key": "close-breakdown-001"},
+        json={},
+    )
+    assert close_resp.status_code == 200
+    body = close_resp.json()
+    assert list(_validators()["cash-shift-operational-close-response-v1.schema.json"].iter_errors(body)) == []
+    summary = body["closure"]["summary_snapshot"]
+    unit_price = summary["cash_payment_cents"]
+    assert unit_price > 0
+    assert summary["debit_payment_cents"] == unit_price
+    assert summary["credit_payment_cents"] == unit_price
+    assert summary["transfer_payment_cents"] == unit_price
+    assert summary["platform_payment_cents"] == 0
+    assert summary["payment_total_cents"] == unit_price * 4
+    assert summary["gross_sales_cents"] == unit_price * 4
+    assert summary["tax_total_cents"] == 0
+    assert summary["net_sales_cents"] == unit_price * 4

@@ -10197,20 +10197,64 @@ def _cash_summary_for_shift(session: Session, shift: dict[str, Any]) -> dict[str
     closed_order_ids: set[str] = set()
     payment_total = 0
     confirmed_payment_count = 0
+    debit_payment_cents = 0
+    credit_payment_cents = 0
+    transfer_payment_cents = 0
+    platform_payment_cents = 0
     for payment in session.execute(
         sa.select(models.payments).where(
             models.payments.c.cash_shift_id == shift["id"], models.payments.c.status == "CONFIRMED"
         )
     ).mappings():
-        payment_total += int(payment["amount_cents"])
-        sales_total += int(payment["amount_cents"])
+        amount = int(payment["amount_cents"])
+        payment_total += amount
+        sales_total += amount
         confirmed_payment_count += 1
         closed_order_ids.add(str(payment["order_id"]))
+        method = str(payment["method"] or "").strip().lower()
+        if method in {"debit", "debit_card", "card_debit", "card"}:
+            debit_payment_cents += amount
+        elif method in {"credit", "credit_card", "card_credit"}:
+            credit_payment_cents += amount
+        elif method in {"transfer", "bank_transfer", "spei"}:
+            transfer_payment_cents += amount
+        elif method == "platform":
+            platform_payment_cents += amount
+
+    snapshots = session.execute(
+        sa.select(
+            models.sales_operation_snapshots.c.gross_cents,
+            models.sales_operation_snapshots.c.net_cents,
+            models.sales_operation_snapshots.c.tax_cents,
+        ).where(models.sales_operation_snapshots.c.cash_shift_id == shift["id"])
+    ).mappings().all()
+    if snapshots:
+        gross_sales_cents = sum(
+            int(row["gross_cents"]) for row in snapshots if row["gross_cents"] is not None
+        )
+        net_sales_cents = sum(
+            int(row["net_cents"]) for row in snapshots if row["net_cents"] is not None
+        )
+        tax_total_cents = sum(
+            int(row["tax_cents"]) for row in snapshots if row["tax_cents"] is not None
+        )
+    else:
+        gross_sales_cents = sales_total
+        net_sales_cents = sales_total
+        tax_total_cents = 0
+
     ledger = calculate_expected_cash(session, str(shift["id"]))
     return {
         "sales_total_cents": sales_total,
         "payment_total_cents": payment_total,
         "cash_payment_cents": ledger["cash_payment_cents"],
+        "debit_payment_cents": debit_payment_cents,
+        "credit_payment_cents": credit_payment_cents,
+        "transfer_payment_cents": transfer_payment_cents,
+        "platform_payment_cents": platform_payment_cents,
+        "gross_sales_cents": gross_sales_cents,
+        "tax_total_cents": tax_total_cents,
+        "net_sales_cents": net_sales_cents,
         "opening_cash_cents": ledger["opening_cash_cents"],
         "expected_cash_cents": ledger["expected_cash_cents"],
         "deposit_cents": ledger["deposit_cents"],
