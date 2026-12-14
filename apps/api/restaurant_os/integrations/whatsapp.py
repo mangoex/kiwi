@@ -685,6 +685,151 @@ def _match_catalog_products_in_text(
     return [prod for _, prod in matched]
 
 
+def _prompt_uses_default_product_mode(system_prompt: str | None) -> bool:
+    norm = _normalize_match_text(system_prompt or "")
+    return any(
+        marker in norm
+        for marker in (
+            "no muestres opciones para personalizar",
+            "no preguntes tamano",
+            "tamano predeterminado",
+            "no preguntes tamaño",
+            "tamaño predeterminado",
+        )
+    )
+
+
+def detect_human_intervention(payload: Mapping[str, Any]) -> bool:
+    if not isinstance(payload, Mapping):
+        return False
+    if payload.get("from_me") is True or payload.get("fromMe") is True:
+        return True
+    sender_type = str(payload.get("sender_type") or "").strip().lower()
+    if sender_type in ("agent", "human", "team"):
+        return True
+    ev_type = str(
+        payload.get("event") or payload.get("event_type") or payload.get("type") or ""
+    ).strip().lower()
+    return ev_type in ("human_intervention", "agent_message")
+
+
+def detect_unsolicited_media(payload: Mapping[str, Any], incoming_text: str | None) -> bool:
+    if not isinstance(payload, Mapping):
+        return False
+    media_types = {"audio", "voice", "sticker", "video", "document"}
+    top_type = str(payload.get("type") or payload.get("message_type") or "").strip().lower()
+    if top_type in media_types and not incoming_text:
+        return True
+    entries = payload.get("entry")
+    if isinstance(entries, list):
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                continue
+            for change in entry.get("changes") or []:
+                val = change.get("value") if isinstance(change, Mapping) else None
+                if not isinstance(val, Mapping):
+                    continue
+                for msg in val.get("messages") or []:
+                    if isinstance(msg, Mapping):
+                        mtype = str(msg.get("type") or "").strip().lower()
+                        if mtype in media_types and not incoming_text:
+                            return True
+    return False
+
+
+_ESCALATION_RE = re.compile(
+    r"\b(?:hablar\s+con\s+(?:una\s+persona|un\s+humano|alguien|asesor|agente)|"
+    r"queja|reclamo|asesor\s+humano|agente\s+humano)\b",
+    re.IGNORECASE,
+)
+
+_REOPEN_ORDER_RE = re.compile(
+    r"\b(?:nuevo\s+pedido|levantar\s+(?:un\s+)?(?:nuevo\s+)?pedido|"
+    r"hacer\s+(?:un\s+)?pedido|quiero\s+(?:pedir|ordenar))\b",
+    re.IGNORECASE,
+)
+
+
+def detect_escalation_intent(text: str | None) -> bool:
+    if not text:
+        return False
+    return bool(_ESCALATION_RE.search(_normalize_match_text(text)))
+
+
+def detect_reopen_order_intent(text: str | None) -> bool:
+    if not text:
+        return False
+    return bool(_REOPEN_ORDER_RE.search(_normalize_match_text(text)))
+
+
+def resolve_default_whatsapp_modifiers(
+    session: Session,
+    organization_id: str,
+    branch_id: str | None,
+    product_id: str,
+    selected_modifiers: list[Any] | None,
+) -> list[dict[str, Any]]:
+    """Fill missing required modifier groups with deterministic default options."""
+    resolved: list[dict[str, Any]] = []
+    for sel in selected_modifiers or []:
+        if isinstance(sel, Mapping):
+            resolved.append(dict(sel))
+        elif isinstance(sel, str) and sel.strip():
+            resolved.append({"name": sel.strip()})
+
+    catalog = load_whatsapp_modifier_catalog(
+        session, organization_id, branch_id, [str(product_id)]
+    )
+    prod_entry = catalog.get(str(product_id))
+    if not prod_entry:
+        return resolved
+    groups: list[dict[str, Any]] = prod_entry.get("modifier_groups") or []
+    if not groups:
+        return resolved
+
+    option_to_group: dict[str, str] = {}
+    option_name_to_group: dict[str, list[str]] = {}
+    for g in groups:
+        for opt in g["options"]:
+            option_to_group[opt["id"]] = g["id"]
+            option_name_to_group.setdefault(_normalize_match_text(opt["name"]), []).append(g["id"])
+
+    counts: dict[str, int] = {g["id"]: 0 for g in groups}
+    for sel in resolved:
+        oid = str(sel.get("option_id") or sel.get("id") or "").strip()
+        gid = str(sel.get("group_id") or "").strip()
+        oname = _normalize_match_text(
+            str(sel.get("name") or sel.get("option_name") or sel.get("option") or "")
+        )
+        if oid and oid in option_to_group:
+            counts[option_to_group[oid]] += 1
+        elif gid and gid in counts:
+            counts[gid] += 1
+        elif oname and oname in option_name_to_group:
+            counts[option_name_to_group[oname][0]] += 1
+
+    for g in groups:
+        if not g.get("is_required"):
+            continue
+        needed = max(0, int(g.get("minimum_selections") or 1) - counts[g["id"]])
+        if needed <= 0 or not g.get("options"):
+            continue
+        opts = list(g["options"])
+        # Prefer "panela" as default cheese when multiple cheese options exist
+        panela_opts = [o for o in opts if "panela" in _normalize_match_text(o["name"])]
+        ordered_candidates = panela_opts + [o for o in opts if o not in panela_opts]
+        for opt in ordered_candidates[:needed]:
+            resolved.append(
+                {
+                    "option_id": opt["id"],
+                    "name": opt["name"],
+                    "group_id": g["id"],
+                    "group_name": g["name"],
+                }
+            )
+    return resolved
+
+
 def validate_whatsapp_line_modifiers(
     session: Session,
     organization_id: str,
@@ -1363,6 +1508,11 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                     cat = str(r.get("category_name") or "Menú General")
                     pname = str(r["name"])
                     pdesc = str(r.get("description") or "").strip()
+                    if _normalize_match_text(pdesc).rstrip(".") in {
+                        "producto creado desde admin",
+                        "producto creado desde administrador",
+                    }:
+                        pdesc = ""
                     price_cents = price_map.get(pid)
                     price_txt = (
                         f" — ${price_cents / 100:,.2f} MXN" if price_cents is not None else ""
@@ -1539,13 +1689,50 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                 "Es cliente nuevo; salúdalo cálidamente y pregúntale su nombre."
             )
         )
+        use_default_mode = _prompt_uses_default_product_mode(system_prompt)
+        prep_line = (
+            "" if use_default_mode else f"- Tiempo estimado de preparación: {prep_str} minutos\n"
+        )
+        variations_block = (
+            "- REGLAS DE TOMA ÁGIL DEL PROMPT MAESTRO:\n"
+            "  * Respeta estrictamente las instrucciones del Prompt Maestro: NO preguntes tamaño "
+            "ni muestres opciones para personalizar (aderezos, quesos, frituras o ingredientes) "
+            "salvo que el cliente pida un cambio específico.\n"
+            "  * Toma cada producto con su tamaño y configuración predeterminada y registra el "
+            "pedido invocando `register_whatsapp_order` en el mismo mensaje de cierre.\n\n"
+            if use_default_mode
+            else (
+                "- REGLAS DE VARIACIONES Y MODIFICADORES:\n"
+                "  * Cuando el cliente pida uno o más platillos que tengan '↳ Variaciones:', "
+                "revisa TODOS sus grupos de modificadores, extras/ingredientes y comentarios "
+                "antes de confirmar el pedido.\n"
+                "  * SIEMPRE debes preguntar al cliente por TODOS los grupos de modificadores "
+                "configurados para CADA platillo que aún no haya elegido —tanto las selecciones "
+                "OBLIGATORIAS como los grupos opcionales de personalización (por ejemplo: tipo de "
+                "pan, tipo de queso, aderezo, proteína, tamaño, tipo de leche o guarnición).\n"
+                "  * Para cada grupo, enumera TODAS las opciones disponibles exactamente como "
+                "aparecen en el menú (indicando mínimo/máximo y su costo extra cuando aplique), "
+                "sin omitir ni resumir opciones.\n"
+                "  * Si una opción elegida o disponible incluye modificadores anidados "
+                "('al elegir también preguntar'), pregunta también TODOS sus grupos y opciones "
+                "antes de confirmar.\n"
+                "  * Pregunta también de forma amable por los Extras/Ingredientes y Comentarios "
+                "disponibles cuando existan para el platillo.\n"
+                "  * En pedidos con varios platillos o varias piezas de un mismo platillo, "
+                "pregunta y confirma los modificadores de CADA platillo/pieza por separado.\n"
+                "  * Respeta si el cliente indica explícitamente que no desea un grupo opcional "
+                "(por ejemplo 'sin queso'), y nunca des por cerrado ni confirmado un platillo "
+                "mientras falte elegir alguna variación OBLIGATORIA o quede un grupo configurado "
+                "sin preguntar.\n\n"
+            )
+        )
         live_block = (
             "\n\n=== DATOS EN TIEMPO REAL DE LA BASE DE DATOS (KIWI POS) ===\n"
             f"- {customer_status_line}\n"
             f"- Domicilios guardados del cliente: {addr_str}\n"
             f"- Platillos favoritos del cliente: {fav_str}\n"
             f"- Historial de pedidos recientes: {past_str}\n"
-            f"- Tiempo estimado de preparación: {prep_str} minutos\n"
+            f"{prep_line}"
             "- Sucursales activas (ubicación, teléfono, estado actual, horarios y "
             f"disponibilidad de pedidos por WhatsApp):\n{branches_str}\n\n"
             "- REGLAS DE COBERTURA DE PEDIDOS POR WHATSAPP (LANZAMIENTO):\n"
@@ -1575,28 +1762,7 @@ class WhatsAppAdapter(IOrderChannelAdapter):
             "    3. Continúa tomando su pedido normalmente (platillos, variaciones obligatorias "
             f"y modalidad recoger en {_WHATSAPP_ORDER_BRANCH_NAME} o a domicilio) sin rechazar el "
             "pedido.\n\n"
-            "- REGLAS DE VARIACIONES Y MODIFICADORES:\n"
-            "  * Cuando el cliente pida uno o más platillos que tengan '↳ Variaciones:', "
-            "revisa TODOS sus grupos de modificadores, extras/ingredientes y comentarios "
-            "antes de confirmar el pedido.\n"
-            "  * SIEMPRE debes preguntar al cliente por TODOS los grupos de modificadores "
-            "configurados para CADA platillo que aún no haya elegido —tanto las selecciones "
-            "OBLIGATORIAS como los grupos opcionales de personalización (por ejemplo: tipo de "
-            "pan, tipo de queso, aderezo, proteína, tamaño, tipo de leche o guarnición).\n"
-            "  * Para cada grupo, enumera TODAS las opciones disponibles exactamente como "
-            "aparecen en el menú (indicando mínimo/máximo y su costo extra cuando aplique), "
-            "sin omitir ni resumir opciones.\n"
-            "  * Si una opción elegida o disponible incluye modificadores anidados "
-            "('al elegir también preguntar'), pregunta también TODOS sus grupos y opciones "
-            "antes de confirmar.\n"
-            "  * Pregunta también de forma amable por los Extras/Ingredientes y Comentarios "
-            "disponibles cuando existan para el platillo.\n"
-            "  * En pedidos con varios platillos o varias piezas de un mismo platillo, "
-            "pregunta y confirma los modificadores de CADA platillo/pieza por separado.\n"
-            "  * Respeta si el cliente indica explícitamente que no desea un grupo opcional "
-            "(por ejemplo 'sin queso'), y nunca des por cerrado ni confirmado un platillo "
-            "mientras falte elegir alguna variación OBLIGATORIA o quede un grupo configurado "
-            "sin preguntar.\n\n"
+            f"{variations_block}"
             "- REGLAS DE REGISTRO REAL DE PEDIDO EN POS:\n"
             "  * Cuando el cliente confirme explícitamente sus platillos, todos los modificadores "
             "obligatorios/anidados, la modalidad ('takeout' para recoger o 'delivery' a domicilio) "
@@ -1663,7 +1829,10 @@ class WhatsAppAdapter(IOrderChannelAdapter):
             or os.environ.get("RESTAURANTOS_OPENROUTER_API_KEY")
             or os.environ.get("GEMINI_API_KEY")
         )
-        if api_key:
+        ai_error: str | None = None
+        if not api_key:
+            ai_error = "OPENROUTER_API_KEY / GEMINI_API_KEY no configurada en entorno"
+        else:
             try:
                 base_url = getattr(
                     settings, "openrouter_base_url", "https://openrouter.ai/api/v1"
@@ -1720,6 +1889,7 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                                     "reply": content_str or None,
                                     "order_payload": parsed_args,
                                     "tool_name": "register_whatsapp_order",
+                                    "ai_error": None,
                                 }
                     if content_str:
                         clean_text, block_payload = _extract_order_confirm_block(content_str)
@@ -1727,9 +1897,19 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                             "reply": clean_text,
                             "order_payload": block_payload,
                             "tool_name": "register_whatsapp_order" if block_payload else None,
+                            "ai_error": None,
                         }
+                    ai_error = "Respuesta vacía del proveedor OpenRouter"
+            except HTTPError as he:
+                try:
+                    err_body = he.read().decode("utf-8", errors="ignore")[:220]
+                except Exception:
+                    err_body = str(he.reason)
+                ai_error = f"HTTP {he.code}: {err_body}"
+                logger.warning("Error invocando OpenRouter para WhatsApp (%s)", ai_error)
             except Exception as e:
-                logger.warning("Error invocando OpenRouter para WhatsApp: %s", e)
+                ai_error = f"{type(e).__name__}: {str(e)[:200]}"
+                logger.warning("Error invocando OpenRouter para WhatsApp: %s", ai_error)
 
         fallback_reply = self._generate_fallback_reply(
             incoming_text=incoming_text,
@@ -1741,6 +1921,7 @@ class WhatsAppAdapter(IOrderChannelAdapter):
             "reply": fallback_reply,
             "order_payload": None,
             "tool_name": None,
+            "ai_error": ai_error,
         }
 
     def _generate_fallback_reply(
@@ -1810,6 +1991,8 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                     "• Wraps Saludables\n• Jugos Verdes y Smoothies"
                 )
             )
+            if len(preview) > 3200:
+                preview = preview[:3200].rsplit("\n", 1)[0] + "\n…"
             fav_note = (
                 f"\n\n⭐ *Tus favoritos registrados:* {effective_favs}"
                 if has_known_name and effective_favs and "Sin platillos" not in effective_favs
@@ -1921,13 +2104,12 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                 f"ℹ️ {_LAUNCH_ORDER_SCOPE_NOTICE}"
             )
 
-        menu_snippet = f"\n\n📋 *Menú disponible:*\n{effective_menu}" if effective_menu else ""
         return (
-            f"¡Con gusto{greeting_name}! 🥝\n\n"
-            f'Recibí tu mensaje: *"{incoming_text}"*.{menu_snippet}\n\n'
+            f"¡Hola{greeting_name}! Con gusto te ayudo con tu pedido para "
+            f"*{_WHATSAPP_ORDER_BRANCH_NAME}*.\n\n"
             f"ℹ️ {_LAUNCH_ORDER_SCOPE_NOTICE}\n\n"
-            f"¿Qué platillos te gustaría incluir en tu pedido para *{_WHATSAPP_ORDER_BRANCH_NAME}* "
-            "y prefieres recoger en sucursal o entrega a domicilio?"
+            "Indícame qué platillos deseas ordenar y si prefieres pasar a recoger en sucursal "
+            "o envío a domicilio."
         )
 
     def normalize_order(

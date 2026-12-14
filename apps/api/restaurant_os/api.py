@@ -9453,6 +9453,147 @@ async def post_whatsapp_webhook(
 
     # If it is a conversational message event
     if incoming_text or event_type in ("MESSAGE", "message") or sender_phone:
+        from restaurant_os.integrations.whatsapp import (
+            _prompt_uses_default_product_mode,
+            detect_escalation_intent,
+            detect_human_intervention,
+            detect_reopen_order_intent,
+            detect_unsolicited_media,
+        )
+
+        # 1. Human / team intervention from WhatsApp Business mobile -> silent pause
+        if detect_human_intervention(payload):
+            if sender_phone:
+                channel_service.log_webhook(
+                    session,
+                    ORGANIZATION_ID,
+                    "WHATSAPP",
+                    "conversation_paused",
+                    f"pause_{event_id}",
+                    None,
+                    {"phone": sender_phone, "reason": "team_intervention"},
+                    "processed",
+                )
+            return {
+                "status": "paused",
+                "event_type": "CONVERSATION_PAUSED",
+                "sender": sender_phone,
+                "reply": None,
+                "message": None,
+                "dispatched": False,
+                "acknowledged": True,
+                "paused": True,
+                "order_created": False,
+            }
+
+        # Check current pause state for sender_phone
+        is_paused = False
+        if sender_phone:
+            from datetime import timedelta
+
+            pause_cutoff = datetime.now(timezone.utc) - timedelta(minutes=60)
+            recent_state_logs = list(
+                session.execute(
+                    sa.select(
+                        models.integration_webhook_logs.c.event_type,
+                        models.integration_webhook_logs.c.payload_raw,
+                        models.integration_webhook_logs.c.created_at,
+                    )
+                    .where(
+                        models.integration_webhook_logs.c.organization_id == ORGANIZATION_ID,
+                        models.integration_webhook_logs.c.provider == "WHATSAPP",
+                        models.integration_webhook_logs.c.event_type.in_(
+                            ("conversation_paused", "conversation_reopened")
+                        ),
+                    )
+                    .order_by(models.integration_webhook_logs.c.created_at.desc())
+                    .limit(30)
+                )
+                .mappings()
+                .all()
+            )
+            for st_row in recent_state_logs:
+                raw_st = st_row.get("payload_raw")
+                if not isinstance(raw_st, dict) or raw_st.get("phone") != sender_phone:
+                    continue
+                if st_row["event_type"] == "conversation_reopened":
+                    is_paused = False
+                    break
+                created_at = st_row.get("created_at")
+                if created_at is not None:
+                    if created_at.tzinfo is None:
+                        created_at = created_at.replace(tzinfo=timezone.utc)
+                    if created_at >= pause_cutoff:
+                        is_paused = True
+                else:
+                    is_paused = True
+                break
+
+        # 2. Escalation (human request / complaint) or unsolicited media -> handoff + pause
+        if detect_escalation_intent(incoming_text) or detect_unsolicited_media(payload, incoming_text):
+            handoff_reply = "En un momento te atiende una persona del equipo."
+            if sender_phone:
+                channel_service.log_webhook(
+                    session,
+                    ORGANIZATION_ID,
+                    "WHATSAPP",
+                    "conversation_paused",
+                    f"pause_{event_id}",
+                    None,
+                    {"phone": sender_phone, "reason": "escalation_or_media"},
+                    "processed",
+                )
+            return_url = config.get("return_url") if config else None
+            client_secret = config.get("client_secret") if config else None
+            dispatched_handoff = False
+            if return_url and sender_phone:
+                try:
+                    dispatched_handoff = channel_service.whatsapp_adapter.dispatch_outgoing_response(
+                        return_url=return_url,
+                        outgoing_secret=client_secret or "",
+                        recipient_phone=sender_phone,
+                        message_text=handoff_reply,
+                    )
+                except Exception as exc:
+                    logger.warning("Error despachando handoff humano WhatsApp: %s", exc)
+            return {
+                "status": "paused",
+                "event_type": "CONVERSATION_PAUSED",
+                "sender": sender_phone,
+                "reply": handoff_reply,
+                "message": handoff_reply,
+                "dispatched": dispatched_handoff,
+                "acknowledged": True,
+                "paused": True,
+                "order_created": False,
+            }
+
+        # 3. Conversation already paused -> reopen only on explicit new order intent
+        if is_paused:
+            if detect_reopen_order_intent(incoming_text) and sender_phone:
+                channel_service.log_webhook(
+                    session,
+                    ORGANIZATION_ID,
+                    "WHATSAPP",
+                    "conversation_reopened",
+                    f"reopen_{event_id}",
+                    None,
+                    {"phone": sender_phone},
+                    "processed",
+                )
+            else:
+                return {
+                    "status": "paused",
+                    "event_type": "CONVERSATION_PAUSED",
+                    "sender": sender_phone,
+                    "reply": None,
+                    "message": None,
+                    "dispatched": False,
+                    "acknowledged": True,
+                    "paused": True,
+                    "order_created": False,
+                }
+
         default_prep_time = int((config.get("default_prep_time_minutes") if config else None) or 25)
         runtime_ctx = channel_service.whatsapp_adapter.build_runtime_context(
             session=session,
@@ -9484,6 +9625,21 @@ async def post_whatsapp_webhook(
                 context=runtime_ctx,
                 conversation_history=runtime_ctx.get("conversation_history"),
             )
+            if ai_turn.get("ai_error"):
+                try:
+                    channel_service.log_webhook(
+                        session,
+                        ORGANIZATION_ID,
+                        "WHATSAPP",
+                        "ai_provider_error",
+                        f"ai_err_{event_id}",
+                        None,
+                        {"model": getattr(settings, "openrouter_model", "default")},
+                        "error",
+                        str(ai_turn["ai_error"])[:300],
+                    )
+                except Exception as log_exc:
+                    logger.warning("Error registrando ai_provider_error: %s", log_exc)
             reply_text = ai_turn.get("reply")
             order_payload = ai_turn.get("order_payload")
 
@@ -9560,6 +9716,9 @@ async def post_whatsapp_webhook(
                         "delivery_notes": str(order_payload.get("delivery_notes") or "").strip(),
                         "items": order_payload.get("items") or [],
                         "_authoritative_pricing": True,
+                        "_apply_default_modifiers": _prompt_uses_default_product_mode(
+                            master_prompt
+                        ),
                     }
                     try:
                         order_res = channel_service.process_webhook_order(
@@ -9672,6 +9831,7 @@ async def post_whatsapp_webhook(
             "message": reply_text,
             "dispatched": dispatched,
             "acknowledged": True,
+            "paused": False,
             "order_created": order_created,
             "order_id": order_id,
             "folio": folio,

@@ -18,6 +18,7 @@ from .whatsapp import (
     _is_whatsapp_order_branch,
     _normalize_match_text,
     compute_whatsapp_line_modifier_cents,
+    resolve_default_whatsapp_modifiers,
     validate_whatsapp_line_modifiers,
 )
 
@@ -583,7 +584,12 @@ class ChannelIntegrationService:
             and isinstance(payload, dict)
             and payload.get("_authoritative_pricing")
         )
-        prepared_lines: list[tuple[str, Any, str, int, int, int]] = []
+        apply_default_modifiers = bool(
+            provider == "WHATSAPP"
+            and isinstance(payload, dict)
+            and payload.get("_apply_default_modifiers")
+        )
+        prepared_lines: list[tuple[str, Any, str, int, int, int, Any]] = []
         recomputed_total_cents = 0
         for idx, line in enumerate(normalized.items):
             prod_id = str(line.product_id or fallback_prod_id)
@@ -617,6 +623,15 @@ class ChannelIntegrationService:
                     "combo_modifiers_not_supported",
                     "Fixed combo does not accept modifier selections",
                 )
+            effective_selected_modifiers = line.selected_modifiers
+            if provider == "WHATSAPP" and not is_fixed_combo and apply_default_modifiers:
+                effective_selected_modifiers = resolve_default_whatsapp_modifiers(
+                    session,
+                    organization_id,
+                    target_branch_id,
+                    str(prod_id),
+                    line.selected_modifiers,
+                )
             if provider == "WHATSAPP" and not is_fixed_combo:
                 validate_whatsapp_line_modifiers(
                     session,
@@ -624,7 +639,7 @@ class ChannelIntegrationService:
                     target_branch_id,
                     str(prod_id),
                     line.product_name,
-                    line.selected_modifiers,
+                    effective_selected_modifiers,
                 )
 
             unit_price_cents = int(line.unit_price_cents)
@@ -653,7 +668,7 @@ class ChannelIntegrationService:
                         organization_id,
                         target_branch_id,
                         str(prod_id),
-                        line.selected_modifiers,
+                        effective_selected_modifiers,
                     )
                 line_total_cents = (unit_price_cents + mod_total_cents) * int(line.quantity)
             recomputed_total_cents += line_total_cents
@@ -665,6 +680,7 @@ class ChannelIntegrationService:
                     unit_price_cents,
                     mod_total_cents,
                     line_total_cents,
+                    effective_selected_modifiers,
                 )
             )
 
@@ -718,6 +734,7 @@ class ChannelIntegrationService:
             unit_price_cents,
             mod_total_cents,
             line_total_cents,
+            effective_selected_modifiers,
         ) in prepared_lines:
             persisted_line = {
                 "id": line_id,
@@ -735,7 +752,7 @@ class ChannelIntegrationService:
                     unit_price_cents=unit_price_cents,
                     line_total_cents=line_total_cents,
                     station="kitchen",
-                    selected_modifiers=line.selected_modifiers,
+                    selected_modifiers=effective_selected_modifiers,
                     modifier_total_cents=mod_total_cents,
                     line_notes=line.special_instructions,
                     status="active",

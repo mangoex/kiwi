@@ -3068,3 +3068,386 @@ def test_tc528_pos_module_availability_exposes_whatsapp_when_enabled_and_mapped(
     )
 
     assert _pos_module_availability(test_db, BRANCH_ID)["whatsapp"] is True
+
+
+def test_tc529a_whatsapp_agile_master_prompt_respects_no_variation_asking_and_applies_default_required_modifiers(  # noqa: E501
+    client, test_db, auth_headers, monkeypatch
+):
+    now = datetime.now(timezone.utc)
+    primavera_id = _seed_primavera_branch(test_db, now)
+
+    cat_id = str(uuid.uuid4())
+    prod_id = str(uuid.uuid4())
+    gid_queso = str(uuid.uuid4())
+    gid_fritura = str(uuid.uuid4())
+    opt_manchego = str(uuid.uuid4())
+    opt_panela = str(uuid.uuid4())
+    opt_fritura = str(uuid.uuid4())
+
+    test_db.execute(
+        models.product_categories.insert().values(
+            id=cat_id,
+            organization_id=ORGANIZATION_ID,
+            name="ENSALADAS",
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.products.insert().values(
+            id=prod_id,
+            organization_id=ORGANIZATION_ID,
+            category_id=cat_id,
+            name="ENSALADA CLASICA CHICA",
+            description="Producto creado desde Admin.",
+            sku="ENS-529A",
+            station="kitchen",
+            catalog_scope="organization",
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.price_versions.insert().values(
+            id=str(uuid.uuid4()),
+            organization_id=ORGANIZATION_ID,
+            product_id=prod_id,
+            price_cents=12500,
+            currency="MXN",
+            valid_from=now,
+            valid_to=None,
+            created_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_groups.insert().values(
+            id=gid_queso,
+            organization_id=ORGANIZATION_ID,
+            product_id=prod_id,
+            name="QUESO CH.",
+            is_required=True,
+            minimum_selections=1,
+            maximum_selections=1,
+            included_selections=1,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    for oid, oname, order in (
+        (opt_manchego, "QUESO MANCHEGO CH", 1),
+        (opt_panela, "QUESO PANELA CH", 2),
+    ):
+        test_db.execute(
+            models.modifier_options.insert().values(
+                id=oid,
+                group_id=gid_queso,
+                name=oname,
+                kitchen_text=oname,
+                effect_type="addon",
+                price_delta_cents=0,
+                display_order=order,
+                status="active",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    test_db.execute(
+        models.modifier_groups.insert().values(
+            id=gid_fritura,
+            organization_id=ORGANIZATION_ID,
+            product_id=prod_id,
+            name="TIPO DE FRITURAS CH",
+            is_required=True,
+            minimum_selections=1,
+            maximum_selections=1,
+            included_selections=1,
+            display_order=2,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_options.insert().values(
+            id=opt_fritura,
+            group_id=gid_fritura,
+            name="FRITURAS CH",
+            kitchen_text="FRITURAS CH",
+            effect_type="addon",
+            price_delta_cents=0,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.commit()
+
+    agile_prompt = (
+        "Eres el asistente de Kiwi La Primavera. "
+        "Toma cada producto exactamente como está en el menú, con su tamaño predeterminado. "
+        "No preguntes tamaño ni muestres opciones para personalizar."
+    )
+    adapter = WhatsAppAdapter()
+    ctx = adapter.build_runtime_context(test_db, ORGANIZATION_ID, "5216679998877")
+    assert "Producto creado desde Admin" not in ctx["menu_items"]
+    rendered = adapter.render_system_prompt(
+        agile_prompt, ctx["customer_name"], ctx["menu_items"], ctx
+    )
+    assert (
+        "SIEMPRE debes preguntar al cliente por TODOS los grupos de modificadores" not in rendered
+    )
+    assert "Tiempo estimado de preparación: 25 minutos" not in rendered
+
+    client.post(
+        "/api/v1/integrations/whatsapp/stores",
+        json={"branch_id": primavera_id, "external_store_id": "wa_primavera", "is_active": True},
+        headers=auth_headers,
+    )
+    cfg_resp = client.post(
+        "/api/v1/integrations/whatsapp/config",
+        json={"is_enabled": True, "auto_accept": False, "master_prompt": agile_prompt},
+        headers=auth_headers,
+    )
+    secret = cfg_resp.json()["webhook_secret"]
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
+
+    class _FakeHttpResp:
+        def __init__(self, data: dict):
+            self._raw = json.dumps(data).encode("utf-8")
+
+        def read(self):
+            return self._raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _fake_urlopen(req, timeout=12.0):
+        return _FakeHttpResp(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_529a",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "register_whatsapp_order",
+                                        "arguments": json.dumps(
+                                            {
+                                                "branch_id": primavera_id,
+                                                "order_type": "takeout",
+                                                "customer_name": "Miguel",
+                                                "items": [
+                                                    {
+                                                        "product_id": prod_id,
+                                                        "product_name": "ENSALADA CLASICA CHICA",
+                                                        "quantity": 1,
+                                                        "modifiers": [],
+                                                    }
+                                                ],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr("restaurant_os.integrations.whatsapp.urlopen", _fake_urlopen)
+
+    resp = client.post(
+        "/api/v1/integrations/whatsapp/webhook",
+        json={
+            "event": "MESSAGE",
+            "message_id": "wamid.conv.529a",
+            "bot_id": "wa_primavera",
+            "from": "5216679998877",
+            "text": "Una ensalada clásica para pasar por ella",
+        },
+        headers={"Authorization": f"Bearer {secret}"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["order_created"] is True
+    assert body["order_status"] == "PENDING"
+
+    line = (
+        test_db.execute(
+            models.order_lines.select().where(models.order_lines.c.order_id == body["order_id"])
+        )
+        .mappings()
+        .first()
+    )
+    assert line is not None
+    mod_names = {m["name"] for m in line["selected_modifiers"]}
+    assert "QUESO PANELA CH" in mod_names
+    assert "FRITURAS CH" in mod_names
+
+
+def test_tc529b_whatsapp_logs_openrouter_error_and_fallback_stays_concise_under_4096(  # noqa: E501
+    client, test_db, auth_headers, monkeypatch
+):
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    now = datetime.now(timezone.utc)
+    _seed_primavera_branch(test_db, now)
+    client.post(
+        "/api/v1/integrations/whatsapp/stores",
+        json={"branch_id": BRANCH_ID, "external_store_id": "wa_primavera", "is_active": True},
+        headers=auth_headers,
+    )
+    cfg_resp = client.post(
+        "/api/v1/integrations/whatsapp/config",
+        json={"is_enabled": True, "auto_accept": False},
+        headers=auth_headers,
+    )
+    secret = cfg_resp.json()["webhook_secret"]
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-secret-should-not-leak")
+
+    def _failing_urlopen(req, timeout=12.0):
+        raise HTTPError(
+            req.full_url,
+            401,
+            "Unauthorized",
+            {},  # type: ignore[arg-type]
+            BytesIO(b'{"error":{"message":"Invalid API key"}}'),
+        )
+
+    monkeypatch.setattr("restaurant_os.integrations.whatsapp.urlopen", _failing_urlopen)
+
+    resp = client.post(
+        "/api/v1/integrations/whatsapp/webhook",
+        json={
+            "event": "MESSAGE",
+            "message_id": "wamid.conv.529b",
+            "bot_id": "wa_primavera",
+            "from": "5216671110000",
+            "text": "Voy a pasar por ella",
+        },
+        headers={"Authorization": f"Bearer {secret}"},
+    )
+    assert resp.status_code == 200
+    reply = resp.json()["reply"]
+    assert "Recibí tu mensaje" not in reply
+    assert len(reply) < 800
+
+    err_log = (
+        test_db.execute(
+            models.integration_webhook_logs.select().where(
+                models.integration_webhook_logs.c.event_type == "ai_provider_error"
+            )
+        )
+        .mappings()
+        .first()
+    )
+    assert err_log is not None
+    assert err_log["status"] == "error"
+    assert "HTTP 401" in (err_log["error_message"] or "")
+    assert "sk-secret-should-not-leak" not in (err_log["error_message"] or "")
+
+
+def test_tc529c_whatsapp_conversation_pause_on_escalation_media_team_and_reopen_on_new_order(  # noqa: E501
+    client, test_db, auth_headers, monkeypatch
+):
+    now = datetime.now(timezone.utc)
+    _seed_primavera_branch(test_db, now)
+    cfg_resp = client.post(
+        "/api/v1/integrations/whatsapp/config",
+        json={"is_enabled": True, "auto_accept": False},
+        headers=auth_headers,
+    )
+    secret = cfg_resp.json()["webhook_secret"]
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("RESTAURANTOS_OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    # Case A: Escalation (complaint / human request)
+    r_esc = client.post(
+        "/api/v1/integrations/whatsapp/webhook",
+        json={
+            "event": "MESSAGE",
+            "message_id": "wamid.529c.1",
+            "from": "5216673334455",
+            "text": "Tengo una queja con mi pedido",
+        },
+        headers={"Authorization": f"Bearer {secret}"},
+    )
+    assert r_esc.status_code == 200
+    assert r_esc.json()["paused"] is True
+    assert r_esc.json()["reply"] == "En un momento te atiende una persona del equipo."
+
+    # Case B: Subsequent message while paused stays silent
+    r_sil = client.post(
+        "/api/v1/integrations/whatsapp/webhook",
+        json={
+            "event": "MESSAGE",
+            "message_id": "wamid.529c.2",
+            "from": "5216673334455",
+            "text": "¿hola?",
+        },
+        headers={"Authorization": f"Bearer {secret}"},
+    )
+    assert r_sil.status_code == 200
+    assert r_sil.json()["paused"] is True
+    assert r_sil.json()["reply"] is None
+
+    # Case C: Explicit new order reopens conversation
+    r_reopen = client.post(
+        "/api/v1/integrations/whatsapp/webhook",
+        json={
+            "event": "MESSAGE",
+            "message_id": "wamid.529c.3",
+            "from": "5216673334455",
+            "text": "Quiero levantar un nuevo pedido de una ensalada",
+        },
+        headers={"Authorization": f"Bearer {secret}"},
+    )
+    assert r_reopen.status_code == 200
+    assert r_reopen.json()["paused"] is False
+    assert r_reopen.json()["reply"] is not None
+
+    # Case D: Team writes from WhatsApp Business mobile (from_me=True) -> silent pause
+    r_team = client.post(
+        "/api/v1/integrations/whatsapp/webhook",
+        json={
+            "event": "MESSAGE",
+            "message_id": "wamid.529c.4",
+            "from": "5216673334466",
+            "from_me": True,
+            "text": "Hola, te atiende Ana de caja",
+        },
+        headers={"Authorization": f"Bearer {secret}"},
+    )
+    assert r_team.status_code == 200
+    assert r_team.json()["paused"] is True
+    assert r_team.json()["reply"] is None
+
+    # Case E: Unsolicited audio/sticker pauses and sends handoff message
+    r_media = client.post(
+        "/api/v1/integrations/whatsapp/webhook",
+        json={
+            "event": "MESSAGE",
+            "message_id": "wamid.529c.5",
+            "from": "5216673334477",
+            "type": "audio",
+        },
+        headers={"Authorization": f"Bearer {secret}"},
+    )
+    assert r_media.status_code == 200
+    assert r_media.json()["paused"] is True
+    assert r_media.json()["reply"] == "En un momento te atiende una persona del equipo."
