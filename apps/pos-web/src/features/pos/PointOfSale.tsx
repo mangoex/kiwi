@@ -1253,10 +1253,6 @@ const PointOfSale = () => {
       (orderType === 'dine-in' && dineInWantsLoyalty);
     const hasDay = Boolean(newCustomerBirthdayDay.trim());
     const hasMonth = Boolean(newCustomerBirthdayMonth.trim());
-    if (orderType === 'delivery' && (!hasDay || !hasMonth)) {
-      setCreateCustomerError('En domicilio, el día y mes de cumpleaños son obligatorios.');
-      return;
-    }
     if (wantsBirthday && hasDay !== hasMonth) {
       setCreateCustomerError('Captura día y mes completos del cumpleaños.');
       return;

@@ -155,6 +155,7 @@ try {
   assert.match(posSource, /apply_birthday_courtesy/);
   assert.match(posSource, /birthday_courtesy_adjustment_conflict/);
   assert.doesNotMatch(posSource, /parseFloat/);
+  assert.doesNotMatch(posSource, /En domicilio, el día y mes de cumpleaños son obligatorios/);
 
   const startPanel = readFileSync(join(root, 'apps/pos-web/src/features/pos/OrderModeStartPanel.tsx'), 'utf8');
   assert.match(startPanel, /A domicilio/);
@@ -162,6 +163,9 @@ try {
   assert.match(startPanel, /En tienda/);
   assert.match(startPanel, /AgileAddressForm/);
   assert.match(startPanel, /aviso de privacidad/i);
+  assert.doesNotMatch(startPanel, /día y mes obligatorios/);
+  assert.doesNotMatch(startPanel, /placeholder="Día \*"/);
+  assert.doesNotMatch(startPanel, /placeholder="Mes \*"/);
 
   const agileAddr = readFileSync(join(root, 'apps/pos-web/src/features/pos/AgileAddressForm.tsx'), 'utf8');
   assert.match(agileAddr, /Guardar en perfil/);

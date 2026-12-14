@@ -149,9 +149,8 @@ export function OrderModeStartPanel(props: OrderModeStartPanelProps) {
 
   const activeAddresses = (selectedCustomer?.addresses || []).filter((a) => a.status === 'active');
   const stageChooseMode = !editingOrder && !modeSelected && cartLength === 0;
-  const requiresBirthdayOnCreate = orderType === 'delivery';
   const showBirthdayFieldsOnCreate =
-    requiresBirthdayOnCreate ||
+    orderType === 'delivery' ||
     (orderType === 'takeout' && takeoutWantsLoyalty) ||
     (orderType === 'dine-in' && dineInWantsLoyalty);
   const showPhoneLookup =
@@ -390,7 +389,7 @@ export function OrderModeStartPanel(props: OrderModeStartPanelProps) {
                   {showBirthdayFieldsOnCreate && (
                     <div className="pos-crm-birthday-inputs">
                       <span className="pos-crm-sublabel">
-                        Cumpleaños {requiresBirthdayOnCreate ? '(día y mes obligatorios, año opcional)' : '(año opcional)'}
+                        Cumpleaños (opcional)
                       </span>
                       <div className="pos-crm-birthday-grid">
                         <input
@@ -399,7 +398,7 @@ export function OrderModeStartPanel(props: OrderModeStartPanelProps) {
                           max={31}
                           value={newCustomerBirthdayDay}
                           onChange={(e) => onChangeNewCustomerBirthdayDay(e.target.value)}
-                          placeholder="Día *"
+                          placeholder="Día"
                           aria-label="Día de cumpleaños"
                         />
                         <input
@@ -408,7 +407,7 @@ export function OrderModeStartPanel(props: OrderModeStartPanelProps) {
                           max={12}
                           value={newCustomerBirthdayMonth}
                           onChange={(e) => onChangeNewCustomerBirthdayMonth(e.target.value)}
-                          placeholder="Mes *"
+                          placeholder="Mes"
                           aria-label="Mes de cumpleaños"
                         />
                         <input
