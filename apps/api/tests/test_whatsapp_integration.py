@@ -4007,3 +4007,195 @@ def test_tc529f_whatsapp_history_resets_after_order_created_or_escalation(  # no
         payload={"from": f"521{phone}", "text": "Hola"},
     )
     assert ctx["conversation_history"] == []
+
+
+def test_tc529g_whatsapp_delivery_order_with_enabled_tariff_policy_applies_and_captures_delivery_fee(  # noqa: E501
+    client, test_db, auth_headers, monkeypatch
+):
+    now = datetime.now(timezone.utc)
+    primavera_id = _seed_primavera_branch(test_db, now)
+
+    # Enable a $28.00 delivery tariff policy on La Primavera (exact production setup)
+    tariff_id = str(uuid.uuid4())
+    test_db.execute(
+        models.delivery_tariffs.insert().values(
+            id=tariff_id,
+            organization_id=ORGANIZATION_ID,
+            code="TARIFA_28",
+            created_at=now,
+        )
+    )
+    test_db.execute(
+        models.delivery_tariff_versions.insert().values(
+            id=str(uuid.uuid4()),
+            tariff_id=tariff_id,
+            version=1,
+            name="Envío La Primavera",
+            amount_cents=2800,
+            active=True,
+            fiscal_mapping={},
+            actor_id=USER_ID,
+            created_at=now,
+        )
+    )
+    test_db.execute(
+        models.delivery_policies.insert().values(
+            id=str(uuid.uuid4()),
+            organization_id=ORGANIZATION_ID,
+            scope_key=primavera_id,
+            version=1,
+            enabled=True,
+            eligible_tariff_ids=[tariff_id],
+            default_tariff_id=tariff_id,
+            free_threshold_cents=None,
+            actor_id=USER_ID,
+            created_at=now,
+        )
+    )
+
+    cat_id = str(uuid.uuid4())
+    test_db.execute(
+        models.product_categories.insert().values(
+            id=cat_id,
+            organization_id=ORGANIZATION_ID,
+            name="Baguettes 529G",
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    prod_id = str(uuid.uuid4())
+    test_db.execute(
+        models.products.insert().values(
+            id=prod_id,
+            organization_id=ORGANIZATION_ID,
+            category_id=cat_id,
+            sku="BAG-BBQ-529G",
+            name="Baguette BBQ",
+            station="kitchen",
+            catalog_scope="organization",
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.price_versions.insert().values(
+            id=str(uuid.uuid4()),
+            organization_id=ORGANIZATION_ID,
+            product_id=prod_id,
+            price_cents=12000,
+            currency="MXN",
+            valid_from=now,
+            created_at=now,
+        )
+    )
+    test_db.commit()
+
+    client.post(
+        "/api/v1/integrations/whatsapp/stores",
+        json={"branch_id": primavera_id, "external_store_id": "wa_primavera", "is_active": True},
+        headers=auth_headers,
+    )
+    agile_prompt = (
+        "Eres el asistente de pedidos de Kiwi La Primavera. "
+        "No preguntes tamaño ni muestres opciones para personalizar."
+    )
+    cfg_resp = client.post(
+        "/api/v1/integrations/whatsapp/config",
+        json={"is_enabled": True, "auto_accept": False, "master_prompt": agile_prompt},
+        headers=auth_headers,
+    )
+    secret = cfg_resp.json()["webhook_secret"]
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key-529g")
+
+    class _FakeResp:
+        def __init__(self, payload: dict):
+            self._data = json.dumps(payload).encode("utf-8")
+
+        def read(self):
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _fake_urlopen(req, timeout=20.0):
+        return _FakeResp(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_529g",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "register_whatsapp_order",
+                                        "arguments": json.dumps(
+                                            {
+                                                "branch_id": primavera_id,
+                                                "order_type": "delivery",
+                                                "customer_name": "Miguel",
+                                                "delivery_address": (
+                                                    "Rafael Buelna #575, Col. Centro"
+                                                ),
+                                                "items": [
+                                                    {
+                                                        "product_id": prod_id,
+                                                        "name": "Baguette BBQ",
+                                                        "quantity": 1,
+                                                    }
+                                                ],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr("restaurant_os.integrations.whatsapp.urlopen", _fake_urlopen)
+    resp = client.post(
+        "/api/v1/integrations/whatsapp/webhook",
+        json={
+            "event": "MESSAGE",
+            "message_id": "wamid.conv.529g.1",
+            "bot_id": "wa_primavera",
+            "from": "5216678889900",
+            "text": "Un baguette de BBQ a domicilio",
+        },
+        headers={"Authorization": f"Bearer {secret}"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["order_created"] is True
+    assert "Tu pedido quedó registrado" in body["reply"]
+    assert "$148.00" in body["reply"]
+
+    order_row = (
+        test_db.execute(models.orders.select().where(models.orders.c.id == body["order_id"]))
+        .mappings()
+        .first()
+    )
+    assert order_row is not None
+    assert order_row["total_cents"] == 14800
+
+    charge_row = (
+        test_db.execute(
+            models.delivery_charge_revisions.select().where(
+                models.delivery_charge_revisions.c.order_id == body["order_id"]
+            )
+        )
+        .mappings()
+        .first()
+    )
+    assert charge_row is not None
+    assert charge_row["snapshot"]["charged_cents"] == 2800

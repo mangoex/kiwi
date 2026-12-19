@@ -502,6 +502,9 @@ def order_charge(session: Session, order_id: str) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
+_COMPATIBLE_DELIVERY_CHANNELS = frozenset({"POS", "WHATSAPP"})
+
+
 def require_compatible_channel(
     session: Session, branch_id: str, order_type: str, channel: str
 ) -> None:
@@ -512,7 +515,12 @@ def require_compatible_channel(
     lock_gateway_branch(session, organization_id=ORGANIZATION_ID, branch_id=branch_id)
     lock_catalog(session)
     policy = current_policy(session, branch_id)
-    if order_type == "delivery" and policy and policy["enabled"] and channel != "POS":
+    if (
+        order_type == "delivery"
+        and policy
+        and policy["enabled"]
+        and channel not in _COMPATIBLE_DELIVERY_CHANNELS
+    ):
         raise BusinessError(
             "delivery_contract_upgrade_required",
             "This delivery writer is not enabled for the tariff policy",
@@ -546,7 +554,7 @@ def resolve_charge(
         if selection["mode"] != "AUTO":
             raise BusinessError("delivery_policy_missing", "Delivery policy is not enabled")
         return None
-    if channel != "POS":
+    if channel not in _COMPATIBLE_DELIVERY_CHANNELS:
         raise BusinessError(
             "delivery_contract_upgrade_required", "Delivery channel requires upgrade"
         )

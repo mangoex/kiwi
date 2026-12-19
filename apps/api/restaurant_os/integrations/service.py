@@ -688,11 +688,27 @@ class ChannelIntegrationService:
             provider == "WHATSAPP"
             and (authoritative_pricing or int(normalized.total_cents) <= 0)
         )
-        order_total_cents = (
+        order_subtotal_cents = (
             recomputed_total_cents
             if is_wa_authoritative
             else int(normalized.total_cents)
         )
+        delivery_charge: dict[str, Any] | None = None
+        if provider == "WHATSAPP" and order_type == "delivery":
+            from restaurant_os.delivery_fee import capture_charge, resolve_charge
+
+            delivery_charge = resolve_charge(
+                session,
+                target_branch_id,
+                order_type,
+                {"mode": "AUTO"},
+                order_subtotal_cents,
+                channel="WHATSAPP",
+            )
+        delivery_fee_cents = (
+            int(delivery_charge["charged_cents"]) if delivery_charge is not None else 0
+        )
+        order_total_cents = order_subtotal_cents + delivery_fee_cents
 
         session.execute(
             models.orders.insert().values(
@@ -725,6 +741,35 @@ class ChannelIntegrationService:
                 accepted_at=now if order_status == "ACCEPTED" else None,
             )
         )
+        if delivery_charge is not None:
+            actor_id = session.execute(
+                sa.select(models.users.c.id)
+                .where(
+                    models.users.c.organization_id == organization_id,
+                    models.users.c.status == "active",
+                )
+                .order_by(models.users.c.created_at.asc())
+                .limit(1)
+            ).scalar_one_or_none()
+            if not actor_id:
+                actor_id = session.execute(
+                    sa.select(models.users.c.id)
+                    .where(models.users.c.organization_id == organization_id)
+                    .order_by(models.users.c.created_at.asc())
+                    .limit(1)
+                ).scalar_one_or_none()
+            if actor_id:
+                capture_charge(
+                    session,
+                    {
+                        "id": order_id,
+                        "organization_id": organization_id,
+                        "branch_id": target_branch_id,
+                        "version": 1,
+                    },
+                    str(actor_id),
+                    delivery_charge,
+                )
 
         # Insert lines
         for (
