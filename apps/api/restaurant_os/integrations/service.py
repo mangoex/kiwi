@@ -853,7 +853,17 @@ class ChannelIntegrationService:
             "display_code": normalized.display_code,
             "branch_id": target_branch_id,
             "order_status": order_status,
+            "subtotal_cents": order_subtotal_cents,
+            "delivery_fee_cents": delivery_fee_cents,
             "total_cents": order_total_cents,
+            "items_summary": [
+                {
+                    "name": line.product_name,
+                    "quantity": int(line.quantity),
+                    "line_total_cents": int(line_total_cents),
+                }
+                for _, line, _, _, _, line_total_cents, _ in prepared_lines
+            ],
         }
 
     def list_pos_orders(

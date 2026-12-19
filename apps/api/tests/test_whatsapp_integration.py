@@ -4178,7 +4178,10 @@ def test_tc529g_whatsapp_delivery_order_with_enabled_tariff_policy_applies_and_c
     body = resp.json()
     assert body["order_created"] is True
     assert "Tu pedido quedó registrado" in body["reply"]
+    assert "1 Baguette BBQ ($120.00)" in body["reply"]
+    assert "Envío: $28.00" in body["reply"]
     assert "$148.00" in body["reply"]
+    assert "¿Pagas en efectivo o por transferencia?" not in body["reply"]
 
     order_row = (
         test_db.execute(models.orders.select().where(models.orders.c.id == body["order_id"]))

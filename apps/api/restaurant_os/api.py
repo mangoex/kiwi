@@ -9739,10 +9739,24 @@ async def post_whatsapp_webhook(
                             runtime_ctx.get("order_branch_name") or "La Primavera"
                         )
                         if use_default_mode:
-                            closed_note = (
-                                f" Nota: {branch_label} está cerrada en este momento, "
-                                "tu pedido se atenderá en cuanto abran."
-                                if runtime_ctx.get("order_branch_closed")
+                            is_branch_closed = bool(runtime_ctx.get("order_branch_closed"))
+                            raw_items_summary = order_res.get("items_summary") or []
+                            item_parts: list[str] = []
+                            for it in raw_items_summary:
+                                if not isinstance(it, dict):
+                                    continue
+                                qty = int(it.get("quantity") or 1)
+                                iname = str(it.get("name") or "").strip()
+                                icents = int(it.get("line_total_cents") or 0)
+                                if iname:
+                                    item_parts.append(f"{qty} {iname} (${icents / 100:,.2f})")
+                            items_prefix = (
+                                f"Tu pedido: {', '.join(item_parts)}. " if item_parts else ""
+                            )
+                            fee_cents_val = int(order_res.get("delivery_fee_cents") or 0)
+                            fee_part = (
+                                f"Envío: ${fee_cents_val / 100:,.2f}. "
+                                if resolved_order_type == "delivery" and fee_cents_val > 0
                                 else ""
                             )
                             llm_reply_clean = str(reply_text or "").strip()
@@ -9763,24 +9777,52 @@ async def post_whatsapp_webhook(
                                     re.escape(total_int_str) + r"(?![\d.])", llm_reply_clean
                                 )
                             )
-                            if llm_reply_clean and not has_internal_leak and has_auth_total:
-                                reply_text = f"{llm_reply_clean}{closed_note}"
+                            has_closed_contradiction = is_branch_closed and bool(
+                                re.search(r"\b(?:10|30)\s+minutos\b", llm_lower)
+                            )
+                            if (
+                                llm_reply_clean
+                                and not has_internal_leak
+                                and has_auth_total
+                                and not has_closed_contradiction
+                            ):
+                                reply_text = llm_reply_clean
                             elif resolved_order_type == "takeout":
-                                reply_text = (
-                                    f"Tu pedido quedó registrado. Total: {total_short}. "
-                                    "Pasa a Kiwi La Primavera (Calle Industrial 6 #37, Parque "
-                                    "Industrial) en unos 10 minutos y pagas al recoger. "
-                                    "Si deseas añadir, quitar o cambiar algún ingrediente, "
-                                    f"avísanos.{closed_note}"
-                                )
+                                if is_branch_closed:
+                                    reply_text = (
+                                        f"{items_prefix}Total: {total_short}. "
+                                        "Tu pedido quedó registrado para recoger en Kiwi La "
+                                        "Primavera (Calle Industrial 6 #37, Parque Industrial) "
+                                        "y se atenderá en cuanto abran (pagas al recoger). "
+                                        "Si deseas añadir, quitar o cambiar algún ingrediente, "
+                                        "avísanos."
+                                    )
+                                else:
+                                    reply_text = (
+                                        f"{items_prefix}Total: {total_short}. "
+                                        "Pasa a Kiwi La Primavera (Calle Industrial 6 #37, Parque "
+                                        "Industrial) en unos 10 minutos y pagas al recoger. "
+                                        "Tu pedido quedó registrado. "
+                                        "Si deseas añadir, quitar o cambiar algún ingrediente, "
+                                        "avísanos."
+                                    )
                             else:
-                                reply_text = (
-                                    f"Tu pedido quedó registrado. Total: {total_short}. "
-                                    f"Llega en unos 30 minutos a {raw_addr}. "
-                                    "¿Pagas en efectivo o por transferencia? "
-                                    "Si deseas añadir, quitar o cambiar algún ingrediente, "
-                                    f"avísanos.{closed_note}"
-                                )
+                                if is_branch_closed:
+                                    reply_text = (
+                                        f"{items_prefix}{fee_part}Total: {total_short}. "
+                                        f"Tu pedido quedó registrado para envío a {raw_addr} "
+                                        "y se atenderá en cuanto abran. "
+                                        "Si deseas añadir, quitar o cambiar algún ingrediente, "
+                                        "avísanos."
+                                    )
+                                else:
+                                    reply_text = (
+                                        f"{items_prefix}{fee_part}Total: {total_short}. "
+                                        f"Llega en unos 30 minutos a {raw_addr}. "
+                                        "Tu pedido quedó registrado. "
+                                        "Si deseas añadir, quitar o cambiar algún ingrediente, "
+                                        "avísanos."
+                                    )
                         else:
                             closed_note = (
                                 f"\n\n⏰ Nota: *{branch_label}* está cerrada en este momento, "

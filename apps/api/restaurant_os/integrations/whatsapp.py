@@ -1861,10 +1861,21 @@ class WhatsAppAdapter(IOrderChannelAdapter):
             )
         )
         registration_rule_block = (
-            "- REGLAS DE REGISTRO REAL DE PEDIDO:\n"
-            "  * En cuanto tengas los platillos, la modalidad ('takeout' para recoger o 'delivery' "
-            "a domicilio) y la dirección (si es delivery), invoca `register_whatsapp_order` de "
+            "- REGLAS DE REGISTRO REAL DE PEDIDO (MODO ÁGIL):\n"
+            "  * Si el cliente inicia con un saludo ('Hola'), saluda brevemente ('¡Hola!') una "
+            "sola vez por pedido.\n"
+            "  * Si el cliente ya está registrado arriba con su nombre, NUNCA le pidas su nombre.\n"
+            "  * Si el pedido es a domicilio y el cliente tiene domicilio guardado en BD pero no "
+            "indicó dirección, confirma primero: '¿Te lo enviamos a [dirección guardada]?' antes "
+            "de registrar el pedido.\n"
+            "  * En pedidos a domicilio ('delivery'), confirma la forma de pago (efectivo y con "
+            "cuánto paga, o transferencia con/sin factura) ANTES de invocar "
+            "`register_whatsapp_order`.\n"
+            "  * En cuanto tengas platillos y modalidad 'takeout' (o platillos, dirección "
+            "confirmada y forma de pago en 'delivery'), invoca `register_whatsapp_order` de "
             "inmediato aplicando los modificadores predeterminados sin preguntarlos al cliente.\n"
+            "  * Si la sucursal está CERRADA, dilo una sola vez y NUNCA prometas entrega en 10 ni "
+            "30 minutos.\n"
             "  * NUNCA afirmes que el pedido quedó registrado si no invocaste "
             "`register_whatsapp_order` en ese turno.\n\n"
             if use_default_mode
