@@ -383,3 +383,30 @@ def test_print_routing_api_persistence_and_preview() -> None:
     assert "ORDEN:3" in preview["ticket"]["text"]
     assert [c["area_code"] for c in preview["comandas"]] == ["salads", "baguettes", "postres"]
     assert [c["printer_name"] for c in preview["comandas"]] == ["ensaladas", "barra", "reposteria"]
+
+
+def test_escpos_crlf_feed_and_cut_modes() -> None:
+    ticket_payload = {
+        "folio": "SUC06-000224",
+        "total_cents": 22500,
+        "lines": [{"quantity": 1, "product_name": "COMBO KYOTO", "line_total_cents": 12000}],
+    }
+    kitchen_payload = {
+        "folio": "SUC06-000224",
+        "lines": [{"quantity": 1, "product_name": "SANDWICH POLLO"}],
+    }
+
+    ticket_legacy = generate_escpos_ticket(
+        ticket_payload, kick_drawer=False, feed_lines=8, cut_mode="legacy_partial"
+    )
+    assert ticket_legacy.endswith(b"\r\n\x1bd\x08\x1dV\x01")
+    assert b"\r\n" in ticket_legacy
+
+    kitchen_legacy = generate_escpos_kitchen(
+        kitchen_payload, feed_lines=4, cut_mode="legacy_full"
+    )
+    assert kitchen_legacy.endswith(b"\r\n\x1bd\x04\x1dV\x00")
+
+    kitchen_no_cut = generate_escpos_kitchen(kitchen_payload, feed_lines=7, cut_mode="none")
+    assert kitchen_no_cut.endswith(b"\r\n\x1bd\x07")
+    assert b"\x1dV" not in kitchen_no_cut

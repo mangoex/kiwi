@@ -626,28 +626,71 @@ ESCPOS_INIT = b"\x1b@"
 ESCPOS_FEED_5_LINES = b"\x1bd\x05"
 ESCPOS_CUT_PARTIAL = b"\x1dV\x42\x02"
 ESCPOS_CUT_FULL = b"\x1dV\x41\x02"
+ESCPOS_CUT_LEGACY_FULL = b"\x1dV\x00"
+ESCPOS_CUT_LEGACY_PARTIAL = b"\x1dV\x01"
 ESCPOS_KICK_DRAWER = b"\x1bp\x00\x19\xfa"
 
 
-def generate_escpos_ticket(payload: dict[str, Any], kick_drawer: bool = False) -> bytes:
-    text = format_ticket_text(payload, 42)
+def _normalize_escpos_text(text: str) -> str:
+    crlf = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+    return crlf if crlf.endswith("\r\n") else f"{crlf}\r\n"
+
+
+def _escpos_feed_lines(n: int) -> bytes:
+    clamped = max(0, min(20, int(n)))
+    return bytes([0x1B, 0x64, clamped])
+
+
+def _escpos_cut_command(cut_mode: str) -> bytes:
+    if cut_mode == "full":
+        return ESCPOS_CUT_FULL
+    if cut_mode == "legacy_full":
+        return ESCPOS_CUT_LEGACY_FULL
+    if cut_mode == "legacy_partial":
+        return ESCPOS_CUT_LEGACY_PARTIAL
+    if cut_mode == "none":
+        return b""
+    return ESCPOS_CUT_PARTIAL
+
+
+def generate_escpos_ticket(
+    payload: dict[str, Any],
+    kick_drawer: bool = False,
+    *,
+    feed_lines: int = 6,
+    cut_mode: str = "partial",
+) -> bytes:
+    text = _normalize_escpos_text(format_ticket_text(payload, 42)) + "\r\n"
     parts = [ESCPOS_INIT]
     if kick_drawer:
         parts.append(ESCPOS_KICK_DRAWER)
-    parts.append(text.encode("latin-1", errors="replace") + b"\n\n")
-    parts.append(ESCPOS_FEED_5_LINES)
-    parts.append(ESCPOS_CUT_PARTIAL)
+    parts.append(text.encode("latin-1", errors="replace"))
+    clamped_feed = max(0, min(20, int(feed_lines)))
+    if clamped_feed > 0:
+        parts.append(_escpos_feed_lines(clamped_feed))
+    cut_cmd = _escpos_cut_command(cut_mode)
+    if cut_cmd:
+        parts.append(cut_cmd)
     return b"".join(parts)
 
 
-def generate_escpos_kitchen(payload: dict[str, Any]) -> bytes:
-    text = format_kitchen_text(payload, 42)
+def generate_escpos_kitchen(
+    payload: dict[str, Any],
+    *,
+    feed_lines: int = 6,
+    cut_mode: str = "full",
+) -> bytes:
+    text = _normalize_escpos_text(format_kitchen_text(payload, 42)) + "\r\n"
     parts = [
         ESCPOS_INIT,
-        text.encode("latin-1", errors="replace") + b"\n\n",
-        ESCPOS_FEED_5_LINES,
-        ESCPOS_CUT_FULL,
+        text.encode("latin-1", errors="replace"),
     ]
+    clamped_feed = max(0, min(20, int(feed_lines)))
+    if clamped_feed > 0:
+        parts.append(_escpos_feed_lines(clamped_feed))
+    cut_cmd = _escpos_cut_command(cut_mode)
+    if cut_cmd:
+        parts.append(cut_cmd)
     return b"".join(parts)
 
 

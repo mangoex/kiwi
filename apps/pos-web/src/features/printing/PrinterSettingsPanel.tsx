@@ -24,7 +24,12 @@ import {
   type PosPrinterConfig,
   type PrinterConnectionMode,
 } from './printerService';
-import type { TicketPrintData, KitchenPrintData, PrintAreaDefinition } from './receiptFormatter';
+import type {
+  EscPosCutMode,
+  TicketPrintData,
+  KitchenPrintData,
+  PrintAreaDefinition,
+} from './receiptFormatter';
 import './PrinterSettingsPanel.css';
 
 export function PrinterSettingsPanel({ branchName }: { branchName?: string }) {
@@ -813,6 +818,64 @@ export function PrinterSettingsPanel({ branchName }: { branchName?: string }) {
               <option value={80}>80 mm (Estándar 42 columnas sin desfase)</option>
               <option value={58}>58 mm (Compacto 32 columnas)</option>
             </select>
+          </div>
+
+          <div className="psp-field">
+            <label className="psp-label">Avance de papel (FEED) antes de cortar</label>
+            <select
+              className="psp-select"
+              value={config.feedLinesAfterCut}
+              onChange={(e) =>
+                setConfig({ ...config, feedLinesAfterCut: Number(e.target.value) })
+              }
+            >
+              <option value={0}>0 líneas (Sin avance extra)</option>
+              <option value={2}>2 líneas</option>
+              <option value={4}>4 líneas</option>
+              <option value={5}>5 líneas</option>
+              <option value={6}>6 líneas (Recomendado para librar guillotina)</option>
+              <option value={8}>8 líneas (Espacio amplio)</option>
+              <option value={10}>10 líneas</option>
+              <option value={12}>12 líneas</option>
+            </select>
+          </div>
+
+          <div className="psp-field">
+            <label className="psp-label">Comando de guillotina (Puente ESC/POS)</label>
+            <select
+              className="psp-select"
+              value={config.cutMode}
+              onChange={(e) =>
+                setConfig({ ...config, cutMode: e.target.value as EscPosCutMode })
+              }
+            >
+              <option value="partial">Corte parcial estándar (GS V 66 1 — Recomendado)</option>
+              <option value="full">Corte total estándar (GS V 65 1)</option>
+              <option value="legacy_partial">Corte parcial clásico (GS V 1 — EC-Line / Genéricas)</option>
+              <option value="legacy_full">Corte total clásico (GS V 0 — EC-Line / Genéricas)</option>
+              <option value="none">Sin comando de corte (sólo FEED manual)</option>
+            </select>
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12, marginTop: 6 }}>
+          <label className="psp-switch" style={{ marginTop: 2 }}>
+            <input
+              type="checkbox"
+              checked={config.separateBrowserPrintJobs}
+              onChange={(e) =>
+                setConfig({ ...config, separateBrowserPrintJobs: e.target.checked })
+              }
+            />
+            <span className="psp-switch-slider" />
+          </label>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            <span style={{ fontSize: '0.9rem', fontWeight: 700, color: '#0f172a' }}>
+              Separar Nota y cada Comanda en trabajos independientes desde Chrome
+            </span>
+            <span className="psp-hint">
+              Activa el avance (FEED) y el autocorte de la guillotina después de la nota y de cada comanda al imprimir desde el navegador (ideal con Chrome en modo <code>--kiosk-printing</code>).
+            </span>
           </div>
         </div>
       </section>

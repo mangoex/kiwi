@@ -657,6 +657,14 @@ export function formatKitchenText(data: KitchenPrintData, width: number = 42): s
   return out.join('\n');
 }
 
+export type EscPosCutMode = 'partial' | 'full' | 'legacy_partial' | 'legacy_full' | 'none';
+
+export interface EscPosFormatOptions {
+  width?: number;
+  feedLines?: number;
+  cutMode?: EscPosCutMode;
+}
+
 /**
  * Comandos de control estándar ESC/POS para impresoras térmicas (Epson, Bixolon, Xprinter).
  */
@@ -669,29 +677,39 @@ export const ESCPOS = {
   BOLD_OFF: new Uint8Array([0x1b, 0x45, 0x00]), // ESC E 0
   CUT_FULL: new Uint8Array([0x1d, 0x56, 0x41, 0x01]), // GS V 65 1 (alimentación y corte total)
   CUT_PARTIAL: new Uint8Array([0x1d, 0x56, 0x42, 0x01]), // GS V 66 1 (alimentación y corte parcial)
+  CUT_LEGACY_FULL: new Uint8Array([0x1d, 0x56, 0x00]), // GS V 0 (corte total clásico)
+  CUT_LEGACY_PARTIAL: new Uint8Array([0x1d, 0x56, 0x01]), // GS V 1 (corte parcial clásico)
   KICK_DRAWER: new Uint8Array([0x1b, 0x70, 0x00, 0x19, 0xfa]), // ESC p 0 25 250 (pulso al cajón de dinero pin 2)
-  FEED_LINES: (n: number) => new Uint8Array([0x1b, 0x64, n]), // ESC d n (alimenta n líneas antes del corte)
+  FEED_LINES: (n: number) => new Uint8Array([0x1b, 0x64, clampFeedLines(n)]), // ESC d n (alimenta n líneas antes del corte)
 };
 
-/**
- * Genera el flujo binario completo ESC/POS para enviar a impresora térmica directa.
- */
-export function generateEscPosTicket(data: TicketPrintData, kickDrawer: boolean = false): Uint8Array {
-  const text = formatTicketText(data, 42);
-  const encoder = new TextEncoder();
-  const textBytes = encoder.encode(text + '\n\n');
+function clampFeedLines(n: number | undefined, fallback: number = 6): number {
+  if (typeof n !== 'number' || !Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.min(20, Math.trunc(n)));
+}
 
-  const parts: Uint8Array[] = [ESCPOS.INIT];
+export function normalizeEscPosText(text: string): string {
+  const crlf = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\n/g, '\r\n');
+  return crlf.endsWith('\r\n') ? crlf : `${crlf}\r\n`;
+}
 
-  if (kickDrawer) {
-    parts.push(ESCPOS.KICK_DRAWER);
+export function resolveEscPosCutCommand(cutMode: EscPosCutMode = 'partial'): Uint8Array | null {
+  switch (cutMode) {
+    case 'full':
+      return ESCPOS.CUT_FULL;
+    case 'legacy_full':
+      return ESCPOS.CUT_LEGACY_FULL;
+    case 'legacy_partial':
+      return ESCPOS.CUT_LEGACY_PARTIAL;
+    case 'none':
+      return null;
+    case 'partial':
+    default:
+      return ESCPOS.CUT_PARTIAL;
   }
+}
 
-  parts.push(textBytes);
-  // Alimenta 5 líneas para que el papel libre completamente la cuchilla y boca de la impresora
-  parts.push(ESCPOS.FEED_LINES(5));
-  parts.push(ESCPOS.CUT_PARTIAL);
-
+function concatEscPosParts(parts: Uint8Array[]): Uint8Array {
   const totalLength = parts.reduce((acc, p) => acc + p.length, 0);
   const buffer = new Uint8Array(totalLength);
   let offset = 0;
@@ -703,29 +721,62 @@ export function generateEscPosTicket(data: TicketPrintData, kickDrawer: boolean 
 }
 
 /**
+ * Genera el flujo binario completo ESC/POS para enviar a impresora térmica directa.
+ */
+export function generateEscPosTicket(
+  data: TicketPrintData,
+  kickDrawer: boolean = false,
+  options?: EscPosFormatOptions
+): Uint8Array {
+  const width = options?.width ?? 42;
+  const feedLines = clampFeedLines(options?.feedLines, 6);
+  const cutMode = options?.cutMode ?? 'partial';
+  const text = normalizeEscPosText(formatTicketText(data, width)) + '\r\n';
+  const encoder = new TextEncoder();
+  const textBytes = encoder.encode(text);
+
+  const parts: Uint8Array[] = [ESCPOS.INIT];
+
+  if (kickDrawer) {
+    parts.push(ESCPOS.KICK_DRAWER);
+  }
+
+  parts.push(textBytes);
+  if (feedLines > 0) {
+    parts.push(ESCPOS.FEED_LINES(feedLines));
+  }
+  const cutCmd = resolveEscPosCutCommand(cutMode);
+  if (cutCmd) {
+    parts.push(cutCmd);
+  }
+
+  return concatEscPosParts(parts);
+}
+
+/**
  * Genera el flujo binario completo ESC/POS para comanda de cocina.
  */
-export function generateEscPosKitchen(data: KitchenPrintData): Uint8Array {
-  const text = formatKitchenText(data, 42);
+export function generateEscPosKitchen(
+  data: KitchenPrintData,
+  options?: EscPosFormatOptions
+): Uint8Array {
+  const width = options?.width ?? 42;
+  const feedLines = clampFeedLines(options?.feedLines, 6);
+  const cutMode = options?.cutMode ?? 'full';
+  const text = normalizeEscPosText(formatKitchenText(data, width)) + '\r\n';
   const encoder = new TextEncoder();
-  const textBytes = encoder.encode(text + '\n\n');
+  const textBytes = encoder.encode(text);
 
-  const parts: Uint8Array[] = [
-    ESCPOS.INIT,
-    textBytes,
-    // Alimenta 5 líneas para que el papel libre completamente la cuchilla de corte y no quede dentro
-    ESCPOS.FEED_LINES(5),
-    ESCPOS.CUT_FULL,
-  ];
-
-  const totalLength = parts.reduce((acc, p) => acc + p.length, 0);
-  const buffer = new Uint8Array(totalLength);
-  let offset = 0;
-  for (const part of parts) {
-    buffer.set(part, offset);
-    offset += part.length;
+  const parts: Uint8Array[] = [ESCPOS.INIT, textBytes];
+  if (feedLines > 0) {
+    parts.push(ESCPOS.FEED_LINES(feedLines));
   }
-  return buffer;
+  const cutCmd = resolveEscPosCutCommand(cutMode);
+  if (cutCmd) {
+    parts.push(cutCmd);
+  }
+
+  return concatEscPosParts(parts);
 }
 
 /**
@@ -879,14 +930,21 @@ export function buildCashCutEscPos(
   summary: CashCutPrintSummary,
   width: number = 42,
   context: CashCutPrintContext = {},
+  options?: EscPosFormatOptions,
 ): Uint8Array {
-  const textBytes = new TextEncoder().encode(formatCashCutTicket(summary, width, context) + '\n\n');
-  const parts: Uint8Array[] = [ESCPOS.INIT, textBytes, ESCPOS.FEED_LINES(5), ESCPOS.CUT_PARTIAL];
-  const buffer = new Uint8Array(parts.reduce((acc, part) => acc + part.length, 0));
-  let offset = 0;
-  for (const part of parts) {
-    buffer.set(part, offset);
-    offset += part.length;
+  const effectiveWidth = options?.width ?? width;
+  const feedLines = clampFeedLines(options?.feedLines, 6);
+  const cutMode = options?.cutMode ?? 'partial';
+  const textBytes = new TextEncoder().encode(
+    normalizeEscPosText(formatCashCutTicket(summary, effectiveWidth, context)) + '\r\n',
+  );
+  const parts: Uint8Array[] = [ESCPOS.INIT, textBytes];
+  if (feedLines > 0) {
+    parts.push(ESCPOS.FEED_LINES(feedLines));
   }
-  return buffer;
+  const cutCmd = resolveEscPosCutCommand(cutMode);
+  if (cutCmd) {
+    parts.push(cutCmd);
+  }
+  return concatEscPosParts(parts);
 }

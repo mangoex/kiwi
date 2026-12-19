@@ -10,6 +10,7 @@ import {
   splitKitchenDataByArea,
   type CashCutPrintContext,
   type CashCutPrintSummary,
+  type EscPosCutMode,
   type TicketPrintData,
   type KitchenPrintData,
   type PrintAreaDefinition,
@@ -38,6 +39,9 @@ export interface PosPrinterConfig {
   kitchenPrinterHost: string;
   kitchenPrinterPort: number;
   paperWidthMm: 80 | 58;
+  feedLinesAfterCut: number;
+  cutMode: EscPosCutMode;
+  separateBrowserPrintJobs: boolean;
   printAreas: PrintAreaDefinition[];
   productPrintAreas: Record<string, string>;
   categoryPrintAreas: Record<string, string>;
@@ -68,6 +72,9 @@ export const DEFAULT_PRINTER_CONFIG: PosPrinterConfig = {
   kitchenPrinterHost: '',
   kitchenPrinterPort: 9100,
   paperWidthMm: 80,
+  feedLinesAfterCut: 6,
+  cutMode: 'partial',
+  separateBrowserPrintJobs: true,
   printAreas: DEFAULT_PRINT_AREAS.map((a) => ({ ...a })),
   productPrintAreas: {},
   categoryPrintAreas: {},
@@ -80,6 +87,26 @@ export const DEFAULT_PRINTER_CONFIG: PosPrinterConfig = {
     none: { ...DEFAULT_AREA_PRINTERS.none },
   },
 };
+
+const VALID_CUT_MODES: readonly EscPosCutMode[] = [
+  'partial',
+  'full',
+  'legacy_partial',
+  'legacy_full',
+  'none',
+];
+
+function normalizeFeedLines(value: unknown, fallback: number = 6): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(0, Math.min(20, Math.trunc(num)));
+}
+
+function normalizeCutMode(value: unknown, fallback: EscPosCutMode = 'partial'): EscPosCutMode {
+  return typeof value === 'string' && (VALID_CUT_MODES as readonly string[]).includes(value)
+    ? (value as EscPosCutMode)
+    : fallback;
+}
 
 function normalizeAreaPrinters(
   areas: PrintAreaDefinition[],
@@ -206,6 +233,15 @@ export function loadPrinterConfig(storage?: Pick<Storage, 'getItem'> | null): Po
           ? Math.trunc(parsed.kitchenPrinterPort)
           : 9100,
       paperWidthMm: parsed.paperWidthMm === 58 ? 58 : 80,
+      feedLinesAfterCut: normalizeFeedLines(
+        parsed.feedLinesAfterCut,
+        DEFAULT_PRINTER_CONFIG.feedLinesAfterCut
+      ),
+      cutMode: normalizeCutMode(parsed.cutMode, DEFAULT_PRINTER_CONFIG.cutMode),
+      separateBrowserPrintJobs:
+        typeof parsed.separateBrowserPrintJobs === 'boolean'
+          ? parsed.separateBrowserPrintJobs
+          : DEFAULT_PRINTER_CONFIG.separateBrowserPrintJobs,
       printAreas: normalizedAreas,
       productPrintAreas,
       categoryPrintAreas,
@@ -255,6 +291,15 @@ export function savePrinterConfig(
         ? Math.trunc(config.kitchenPrinterPort)
         : 9100,
     paperWidthMm: config.paperWidthMm === 58 ? 58 : 80,
+    feedLinesAfterCut: normalizeFeedLines(
+      config.feedLinesAfterCut,
+      DEFAULT_PRINTER_CONFIG.feedLinesAfterCut
+    ),
+    cutMode: normalizeCutMode(config.cutMode, DEFAULT_PRINTER_CONFIG.cutMode),
+    separateBrowserPrintJobs:
+      typeof config.separateBrowserPrintJobs === 'boolean'
+        ? config.separateBrowserPrintJobs
+        : DEFAULT_PRINTER_CONFIG.separateBrowserPrintJobs,
     printAreas: normalizedAreas,
     productPrintAreas: { ...(config.productPrintAreas || {}) },
     categoryPrintAreas: { ...(config.categoryPrintAreas || {}) },
@@ -488,15 +533,27 @@ function escapeHtml(text: string): string {
  * Construye el documento HTML aislado para impresión térmica (80mm o 58mm).
  * Calibrado a 7.8pt con white-space: pre para que las 42 columnas quepan exactamente
  * en una sola línea dentro de los 72mm imprimibles sin partirse en la columna 34,
- * y sin desperdiciar papel en blanco al final.
+ * e incluye un espaciador no colapsable con marca de corte para que el driver térmico
+ * de Windows avance el papel antes de activar la guillotina.
  */
-export function buildThermalPrintHtml(pages: string[], paperWidthMm: 80 | 58 = 80): string {
+export function buildThermalPrintHtml(
+  pages: string[],
+  paperWidthMm: 80 | 58 = 80,
+  feedLines: number = 6
+): string {
   const contentWidthMm = paperWidthMm === 58 ? 52 : 74;
   const fontSizePt = paperWidthMm === 58 ? '6.5pt' : '7.8pt';
+  const clampedFeed = normalizeFeedLines(feedLines, 6);
+  const feedHeightMm = Math.max(0, clampedFeed) * 3.5;
   const sheetsHtml = pages
     .map(
       (pageText, idx) =>
-        `<pre class="thermal-sheet${idx < pages.length - 1 ? ' page-break' : ''}">${escapeHtml(pageText.trimEnd())}</pre>`
+        `<div class="thermal-sheet-wrap${idx < pages.length - 1 ? ' page-break' : ''}">` +
+        `<pre class="thermal-sheet">${escapeHtml(pageText.trimEnd())}</pre>` +
+        (feedHeightMm > 0
+          ? `<div class="thermal-feed-spacer" style="height:${feedHeightMm}mm;" aria-hidden="true">.</div>`
+          : '') +
+        `</div>`
     )
     .join('\n');
 
@@ -525,9 +582,14 @@ export function buildThermalPrintHtml(pages: string[], paperWidthMm: 80 | 58 = 8
       font-size: ${fontSizePt};
       line-height: 1.15;
     }
+    .thermal-sheet-wrap {
+      margin: 0;
+      padding: 0;
+      width: ${contentWidthMm}mm;
+    }
     .thermal-sheet {
       margin: 0;
-      padding: 2mm 1mm 22mm 1mm;
+      padding: 2mm 1mm 2mm 1mm;
       width: ${contentWidthMm}mm;
       white-space: pre;
       overflow-x: hidden;
@@ -537,6 +599,14 @@ export function buildThermalPrintHtml(pages: string[], paperWidthMm: 80 | 58 = 8
       letter-spacing: -0.1px;
       color: #000000;
       background: #ffffff;
+    }
+    .thermal-feed-spacer {
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+      font-size: 6pt;
+      line-height: 1;
+      color: #111111;
     }
     .page-break {
       page-break-after: always;
@@ -552,57 +622,108 @@ ${sheetsHtml}
 </html>`;
 }
 
+export interface ThermalIframePrintOptions {
+  feedLines?: number;
+  separateJobs?: boolean;
+}
+
+function printSingleHtmlInIframe(html: string): Promise<void> {
+  return new Promise((resolve) => {
+    const existingFrame = document.getElementById('kiwi-thermal-print-frame');
+    if (existingFrame && existingFrame.parentNode) {
+      existingFrame.parentNode.removeChild(existingFrame);
+    }
+
+    const iframe = document.createElement('iframe');
+    iframe.id = 'kiwi-thermal-print-frame';
+    iframe.setAttribute('aria-hidden', 'true');
+    iframe.style.position = 'fixed';
+    iframe.style.right = '0';
+    iframe.style.bottom = '0';
+    iframe.style.width = '0';
+    iframe.style.height = '0';
+    iframe.style.border = '0';
+    iframe.style.opacity = '0';
+    iframe.style.pointerEvents = 'none';
+    document.body.appendChild(iframe);
+
+    const frameDoc = iframe.contentWindow?.document || iframe.contentDocument;
+    if (!frameDoc || !iframe.contentWindow) {
+      window.print();
+      resolve();
+      return;
+    }
+
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+
+    const safetyTimer = setTimeout(finish, 1200);
+    try {
+      iframe.contentWindow.addEventListener(
+        'afterprint',
+        () => {
+          clearTimeout(safetyTimer);
+          setTimeout(finish, 120);
+        },
+        { once: true }
+      );
+    } catch {
+      // Fallback al temporizador si el navegador restringe afterprint en iframe
+    }
+
+    frameDoc.open();
+    frameDoc.write(html);
+    frameDoc.close();
+
+    const triggerPrint = () => {
+      try {
+        iframe.contentWindow?.focus();
+        iframe.contentWindow?.print();
+      } catch {
+        window.print();
+      }
+    };
+
+    if (frameDoc.readyState === 'complete') {
+      setTimeout(triggerPrint, 60);
+    } else {
+      iframe.onload = () => setTimeout(triggerPrint, 60);
+    }
+  });
+}
+
 /**
- * Imprime únicamente las hojas térmicas de 80mm/58mm en un iframe aislado
- * para evitar imprimir el layout completo del navegador y permitir corte por copia.
+ * Imprime únicamente las hojas térmicas de 80mm/58mm en un iframe aislado.
+ * Cuando `separateJobs` está activo y hay múltiples hojas (Nota + Comandas),
+ * dispara cada hoja como un trabajo secuencial independiente para que Windows
+ * active el FEED y la guillotina de autocorte después de cada bloque.
  */
-export function printThermalIframe(pages: string[], paperWidthMm: 80 | 58 = 80): boolean {
+export function printThermalIframe(
+  pages: string[],
+  paperWidthMm: 80 | 58 = 80,
+  options?: ThermalIframePrintOptions
+): boolean {
   if (typeof document === 'undefined' || pages.length === 0) return false;
 
-  const existingFrame = document.getElementById('kiwi-thermal-print-frame');
-  if (existingFrame && existingFrame.parentNode) {
-    existingFrame.parentNode.removeChild(existingFrame);
-  }
+  const feedLines = normalizeFeedLines(options?.feedLines, 6);
+  const separateJobs = Boolean(options?.separateJobs);
 
-  const iframe = document.createElement('iframe');
-  iframe.id = 'kiwi-thermal-print-frame';
-  iframe.setAttribute('aria-hidden', 'true');
-  iframe.style.position = 'fixed';
-  iframe.style.right = '0';
-  iframe.style.bottom = '0';
-  iframe.style.width = '0';
-  iframe.style.height = '0';
-  iframe.style.border = '0';
-  iframe.style.opacity = '0';
-  iframe.style.pointerEvents = 'none';
-  document.body.appendChild(iframe);
-
-  const html = buildThermalPrintHtml(pages, paperWidthMm);
-  const frameDoc = iframe.contentWindow?.document || iframe.contentDocument;
-  if (!frameDoc || !iframe.contentWindow) {
-    window.print();
+  if (separateJobs && pages.length > 1) {
+    void (async () => {
+      for (const page of pages) {
+        const html = buildThermalPrintHtml([page], paperWidthMm, feedLines);
+        await printSingleHtmlInIframe(html);
+      }
+    })();
     return true;
   }
 
-  frameDoc.open();
-  frameDoc.write(html);
-  frameDoc.close();
-
-  const triggerPrint = () => {
-    try {
-      iframe.contentWindow?.focus();
-      iframe.contentWindow?.print();
-    } catch {
-      window.print();
-    }
-  };
-
-  if (frameDoc.readyState === 'complete') {
-    setTimeout(triggerPrint, 60);
-  } else {
-    iframe.onload = () => setTimeout(triggerPrint, 60);
-  }
-
+  const html = buildThermalPrintHtml(pages, paperWidthMm, feedLines);
+  void printSingleHtmlInIframe(html);
   return true;
 }
 
@@ -723,7 +844,11 @@ export async function dispatchPosPrintJob(
     let allSucceeded = true;
 
     if (shouldPrintTicket) {
-      const ticketBytes = generateEscPosTicket(options.ticketData, kickDrawer);
+      const ticketBytes = generateEscPosTicket(options.ticketData, kickDrawer, {
+        width: widthCols,
+        feedLines: config.feedLinesAfterCut,
+        cutMode: config.cutMode,
+      });
       const res = await sendEscPosToBridge(
         config.bridgeUrl,
         ticketHost,
@@ -750,7 +875,11 @@ export async function dispatchPosPrintJob(
         if (!target.enabled) continue;
         if (!target.host && !target.printerName) continue;
 
-        const kitchenBytes = generateEscPosKitchen(job);
+        const kitchenBytes = generateEscPosKitchen(job, {
+          width: widthCols,
+          feedLines: config.feedLinesAfterCut,
+          cutMode: config.cutMode === 'none' ? 'none' : config.cutMode,
+        });
         const res = await sendEscPosToBridge(
           config.bridgeUrl,
           target.host,
@@ -789,7 +918,10 @@ export async function dispatchPosPrintJob(
     }
   }
 
-  const printed = printThermalIframe(pages, config.paperWidthMm);
+  const printed = printThermalIframe(pages, config.paperWidthMm, {
+    feedLines: config.feedLinesAfterCut,
+    separateJobs: config.separateBrowserPrintJobs,
+  });
   if (printed) {
     const comandaAreasLabel =
       kitchenJobs.length > 1
@@ -832,13 +964,20 @@ export async function printCashCutReport(
       config.bridgeUrl,
       host,
       config.ticketPrinterPort || 9100,
-      buildCashCutEscPos(summary, widthCols, context),
+      buildCashCutEscPos(summary, widthCols, context, {
+        width: widthCols,
+        feedLines: config.feedLinesAfterCut,
+        cutMode: config.cutMode,
+      }),
       'cash_cut',
       printerName,
     );
     if (result.ok) return { method: 'network_escpos', ok: true, message: 'Reporte de cierre enviado a la impresora.' };
   }
-  const printed = printThermalIframe([formatCashCutTicket(summary, widthCols, context)], config.paperWidthMm);
+  const printed = printThermalIframe([formatCashCutTicket(summary, widthCols, context)], config.paperWidthMm, {
+    feedLines: config.feedLinesAfterCut,
+    separateJobs: false,
+  });
   return printed
     ? { method: 'browser_iframe', ok: true, message: `Reporte de cierre enviado a impresión térmica (${config.paperWidthMm}mm).` }
     : { method: 'none', ok: false, message: 'No fue posible iniciar la impresión del reporte de cierre.' };

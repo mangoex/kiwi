@@ -105,7 +105,10 @@ export function ThermalReceiptModal({
           : copies === 'ticket'
             ? [formatTicketText(ticketData, 42)]
             : effectiveKitchenJobs.map((j) => formatKitchenText(j, 42));
-      printThermalIframe(pages, config.paperWidthMm);
+      printThermalIframe(pages, config.paperWidthMm, {
+        feedLines: config.feedLinesAfterCut,
+        separateJobs: config.separateBrowserPrintJobs,
+      });
       setPrintStatus('✓ Enviado a impresión térmica (80mm).');
     } finally {
       setPrintingDirect(false);

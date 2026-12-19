@@ -464,6 +464,41 @@ try {
   assert.deepEqual([...cutBytes.slice(0, 2)], [0x1b, 0x40], 'ESC/POS inicia con ESC @');
   assert.deepEqual([...cutBytes.slice(-4)], [0x1d, 0x56, 0x42, 0x01], 'ESC/POS termina con corte parcial');
 
+  console.log('10. Probando CRLF, FEED configurable, modos de corte ESC/POS y espaciador térmico Chrome...');
+  const legacyPartialTicket = generateEscPosTicket(ticketData, false, { feedLines: 8, cutMode: 'legacy_partial' });
+  const legacyPartialHex = Array.from(legacyPartialTicket).map((b) => b.toString(16).padStart(2, '0')).join('');
+  assert.ok(legacyPartialHex.includes('0d0a1b64081d5601'), 'Debe terminar en CRLF + ESC d 8 + GS V 1');
+
+  const legacyFullKitchen = generateEscPosKitchen(kitchenData, { feedLines: 4, cutMode: 'legacy_full' });
+  const legacyFullHex = Array.from(legacyFullKitchen).map((b) => b.toString(16).padStart(2, '0')).join('');
+  assert.ok(legacyFullHex.includes('0d0a1b64041d5600'), 'Comanda debe terminar en CRLF + ESC d 4 + GS V 0');
+
+  const noCutKitchen = generateEscPosKitchen(kitchenData, { feedLines: 7, cutMode: 'none' });
+  assert.deepEqual([...noCutKitchen.slice(-3)], [0x1b, 0x64, 0x07], 'Modo none sólo envía FEED sin GS V');
+
+  const customStorageMap = new Map();
+  const customStorage = {
+    getItem: (k) => customStorageMap.get(k) ?? null,
+    setItem: (k, v) => customStorageMap.set(k, v),
+  };
+  savePrinterConfig(
+    {
+      ...DEFAULT_PRINTER_CONFIG,
+      feedLinesAfterCut: 99,
+      cutMode: 'legacy_full',
+      separateBrowserPrintJobs: false,
+    },
+    customStorage
+  );
+  const clampedCfg = loadPrinterConfig(customStorage);
+  assert.equal(clampedCfg.feedLinesAfterCut, 20, 'feedLinesAfterCut debe acotarse a 20');
+  assert.equal(clampedCfg.cutMode, 'legacy_full');
+  assert.equal(clampedCfg.separateBrowserPrintJobs, false);
+
+  const htmlWithFeed = buildThermalPrintHtml([formattedTicket, formattedKitchen], 80, 6);
+  assert.ok(htmlWithFeed.includes('thermal-feed-spacer'), 'HTML térmico debe incluir espaciador de FEED');
+  assert.ok(htmlWithFeed.includes('height:21mm;'), '6 líneas de FEED equivalen a 21mm');
+
   console.log('Todas las pruebas de impresión térmica y comanda pasaron exitosamente!');
 } finally {
   rmSync(temporaryDirectory, { recursive: true, force: true });
