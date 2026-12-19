@@ -9699,6 +9699,7 @@ async def post_whatsapp_webhook(
                         "dirección completa (calle, número, colonia y referencias), por favor."
                     )
                 else:
+                    use_default_mode = _prompt_uses_default_product_mode(master_prompt)
                     structured_order = {
                         "external_order_id": f"wa_msg_{event_id}",
                         "branch_id": authorized_branch_id or None,
@@ -9716,9 +9717,7 @@ async def post_whatsapp_webhook(
                         "delivery_notes": str(order_payload.get("delivery_notes") or "").strip(),
                         "items": order_payload.get("items") or [],
                         "_authoritative_pricing": True,
-                        "_apply_default_modifiers": _prompt_uses_default_product_mode(
-                            master_prompt
-                        ),
+                        "_apply_default_modifiers": use_default_mode,
                     }
                     try:
                         order_res = channel_service.process_webhook_order(
@@ -9730,6 +9729,7 @@ async def post_whatsapp_webhook(
                         order_status = str(order_res.get("order_status") or "PENDING")
                         total_cents_val = int(order_res.get("total_cents") or 0)
                         total_fmt = f"${total_cents_val / 100:,.2f} MXN"
+                        total_short = f"${total_cents_val / 100:,.2f}"
                         mode_label = (
                             "Para recoger en sucursal"
                             if resolved_order_type == "takeout"
@@ -9738,20 +9738,64 @@ async def post_whatsapp_webhook(
                         branch_label = str(
                             runtime_ctx.get("order_branch_name") or "La Primavera"
                         )
-                        closed_note = (
-                            f"\n\n⏰ Nota: *{branch_label}* está cerrada en este momento, "
-                            "pero tu pedido ya quedó registrado en estado pendiente para que "
-                            "el equipo lo atienda en cuanto abran."
-                            if runtime_ctx.get("order_branch_closed")
-                            else ""
-                        )
-                        reply_text = (
-                            f"✅ ¡Tu pedido ha sido registrado en el POS de *{branch_label}*!\n\n"
-                            f"• Folio: *{folio}*\n"
-                            f"• Estado: *{order_status}*\n"
-                            f"• Modalidad: {mode_label}\n"
-                            f"• Total confirmado: *{total_fmt}*{closed_note}"
-                        )
+                        if use_default_mode:
+                            closed_note = (
+                                f" Nota: {branch_label} está cerrada en este momento, "
+                                "tu pedido se atenderá en cuanto abran."
+                                if runtime_ctx.get("order_branch_closed")
+                                else ""
+                            )
+                            llm_reply_clean = str(reply_text or "").strip()
+                            llm_lower = llm_reply_clean.lower()
+                            has_internal_leak = bool(
+                                re.search(r"\b(?:folio|pending|pos)\b", llm_lower)
+                            )
+                            total_int_str = (
+                                f"${total_cents_val // 100}"
+                                if total_cents_val % 100 == 0
+                                else total_short
+                            )
+                            has_auth_total = bool(
+                                re.search(
+                                    re.escape(total_short) + r"(?!\d)", llm_reply_clean
+                                )
+                                or re.search(
+                                    re.escape(total_int_str) + r"(?![\d.])", llm_reply_clean
+                                )
+                            )
+                            if llm_reply_clean and not has_internal_leak and has_auth_total:
+                                reply_text = f"{llm_reply_clean}{closed_note}"
+                            elif resolved_order_type == "takeout":
+                                reply_text = (
+                                    f"Tu pedido quedó registrado. Total: {total_short}. "
+                                    "Pasa a Kiwi La Primavera (Calle Industrial 6 #37, Parque "
+                                    "Industrial) en unos 10 minutos y pagas al recoger. "
+                                    "Si deseas añadir, quitar o cambiar algún ingrediente, "
+                                    f"avísanos.{closed_note}"
+                                )
+                            else:
+                                reply_text = (
+                                    f"Tu pedido quedó registrado. Total: {total_short}. "
+                                    f"Llega en unos 30 minutos a {raw_addr}. "
+                                    "¿Pagas en efectivo o por transferencia? "
+                                    "Si deseas añadir, quitar o cambiar algún ingrediente, "
+                                    f"avísanos.{closed_note}"
+                                )
+                        else:
+                            closed_note = (
+                                f"\n\n⏰ Nota: *{branch_label}* está cerrada en este momento, "
+                                "pero tu pedido ya quedó registrado en estado pendiente para que "
+                                "el equipo lo atienda en cuanto abran."
+                                if runtime_ctx.get("order_branch_closed")
+                                else ""
+                            )
+                            reply_text = (
+                                f"✅ ¡Tu pedido ha sido registrado en el POS de *{branch_label}*!\n\n"
+                                f"• Folio: *{folio}*\n"
+                                f"• Estado: *{order_status}*\n"
+                                f"• Modalidad: {mode_label}\n"
+                                f"• Total confirmado: *{total_fmt}*{closed_note}"
+                            )
                         try:
                             channel_service.log_webhook(
                                 session,
@@ -9761,9 +9805,11 @@ async def post_whatsapp_webhook(
                                 f"order_ok_{event_id}",
                                 None,
                                 {
+                                    "phone": sender_phone or "",
                                     "order_id": order_id,
                                     "folio": folio,
                                     "order_status": order_status,
+                                    "order_type": resolved_order_type,
                                     "branch_id": order_res.get("branch_id"),
                                     "result_status": order_res.get("status"),
                                 },
@@ -9788,10 +9834,13 @@ async def post_whatsapp_webhook(
                             )
                         except Exception as log_exc:
                             logger.warning("Error registrando rechazo de orden conversacional: %s", log_exc)
-                        reply_text = (
-                            "Aún no pude registrar tu pedido en el POS porque falta completar o "
-                            f"corregir un detalle: {err_msg}"
-                        )
+                        if use_default_mode:
+                            reply_text = "En un momento te atiende una persona del equipo."
+                        else:
+                            reply_text = (
+                                "Aún no pude registrar tu pedido en el POS porque falta completar o "
+                                f"corregir un detalle: {err_msg}"
+                            )
 
             if reply_text and sender_phone:
                 try:

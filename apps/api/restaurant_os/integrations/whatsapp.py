@@ -691,7 +691,14 @@ def _prompt_uses_default_product_mode(system_prompt: str | None) -> bool:
         marker in norm
         for marker in (
             "no muestres opciones para personalizar",
+            "no muestres opciones de personalizacion",
+            "nunca muestres opciones",
+            "no ofrezcas opciones de personalizacion",
+            "omite opciones de personalizacion",
+            "sin mostrar opciones",
+            "resolucion silenciosa de modificadores",
             "no preguntes tamano",
+            "nunca preguntes tamano",
             "tamano predeterminado",
             "no preguntes tamaño",
             "tamaño predeterminado",
@@ -762,12 +769,38 @@ def detect_reopen_order_intent(text: str | None) -> bool:
     return bool(_REOPEN_ORDER_RE.search(_normalize_match_text(text)))
 
 
+def _default_modifier_option_rank(
+    group_name: str,
+    option: Mapping[str, Any],
+    index: int,
+    *,
+    included_selections: int = 0,
+) -> tuple[int, int, int]:
+    """Rank options for default selection: free/included first, then domain defaults."""
+    is_free_default = included_selections > 0 or int(option.get("price_delta_cents") or 0) == 0
+    price_rank = 0 if is_free_default else 1
+    g_norm = _normalize_match_text(group_name)
+    o_norm = _normalize_match_text(str(option.get("name") or ""))
+    pref_rank = 1
+    if "queso" in g_norm and "panela" in o_norm:
+        pref_rank = 0
+    elif "fritura" in g_norm and "fritura" in o_norm and "sin fritura" not in o_norm:
+        pref_rank = 0
+    elif "pan" in g_norm and "integral" in o_norm:
+        pref_rank = 0
+    elif "aderezo" in g_norm and "cilantro" in o_norm:
+        pref_rank = 0
+    return (price_rank, pref_rank, index)
+
+
 def resolve_default_whatsapp_modifiers(
     session: Session,
     organization_id: str,
     branch_id: str | None,
     product_id: str,
     selected_modifiers: list[Any] | None,
+    *,
+    allow_product_components: bool = True,
 ) -> list[dict[str, Any]]:
     """Fill missing required modifier groups with deterministic default options."""
     resolved: list[dict[str, Any]] = []
@@ -788,11 +821,18 @@ def resolve_default_whatsapp_modifiers(
         return resolved
 
     option_to_group: dict[str, str] = {}
+    option_by_id: dict[str, dict[str, Any]] = {}
+    option_by_group_and_name: dict[tuple[str, str], dict[str, Any]] = {}
     option_name_to_group: dict[str, list[str]] = {}
+    option_name_to_opt: dict[str, list[dict[str, Any]]] = {}
     for g in groups:
         for opt in g["options"]:
             option_to_group[opt["id"]] = g["id"]
-            option_name_to_group.setdefault(_normalize_match_text(opt["name"]), []).append(g["id"])
+            option_by_id[opt["id"]] = opt
+            norm_oname = _normalize_match_text(opt["name"])
+            option_by_group_and_name[(g["id"], norm_oname)] = opt
+            option_name_to_group.setdefault(norm_oname, []).append(g["id"])
+            option_name_to_opt.setdefault(norm_oname, []).append(opt)
 
     counts: dict[str, int] = {g["id"]: 0 for g in groups}
     for sel in resolved:
@@ -801,12 +841,32 @@ def resolve_default_whatsapp_modifiers(
         oname = _normalize_match_text(
             str(sel.get("name") or sel.get("option_name") or sel.get("option") or "")
         )
+        matched_opt: dict[str, Any] | None = None
         if oid and oid in option_to_group:
             counts[option_to_group[oid]] += 1
+            matched_opt = option_by_id.get(oid)
         elif gid and gid in counts:
             counts[gid] += 1
+            if oname:
+                matched_opt = option_by_group_and_name.get((gid, oname))
         elif oname and oname in option_name_to_group:
             counts[option_name_to_group[oname][0]] += 1
+            matched_opt = option_name_to_opt[oname][0]
+        if (
+            allow_product_components
+            and matched_opt is not None
+            and matched_opt.get("effect_type") == "product_component"
+            and matched_opt.get("component_product_id")
+        ):
+            existing_comp = sel.get("component_modifiers")
+            sel["component_modifiers"] = resolve_default_whatsapp_modifiers(
+                session,
+                organization_id,
+                branch_id,
+                str(matched_opt["component_product_id"]),
+                existing_comp if isinstance(existing_comp, list) else [],
+                allow_product_components=False,
+            )
 
     for g in groups:
         if not g.get("is_required"):
@@ -815,18 +875,40 @@ def resolve_default_whatsapp_modifiers(
         if needed <= 0 or not g.get("options"):
             continue
         opts = list(g["options"])
-        # Prefer "panela" as default cheese when multiple cheese options exist
-        panela_opts = [o for o in opts if "panela" in _normalize_match_text(o["name"])]
-        ordered_candidates = panela_opts + [o for o in opts if o not in panela_opts]
-        for opt in ordered_candidates[:needed]:
-            resolved.append(
-                {
-                    "option_id": opt["id"],
-                    "name": opt["name"],
-                    "group_id": g["id"],
-                    "group_name": g["name"],
-                }
+        incl = int(g.get("included_selections") or 0)
+        ordered_candidates = [
+            opt
+            for _, opt in sorted(
+                enumerate(opts),
+                key=lambda item: _default_modifier_option_rank(
+                    str(g.get("name") or ""),
+                    item[1],
+                    item[0],
+                    included_selections=incl,
+                ),
             )
+        ]
+        for opt in ordered_candidates[:needed]:
+            entry: dict[str, Any] = {
+                "option_id": opt["id"],
+                "name": opt["name"],
+                "group_id": g["id"],
+                "group_name": g["name"],
+            }
+            if (
+                allow_product_components
+                and opt.get("effect_type") == "product_component"
+                and opt.get("component_product_id")
+            ):
+                entry["component_modifiers"] = resolve_default_whatsapp_modifiers(
+                    session,
+                    organization_id,
+                    branch_id,
+                    str(opt["component_product_id"]),
+                    [],
+                    allow_product_components=False,
+                )
+            resolved.append(entry)
     return resolved
 
 
@@ -999,6 +1081,7 @@ def compute_whatsapp_line_modifier_cents(
             options_by_norm_name.setdefault(norm_opt, []).append((g, opt))
 
     total_delta = 0
+    group_selection_counts: dict[str, int] = {}
     for sel in selected_modifiers:
         if isinstance(sel, str):
             sel_opt_id = ""
@@ -1018,10 +1101,12 @@ def compute_whatsapp_line_modifier_cents(
         else:
             continue
 
+        matched_group: dict[str, Any] | None = None
         matched_opt: dict[str, Any] | None = None
         if sel_opt_id and sel_opt_id in option_by_id:
             cand_group, cand_opt = option_by_id[sel_opt_id]
             if not sel_group_id or cand_group["id"] == sel_group_id:
+                matched_group = cand_group
                 matched_opt = cand_opt
         elif sel_opt_name:
             norm_opt = _normalize_match_text(sel_opt_name)
@@ -1034,13 +1119,26 @@ def compute_whatsapp_line_modifier_cents(
                     target_gid = group_by_norm_name[norm_gname]["id"]
             if target_gid is not None:
                 matched_opt = options_by_group_and_name.get((target_gid, norm_opt))
+                if matched_opt is not None:
+                    matched_group = group_by_id.get(target_gid)
             else:
                 cands = options_by_norm_name.get(norm_opt, [])
                 if cands:
+                    matched_group = cands[0][0]
                     matched_opt = cands[0][1]
 
         if matched_opt is not None:
-            total_delta += int(matched_opt.get("price_delta_cents") or 0)
+            is_comment = matched_opt.get("variation_kind") == "order_comment"
+            if matched_group is not None:
+                gid_key = str(matched_group["id"])
+                sel_pos = group_selection_counts.get(gid_key, 0)
+                group_selection_counts[gid_key] = sel_pos + 1
+                included_selections = int(matched_group.get("included_selections") or 0)
+            else:
+                sel_pos = 0
+                included_selections = 0
+            if not is_comment and sel_pos >= included_selections:
+                total_delta += int(matched_opt.get("price_delta_cents") or 0)
             if (
                 matched_opt.get("effect_type") == "product_component"
                 and matched_opt.get("component_product_id")
@@ -1584,6 +1682,15 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                     raw = log_row.get("payload_raw")
                     if not isinstance(raw, dict):
                         continue
+                    if ev_type in (
+                        "conversational_order_created",
+                        "conversation_paused",
+                        "conversation_reopened",
+                    ):
+                        ev_phone = normalize_mexican_phone(str(raw.get("phone") or ""))
+                        if ev_phone == phone_10:
+                            break
+                        continue
                     if ev_type == "assistant_reply":
                         to_phone = normalize_mexican_phone(str(raw.get("to") or ""))
                         reply_msg = str(raw.get("reply") or "").strip()
@@ -1599,6 +1706,8 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                     if len(turns) >= 16:
                         break
                 conversation_history = list(reversed(turns))
+                while conversation_history and conversation_history[0].get("role") == "assistant":
+                    conversation_history.pop(0)
             except Exception as exc:
                 logger.warning("Error cargando historial conversacional de WhatsApp: %s", exc)
 
@@ -1726,6 +1835,50 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                 "sin preguntar.\n\n"
             )
         )
+        launch_scope_block = (
+            "- COBERTURA DE PEDIDOS:\n"
+            f"  * Solo levanta pedidos para {_WHATSAPP_ORDER_BRANCH_NAME} (SUC06). "
+            "No menciones avisos de lanzamiento salvo que el cliente pida otra sucursal.\n"
+            "  * Si el cliente pregunta por horarios, ubicación o teléfono de otras sucursales, "
+            "responde con los datos listados arriba sin inventar información.\n\n"
+            if use_default_mode
+            else (
+                "- REGLAS DE COBERTURA DE PEDIDOS POR WHATSAPP (LANZAMIENTO):\n"
+                "  * Informa con claridad la ubicación (dirección y referencias), teléfono y "
+                "horarios de TODAS las sucursales activas listadas arriba cuando el cliente "
+                "pregunte; si una sucursal muestra 'Tel: No registrado', indícalo tal cual y "
+                "nunca inventes un número telefónico.\n"
+                "  * Aclara explícitamente siempre que el cliente pregunte por pedidos o intente "
+                "ordenar que, en esta etapa de lanzamiento, el servicio para levantar pedidos por "
+                "WhatsApp está disponible EXCLUSIVAMENTE para la sucursal "
+                f"{_WHATSAPP_ORDER_BRANCH_NAME} (SUC06).\n"
+                "  * Si el cliente solicita levantar un pedido para cualquier sucursal marcada "
+                "como 'SOLO CONSULTA': infórmale amablemente que por el momento no es posible "
+                "levantar pedidos por WhatsApp para esa sucursal, compártele su ubicación, "
+                "teléfono y horarios para atención directa, y ofrécele tomar su pedido para "
+                f"{_WHATSAPP_ORDER_BRANCH_NAME}. Nunca confirmes un pedido para una sucursal "
+                "'SOLO CONSULTA'.\n\n"
+            )
+        )
+        registration_rule_block = (
+            "- REGLAS DE REGISTRO REAL DE PEDIDO:\n"
+            "  * En cuanto tengas los platillos, la modalidad ('takeout' para recoger o 'delivery' "
+            "a domicilio) y la dirección (si es delivery), invoca `register_whatsapp_order` de "
+            "inmediato aplicando los modificadores predeterminados sin preguntarlos al cliente.\n"
+            "  * NUNCA afirmes que el pedido quedó registrado si no invocaste "
+            "`register_whatsapp_order` en ese turno.\n\n"
+            if use_default_mode
+            else (
+                "- REGLAS DE REGISTRO REAL DE PEDIDO EN POS:\n"
+                "  * Cuando el cliente confirme explícitamente sus platillos, todos los "
+                "modificadores obligatorios/anidados, la modalidad ('takeout' para recoger o "
+                "'delivery' a domicilio) y su dirección (si es delivery) para la sucursal "
+                "autorizada, DEBES invocar `register_whatsapp_order` para registrar el pedido "
+                "en estado PENDING en el POS.\n"
+                "  * NUNCA afirmes ni prometas que el pedido quedó levantado o registrado si no "
+                "invocaste `register_whatsapp_order` en ese turno.\n\n"
+            )
+        )
         live_block = (
             "\n\n=== DATOS EN TIEMPO REAL DE LA BASE DE DATOS (KIWI POS) ===\n"
             f"- {customer_status_line}\n"
@@ -1735,21 +1888,7 @@ class WhatsAppAdapter(IOrderChannelAdapter):
             f"{prep_line}"
             "- Sucursales activas (ubicación, teléfono, estado actual, horarios y "
             f"disponibilidad de pedidos por WhatsApp):\n{branches_str}\n\n"
-            "- REGLAS DE COBERTURA DE PEDIDOS POR WHATSAPP (LANZAMIENTO):\n"
-            "  * Informa con claridad la ubicación (dirección y referencias), teléfono y horarios "
-            "de TODAS las sucursales activas listadas arriba cuando el cliente pregunte; si una "
-            "sucursal muestra 'Tel: No registrado', indícalo tal cual y nunca inventes un "
-            "número telefónico.\n"
-            "  * Aclara explícitamente siempre que el cliente pregunte por pedidos o intente "
-            "ordenar que, en esta etapa de lanzamiento, el servicio para levantar pedidos por "
-            "WhatsApp está disponible EXCLUSIVAMENTE para la sucursal "
-            f"{_WHATSAPP_ORDER_BRANCH_NAME} (SUC06).\n"
-            "  * Si el cliente solicita levantar un pedido para cualquier sucursal marcada como "
-            "'SOLO CONSULTA': infórmale amablemente que por el momento no es posible levantar "
-            "pedidos por WhatsApp para esa sucursal, compártele su ubicación, teléfono y horarios "
-            "para atención directa, y ofrécele tomar su pedido para "
-            f"{_WHATSAPP_ORDER_BRANCH_NAME}. Nunca confirmes un pedido para una sucursal "
-            "'SOLO CONSULTA'.\n\n"
+            f"{launch_scope_block}"
             "- REGLAS DE HORARIOS Y SUCURSAL CERRADA:\n"
             "  * Si el cliente pregunta por horarios de atención, comparte exactamente los "
             "horarios configurados de cada sucursal indicados arriba (nunca inventes horarios).\n"
@@ -1759,17 +1898,9 @@ class WhatsAppAdapter(IOrderChannelAdapter):
             "en este momento y compártele sus horarios de atención (y cuándo vuelve a abrir).\n"
             "    2. Aclárale que con gusto levantarás y registrarás su pedido de una vez para "
             f"que el equipo de {_WHATSAPP_ORDER_BRANCH_NAME} lo considere en cuanto abran.\n"
-            "    3. Continúa tomando su pedido normalmente (platillos, variaciones obligatorias "
-            f"y modalidad recoger en {_WHATSAPP_ORDER_BRANCH_NAME} o a domicilio) sin rechazar el "
-            "pedido.\n\n"
+            "    3. Continúa tomando su pedido normalmente sin rechazar el pedido.\n\n"
             f"{variations_block}"
-            "- REGLAS DE REGISTRO REAL DE PEDIDO EN POS:\n"
-            "  * Cuando el cliente confirme explícitamente sus platillos, todos los modificadores "
-            "obligatorios/anidados, la modalidad ('takeout' para recoger o 'delivery' a domicilio) "
-            "y su dirección (si es delivery) para la sucursal autorizada, DEBES invocar "
-            "`register_whatsapp_order` para registrar el pedido en estado PENDING en el POS.\n"
-            "  * NUNCA afirmes ni prometas que el pedido quedó levantado o registrado si no "
-            "invocaste `register_whatsapp_order` en ese turno.\n\n"
+            f"{registration_rule_block}"
             f"- MENÚ OFICIAL ACTIVO CON PRECIOS Y VARIACIONES:\n{menu_str}\n"
             "============================================================"
         )
@@ -1865,7 +1996,7 @@ class WhatsAppAdapter(IOrderChannelAdapter):
                     },
                     method="POST",
                 )
-                with urlopen(req, timeout=12.0) as resp:
+                with urlopen(req, timeout=20.0) as resp:
                     envelope = json.loads(resp.read().decode("utf-8"))
                     message = envelope["choices"][0]["message"]
                     tool_calls = message.get("tool_calls") or []
@@ -1910,6 +2041,14 @@ class WhatsAppAdapter(IOrderChannelAdapter):
             except Exception as e:
                 ai_error = f"{type(e).__name__}: {str(e)[:200]}"
                 logger.warning("Error invocando OpenRouter para WhatsApp: %s", ai_error)
+
+        if _prompt_uses_default_product_mode(system_prompt):
+            return {
+                "reply": "En un momento te atiende una persona del equipo.",
+                "order_payload": None,
+                "tool_name": None,
+                "ai_error": ai_error,
+            }
 
         fallback_reply = self._generate_fallback_reply(
             incoming_text=incoming_text,

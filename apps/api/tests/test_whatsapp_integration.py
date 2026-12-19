@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 import sqlalchemy as sa
@@ -2680,7 +2680,7 @@ def test_tc527a_whatsapp_conversational_confirmation_persists_pending_order_with
             is_required=True,
             minimum_selections=1,
             maximum_selections=1,
-            included_selections=1,
+            included_selections=0,
             display_order=1,
             status="active",
             created_at=now,
@@ -3451,3 +3451,559 @@ def test_tc529c_whatsapp_conversation_pause_on_escalation_media_team_and_reopen_
     assert r_media.status_code == 200
     assert r_media.json()["paused"] is True
     assert r_media.json()["reply"] == "En un momento te atiende una persona del equipo."
+
+
+def test_tc529d_whatsapp_included_selections_pricing_and_free_default_modifiers(  # noqa: E501
+    test_db,
+):
+    from restaurant_os.integrations.whatsapp import (
+        compute_whatsapp_line_modifier_cents,
+        resolve_default_whatsapp_modifiers,
+    )
+
+    now = datetime.now(timezone.utc)
+    _seed_primavera_branch(test_db, now)
+
+    cat_id = str(uuid.uuid4())
+    test_db.execute(
+        models.product_categories.insert().values(
+            id=cat_id,
+            organization_id=ORGANIZATION_ID,
+            name="Ensaladas 529D",
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    prod_id = str(uuid.uuid4())
+    test_db.execute(
+        models.products.insert().values(
+            id=prod_id,
+            organization_id=ORGANIZATION_ID,
+            category_id=cat_id,
+            sku="ENS-CHEF-G-529D",
+            name="Ensalada Chef Grande",
+            station="kitchen",
+            catalog_scope="organization",
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.price_versions.insert().values(
+            id=str(uuid.uuid4()),
+            organization_id=ORGANIZATION_ID,
+            product_id=prod_id,
+            price_cents=18500,
+            currency="MXN",
+            valid_from=now,
+            created_at=now,
+        )
+    )
+
+    # Group 1: Aderezo (optional, max 2, 1 included, +$24 extra)
+    g_aderezo = str(uuid.uuid4())
+    test_db.execute(
+        models.modifier_groups.insert().values(
+            id=g_aderezo,
+            organization_id=ORGANIZATION_ID,
+            product_id=prod_id,
+            name="Aderezo",
+            is_required=False,
+            minimum_selections=0,
+            maximum_selections=2,
+            included_selections=1,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    o_cil = str(uuid.uuid4())
+    o_ranch = str(uuid.uuid4())
+    test_db.execute(
+        models.modifier_options.insert(),
+        [
+            {
+                "id": o_cil,
+                "group_id": g_aderezo,
+                "name": "Cilantro",
+                "price_delta_cents": 2400,
+                "effect_type": "instruction",
+                "kitchen_text": "MOD",
+                "display_order": 1,
+                "status": "active",
+                "created_at": now,
+                "updated_at": now,
+            },
+            {
+                "id": o_ranch,
+                "group_id": g_aderezo,
+                "name": "Ranch",
+                "price_delta_cents": 2400,
+                "effect_type": "instruction",
+                "kitchen_text": "MOD",
+                "display_order": 2,
+                "status": "active",
+                "created_at": now,
+                "updated_at": now,
+            },
+        ],
+    )
+
+    # Group 2: Fritura (required, free) — "Sin fritura" listed first to test preference
+    g_fritura = str(uuid.uuid4())
+    test_db.execute(
+        models.modifier_groups.insert().values(
+            id=g_fritura,
+            organization_id=ORGANIZATION_ID,
+            product_id=prod_id,
+            name="Fritura",
+            is_required=True,
+            minimum_selections=1,
+            maximum_selections=1,
+            included_selections=0,
+            display_order=2,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_options.insert(),
+        [
+            {
+                "id": str(uuid.uuid4()),
+                "group_id": g_fritura,
+                "name": "Sin fritura",
+                "price_delta_cents": 0,
+                "effect_type": "instruction",
+                "kitchen_text": "MOD",
+                "display_order": 1,
+                "status": "active",
+                "created_at": now,
+                "updated_at": now,
+            },
+            {
+                "id": str(uuid.uuid4()),
+                "group_id": g_fritura,
+                "name": "Fritura",
+                "price_delta_cents": 0,
+                "effect_type": "instruction",
+                "kitchen_text": "MOD",
+                "display_order": 2,
+                "status": "active",
+                "created_at": now,
+                "updated_at": now,
+            },
+        ],
+    )
+
+    # Group 3: Pan (required, free) — "Ajo" listed first, must prefer "Integral"
+    g_pan = str(uuid.uuid4())
+    test_db.execute(
+        models.modifier_groups.insert().values(
+            id=g_pan,
+            organization_id=ORGANIZATION_ID,
+            product_id=prod_id,
+            name="Pan",
+            is_required=True,
+            minimum_selections=1,
+            maximum_selections=1,
+            included_selections=0,
+            display_order=3,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_options.insert(),
+        [
+            {
+                "id": str(uuid.uuid4()),
+                "group_id": g_pan,
+                "name": "Ajo",
+                "price_delta_cents": 0,
+                "effect_type": "instruction",
+                "kitchen_text": "MOD",
+                "display_order": 1,
+                "status": "active",
+                "created_at": now,
+                "updated_at": now,
+            },
+            {
+                "id": str(uuid.uuid4()),
+                "group_id": g_pan,
+                "name": "Integral",
+                "price_delta_cents": 0,
+                "effect_type": "instruction",
+                "kitchen_text": "MOD",
+                "display_order": 2,
+                "status": "active",
+                "created_at": now,
+                "updated_at": now,
+            },
+        ],
+    )
+
+    # Group 4: Queso (required) — paid option first, free Panela second
+    g_queso = str(uuid.uuid4())
+    test_db.execute(
+        models.modifier_groups.insert().values(
+            id=g_queso,
+            organization_id=ORGANIZATION_ID,
+            product_id=prod_id,
+            name="Queso",
+            is_required=True,
+            minimum_selections=1,
+            maximum_selections=1,
+            included_selections=0,
+            display_order=4,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_options.insert(),
+        [
+            {
+                "id": str(uuid.uuid4()),
+                "group_id": g_queso,
+                "name": "Panela Extra",
+                "price_delta_cents": 2500,
+                "effect_type": "instruction",
+                "kitchen_text": "MOD",
+                "display_order": 1,
+                "status": "active",
+                "created_at": now,
+                "updated_at": now,
+            },
+            {
+                "id": str(uuid.uuid4()),
+                "group_id": g_queso,
+                "name": "Panela",
+                "price_delta_cents": 0,
+                "effect_type": "instruction",
+                "kitchen_text": "MOD",
+                "display_order": 2,
+                "status": "active",
+                "created_at": now,
+                "updated_at": now,
+            },
+        ],
+    )
+    test_db.commit()
+
+    # 1 included dressing must cost 0 cents (not 2400)
+    assert (
+        compute_whatsapp_line_modifier_cents(
+            test_db, ORGANIZATION_ID, BRANCH_ID, prod_id, [{"option_id": o_cil, "name": "Cilantro"}]
+        )
+        == 0
+    )
+    # 2 dressings (1 included + 1 extra) must cost exactly 2400 cents
+    assert (
+        compute_whatsapp_line_modifier_cents(
+            test_db,
+            ORGANIZATION_ID,
+            BRANCH_ID,
+            prod_id,
+            [
+                {"option_id": o_cil, "name": "Cilantro"},
+                {"option_id": o_ranch, "name": "Ranch"},
+            ],
+        )
+        == 2400
+    )
+
+    # Default modifier resolution must pick Fritura, Integral, and free Panela
+    defaults = resolve_default_whatsapp_modifiers(test_db, ORGANIZATION_ID, BRANCH_ID, prod_id, [])
+    chosen_names = {d["name"] for d in defaults}
+    assert "Fritura" in chosen_names
+    assert "Integral" in chosen_names
+    assert "Panela" in chosen_names
+    assert "Panela Extra" not in chosen_names
+    assert (
+        compute_whatsapp_line_modifier_cents(
+            test_db, ORGANIZATION_ID, BRANCH_ID, prod_id, defaults
+        )
+        == 0
+    )
+
+
+def test_tc529e_whatsapp_agile_confirmation_hides_internal_fields_and_fallback_escalates(  # noqa: E501
+    client, test_db, auth_headers, monkeypatch
+):
+    now = datetime.now(timezone.utc)
+    primavera_id = _seed_primavera_branch(test_db, now)
+
+    cat_id = str(uuid.uuid4())
+    test_db.execute(
+        models.product_categories.insert().values(
+            id=cat_id,
+            organization_id=ORGANIZATION_ID,
+            name="Ensaladas 529E",
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    prod_id = str(uuid.uuid4())
+    test_db.execute(
+        models.products.insert().values(
+            id=prod_id,
+            organization_id=ORGANIZATION_ID,
+            category_id=cat_id,
+            sku="ENS-CHEF-529E",
+            name="Ensalada Chef Grande",
+            station="kitchen",
+            catalog_scope="organization",
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.price_versions.insert().values(
+            id=str(uuid.uuid4()),
+            organization_id=ORGANIZATION_ID,
+            product_id=prod_id,
+            price_cents=18500,
+            currency="MXN",
+            valid_from=now,
+            created_at=now,
+        )
+    )
+    g_aderezo = str(uuid.uuid4())
+    o_cil = str(uuid.uuid4())
+    test_db.execute(
+        models.modifier_groups.insert().values(
+            id=g_aderezo,
+            organization_id=ORGANIZATION_ID,
+            product_id=prod_id,
+            name="Aderezo",
+            is_required=False,
+            minimum_selections=0,
+            maximum_selections=2,
+            included_selections=1,
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.execute(
+        models.modifier_options.insert().values(
+            id=o_cil,
+            group_id=g_aderezo,
+            name="Cilantro",
+            price_delta_cents=2400,
+            effect_type="instruction",
+            kitchen_text="CILANTRO",
+            display_order=1,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    test_db.commit()
+
+    client.post(
+        "/api/v1/integrations/whatsapp/stores",
+        json={"branch_id": primavera_id, "external_store_id": "wa_primavera", "is_active": True},
+        headers=auth_headers,
+    )
+    agile_prompt = (
+        "Eres el asistente de pedidos de Kiwi La Primavera. "
+        "Nunca preguntes tamaño ni muestres opciones de personalización; "
+        "aplica resolución silenciosa de modificadores."
+    )
+    cfg_resp = client.post(
+        "/api/v1/integrations/whatsapp/config",
+        json={"is_enabled": True, "auto_accept": False, "master_prompt": agile_prompt},
+        headers=auth_headers,
+    )
+    secret = cfg_resp.json()["webhook_secret"]
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key-529e")
+
+    class _FakeResp:
+        def __init__(self, payload: dict):
+            self._data = json.dumps(payload).encode("utf-8")
+
+        def read(self):
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _fake_urlopen_order(req, timeout=20.0):
+        return _FakeResp(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_529e",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "register_whatsapp_order",
+                                        "arguments": json.dumps(
+                                            {
+                                                "branch_id": primavera_id,
+                                                "order_type": "takeout",
+                                                "customer_name": "Miguel",
+                                                "items": [
+                                                    {
+                                                        "product_id": prod_id,
+                                                        "name": "Ensalada Chef Grande",
+                                                        "quantity": 1,
+                                                        "selected_modifiers": [
+                                                            {"option_id": o_cil, "name": "Cilantro"}
+                                                        ],
+                                                    }
+                                                ],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr("restaurant_os.integrations.whatsapp.urlopen", _fake_urlopen_order)
+    resp = client.post(
+        "/api/v1/integrations/whatsapp/webhook",
+        json={
+            "event": "MESSAGE",
+            "message_id": "wamid.conv.529e.1",
+            "bot_id": "wa_primavera",
+            "from": "5216674445566",
+            "text": "Chef grande para recoger",
+        },
+        headers={"Authorization": f"Bearer {secret}"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["order_created"] is True
+    reply = body["reply"]
+    assert "Folio" not in reply
+    assert "PENDING" not in reply
+    assert "POS" not in reply
+    assert "Tu pedido quedó registrado" in reply
+    assert "$185.00" in reply
+    assert "$209.00" not in reply
+
+    # Case 2: OpenRouter timeout in agile mode must escalate cleanly without launch notice
+    def _timeout_urlopen(req, timeout=20.0):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr("restaurant_os.integrations.whatsapp.urlopen", _timeout_urlopen)
+    resp_err = client.post(
+        "/api/v1/integrations/whatsapp/webhook",
+        json={
+            "event": "MESSAGE",
+            "message_id": "wamid.conv.529e.2",
+            "bot_id": "wa_primavera",
+            "from": "5216674445577",
+            "text": "Quiero un combo clásico",
+        },
+        headers={"Authorization": f"Bearer {secret}"},
+    )
+    assert resp_err.status_code == 200
+    assert resp_err.json()["reply"] == "En un momento te atiende una persona del equipo."
+
+
+def test_tc529f_whatsapp_history_resets_after_order_created_or_escalation(  # noqa: E501
+    test_db,
+):
+    from restaurant_os.integrations.whatsapp import (
+        WhatsAppAdapter,
+        _prompt_uses_default_product_mode,
+    )
+
+    # Positive prompt asking to show personalization options must NOT trigger agile mode
+    assert (
+        _prompt_uses_default_product_mode(
+            "Muestra todas las opciones de personalización al cliente"
+        )
+        is False
+    )
+
+    now = datetime.now(timezone.utc)
+    _seed_primavera_branch(test_db, now)
+
+    phone = "6675551234"
+    t1 = now - timedelta(minutes=10)
+    t2 = now - timedelta(minutes=9)
+    t3 = now - timedelta(minutes=8)
+    t4 = now - timedelta(minutes=1)
+
+    # Match real api.py log order: conversational_order_created (t2) BEFORE assistant_reply (t3)
+    test_db.execute(
+        models.integration_webhook_logs.insert(),
+        [
+            {
+                "id": str(uuid.uuid4()),
+                "organization_id": ORGANIZATION_ID,
+                "provider": "WHATSAPP",
+                "event_type": "MESSAGE",
+                "external_event_id": "ev_529f_1",
+                "payload_raw": {"from": f"521{phone}", "text": "Una ensalada clásica chica"},
+                "status": "processed",
+                "created_at": t1,
+            },
+            {
+                "id": str(uuid.uuid4()),
+                "organization_id": ORGANIZATION_ID,
+                "provider": "WHATSAPP",
+                "event_type": "conversational_order_created",
+                "external_event_id": "ev_529f_2",
+                "payload_raw": {"phone": phone, "order_id": "ord-old-1", "order_type": "takeout"},
+                "status": "processed",
+                "created_at": t2,
+            },
+            {
+                "id": str(uuid.uuid4()),
+                "organization_id": ORGANIZATION_ID,
+                "provider": "WHATSAPP",
+                "event_type": "assistant_reply",
+                "external_event_id": "ev_529f_3",
+                "payload_raw": {"to": phone, "reply": "Tu pedido quedó registrado."},
+                "status": "processed",
+                "created_at": t3,
+            },
+            {
+                "id": str(uuid.uuid4()),
+                "organization_id": ORGANIZATION_ID,
+                "provider": "WHATSAPP",
+                "event_type": "MESSAGE",
+                "external_event_id": "ev_529f_4",
+                "payload_raw": {"from": f"521{phone}", "text": "Hola"},
+                "status": "processed",
+                "created_at": t4,
+            },
+        ],
+    )
+    test_db.commit()
+
+    adapter = WhatsAppAdapter()
+    ctx = adapter.build_runtime_context(
+        session=test_db,
+        organization_id=ORGANIZATION_ID,
+        sender_phone=phone,
+        payload={"from": f"521{phone}", "text": "Hola"},
+    )
+    assert ctx["conversation_history"] == []
